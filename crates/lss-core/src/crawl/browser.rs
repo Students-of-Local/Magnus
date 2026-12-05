@@ -1,35 +1,215 @@
 use serde_json::json;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 use crate::config::{BrowserConfig, NetworkConfig};
+use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
 use crate::http::build_client;
 
-/// Escalate JS-rendered pages to an optional Browserless endpoint or Local Studio Use CLI.
+/// Summary of available browser escalation tiers detected on this host or configured by env/config.
+#[derive(Debug, Clone)]
+pub struct DetectedBrowserTier {
+    pub kind: String,
+    pub target: String,
+}
+
+/// Detect which browser escalation engine is available right now (without launching a browser).
+/// Priority:
+/// 1. Configured Browserless CDP (`/content`)
+/// 2. Configured Local Studio Use CLI (`local-studio-browser`)
+/// 3. Configured or auto-detected headless Chromium/Chrome/Brave/Edge (isolated ephemeral profile; never touches Helium)
+/// 4. Auto-detected `local-studio-browser` on PATH
+/// 5. Configured custom HTTP renderer (Lightpanda / Splash)
+pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTier> {
+    if let Some(u) = cfg.browserless_url.as_deref().filter(|s| !s.is_empty()) {
+        return Some(DetectedBrowserTier {
+            kind: "browserless_cdp".to_string(),
+            target: u.to_string(),
+        });
+    }
+    if let Some(b) = cfg
+        .local_studio_browser_bin
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        return Some(DetectedBrowserTier {
+            kind: "local_studio_use".to_string(),
+            target: b.to_string(),
+        });
+    }
+    if let Some(c) = cfg.chrome_bin.as_deref().filter(|s| !s.is_empty()) {
+        return Some(DetectedBrowserTier {
+            kind: "headless_chromium".to_string(),
+            target: c.to_string(),
+        });
+    }
+    if let Some(r) = cfg.renderer_url.as_deref().filter(|s| !s.is_empty()) {
+        return Some(DetectedBrowserTier {
+            kind: "custom_renderer".to_string(),
+            target: r.to_string(),
+        });
+    }
+    if cfg.auto_detect_local {
+        if let Some(chrome) = find_local_chromium_binary() {
+            return Some(DetectedBrowserTier {
+                kind: "headless_chromium".to_string(),
+                target: chrome,
+            });
+        }
+        if let Some(lsb) = find_in_path("local-studio-browser") {
+            return Some(DetectedBrowserTier {
+                kind: "local_studio_use".to_string(),
+                target: lsb,
+            });
+        }
+    }
+    None
+}
+
+/// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH.
+/// Explicitly avoids touching Helium or user-specific default profiles.
+pub fn find_local_chromium_binary() -> Option<String> {
+    for candidate in [
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "brave-browser",
+        "brave",
+        "microsoft-edge",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome-stable",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ] {
+        if candidate.starts_with('/') {
+            if std::path::Path::new(candidate).exists() {
+                return Some(candidate.to_string());
+            }
+        } else if let Some(found) = find_in_path(candidate) {
+            // Ensure symlink doesn't point at Helium personal browser.
+            let resolved = std::fs::canonicalize(&found)
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !resolved.contains("helium") {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path(bin: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// Escalate JS-rendered pages through the 5-tier browser engine:
+/// 1. Browserless v2 `/content` (with image/font/media blocking for 3-5x faster rendering + optional proxy)
+/// 2. Configured Local Studio Use CLI (`local-studio-browser`)
+/// 3. Headless Chromium (`--headless=new --dump-dom` in an isolated ephemeral profile deleted on exit, respecting `--proxy`/`--tor`)
+/// 4. Auto-detected `local-studio-browser`
+/// 5. Generic HTTP renderer (`LSS_RENDERER_URL`, e.g. Lightpanda / Splash)
+///
 /// Never attempts to solve CAPTCHAs or anti-bot challenges.
+/// In `private_mode`, refuses to launch a direct-IP browser tier unless `proxy_url` is supplied.
 pub async fn fetch_via_browser_escalation(
     url: &str,
     browser_cfg: &BrowserConfig,
     net: &NetworkConfig,
 ) -> Result<Option<(String, String)>> {
+    fetch_via_browser_escalation_with_transport(url, browser_cfg, net, None, net.private_mode).await
+}
+
+pub async fn fetch_via_browser_escalation_with_transport(
+    url: &str,
+    browser_cfg: &BrowserConfig,
+    net: &NetworkConfig,
+    proxy_url: Option<&str>,
+    private_mode: bool,
+) -> Result<Option<(String, String)>> {
+    if private_mode && proxy_url.is_none() {
+        // Never leak the user's real IP via a browser escalation in private mode.
+        return Ok(None);
+    }
+
+    // Tier 1: Browserless v2 `/content`
     if let Some(base) = browser_cfg
         .browserless_url
         .as_deref()
         .filter(|s| !s.is_empty())
     {
-        let html =
-            fetch_via_browserless(url, base, browser_cfg.browserless_token.as_deref(), net).await?;
+        let html = fetch_via_browserless(
+            url,
+            base,
+            browser_cfg.browserless_token.as_deref(),
+            proxy_url,
+            net,
+        )
+        .await?;
         return Ok(Some((html, "browserless_cdp".to_string())));
     }
 
-    if let Some(bin) = browser_cfg
-        .local_studio_browser_bin
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    // Tier 2: Explicitly configured Local Studio Use CLI (only when not private_mode, as CLI has no proxy flag)
+    if !private_mode
+        && let Some(bin) = browser_cfg
+            .local_studio_browser_bin
+            .as_deref()
+            .filter(|s| !s.is_empty())
     {
         let text = fetch_via_local_studio_use(url, bin, net.timeout_secs).await?;
         return Ok(Some((text, "local_studio_use".to_string())));
+    }
+
+    // Tier 3: Configured or auto-detected headless Chromium (isolated ephemeral temp profile, supports --proxy-server)
+    let chrome_bin = browser_cfg
+        .chrome_bin
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if browser_cfg.auto_detect_local {
+                find_local_chromium_binary()
+            } else {
+                None
+            }
+        });
+
+    if let Some(chrome) = chrome_bin
+        && let Ok(html) =
+            fetch_via_headless_chromium(url, &chrome, proxy_url, net.timeout_secs).await
+        && html.len() > 200
+    {
+        return Ok(Some((html, "headless_chromium".to_string())));
+    }
+
+    // Tier 4: Auto-detected local-studio-browser (when not in private_mode)
+    if !private_mode
+        && browser_cfg.auto_detect_local
+        && let Some(bin) = find_in_path("local-studio-browser")
+        && let Ok(text) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
+        && !text.trim().is_empty()
+    {
+        return Ok(Some((text, "local_studio_use".to_string())));
+    }
+
+    // Tier 5: Generic HTTP renderer (e.g. Lightpanda / Splash)
+    if !private_mode
+        && let Some(renderer) = browser_cfg
+            .renderer_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+    {
+        let html = fetch_via_custom_renderer(url, renderer, net).await?;
+        return Ok(Some((html, "custom_renderer".to_string())));
     }
 
     Ok(None)
@@ -39,6 +219,7 @@ async fn fetch_via_browserless(
     target_url: &str,
     browserless_base: &str,
     token: Option<&str>,
+    proxy_url: Option<&str>,
     net: &NetworkConfig,
 ) -> Result<String> {
     let mut local_net = net.clone();
@@ -46,12 +227,21 @@ async fn fetch_via_browserless(
     let client = build_client(&local_net, None)?;
 
     let mut endpoint = format!("{}/content", browserless_base.trim_end_matches('/'));
+    let mut q_params = Vec::new();
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
-        endpoint.push_str(&format!("?token={tok}"));
+        q_params.push(format!("token={}", urlencoding_component(tok)));
+    }
+    if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
+        q_params.push(format!("--proxy-server={}", urlencoding_component(proxy)));
+    }
+    if !q_params.is_empty() {
+        endpoint.push('?');
+        endpoint.push_str(&q_params.join("&"));
     }
 
     let payload = json!({
         "url": target_url,
+        "rejectResourceTypes": ["image", "media", "font", "stylesheet"],
         "gotoOptions": {
             "waitUntil": "networkidle2",
             "timeout": (net.timeout_secs.max(10) * 1000)
@@ -79,6 +269,124 @@ async fn fetch_via_browserless(
     resp.text().await.map_err(|e| LssError::Upstream {
         provider: "browserless".to_string(),
         message: format!("failed to read Browserless response: {e}"),
+    })
+}
+
+async fn fetch_via_headless_chromium(
+    target_url: &str,
+    chrome_bin: &str,
+    proxy_url: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String> {
+    // Ephemeral isolated profile directory (always deleted when done; never touches user browser profiles).
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let profile_dir: PathBuf = std::env::temp_dir().join(format!(
+        "lss-chrome-ephemeral-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let mut cmd = Command::new(chrome_bin);
+    cmd.args([
+        "--headless=new",
+        "--incognito",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--metrics-recording-only",
+        "--mute-audio",
+        "--blink-settings=imagesEnabled=false",
+        "--window-size=1280,900",
+        "--virtual-time-budget=5500",
+        "--dump-dom",
+    ]);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
+    if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
+        // Chromium accepts socks5:// (and routes DNS through socks5 by default when proxy-server is socks5://).
+        let normalized = proxy.replacen("socks5h://", "socks5://", 1);
+        cmd.arg(format!("--proxy-server={normalized}"));
+    }
+    cmd.arg(target_url);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        LssError::ToolMissing {
+            tool: chrome_bin.to_string(),
+            hint: format!("failed to spawn headless Chromium ({e})"),
+        }
+    })?;
+
+    let wait_budget = Duration::from_secs(timeout_secs.clamp(8, 25));
+    let res = tokio::time::timeout(wait_budget, child.wait_with_output()).await;
+    let _ = std::fs::remove_dir_all(&profile_dir);
+
+    let output = res
+        .map_err(|_| LssError::Upstream {
+            provider: "headless_chromium".to_string(),
+            message: format!(
+                "headless Chromium timed out after {}s",
+                wait_budget.as_secs()
+            ),
+        })?
+        .map_err(|e| LssError::Upstream {
+            provider: "headless_chromium".to_string(),
+            message: e.to_string(),
+        })?;
+
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err(LssError::Upstream {
+            provider: "headless_chromium".to_string(),
+            message: format!("headless Chromium exited {}", output.status),
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn fetch_via_custom_renderer(
+    target_url: &str,
+    renderer_base: &str,
+    net: &NetworkConfig,
+) -> Result<String> {
+    let mut local_net = net.clone();
+    local_net.allow_private_urls = true;
+    let client = build_client(&local_net, None)?;
+
+    let encoded = urlencoding_component(target_url);
+    let endpoint = if renderer_base.contains("{url}") {
+        renderer_base.replace("{url}", &encoded)
+    } else if renderer_base.contains('?') {
+        format!("{renderer_base}&url={encoded}")
+    } else {
+        format!("{renderer_base}?url={encoded}")
+    };
+
+    let resp = client
+        .get(&endpoint)
+        .timeout(Duration::from_secs(net.timeout_secs.max(15)))
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "custom_renderer".to_string(),
+            message: format!("failed to call renderer: {e}"),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "custom_renderer".to_string(),
+            message: format!("renderer returned HTTP {}", resp.status()),
+        });
+    }
+    resp.text().await.map_err(|e| LssError::Upstream {
+        provider: "custom_renderer".to_string(),
+        message: e.to_string(),
     })
 }
 

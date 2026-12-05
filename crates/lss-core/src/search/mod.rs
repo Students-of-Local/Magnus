@@ -1,5 +1,6 @@
 pub mod amazon;
 pub mod archives;
+pub mod custom_sources;
 pub mod knowledge;
 pub mod operators;
 pub mod searxng;
@@ -76,8 +77,16 @@ impl Default for SearchOptions {
 /// Expand convenient source presets (`all`, `web`, `archives`, `gems`, `media`, `commerce`).
 pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
+    let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
-        match item.trim().to_ascii_lowercase().as_str() {
+        let key = item.trim().to_ascii_lowercase();
+        // Append any user/agent-registered custom sources subscribed to this preset.
+        for cs in &custom_registry {
+            if cs.enabled && cs.presets.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+                out.push(cs.name.clone());
+            }
+        }
+        match key.as_str() {
             "all" => {
                 out.extend(
                     [
@@ -284,6 +293,10 @@ pub async fn meta_search(
         let cfg_clone = cfg.clone();
         let tr = opts.time_range.clone();
         let pool_clone = proxy_pool.cloned();
+        let proxy_clone = transport.proxy_url.clone();
+        let via_tor_flag = transport.via_tor;
+        let priv_flag = transport.private_mode;
+        let single_source = sources.len() == 1;
         async move {
             if operators::is_engine_suspended(&src_name) {
                 return (
@@ -383,7 +396,18 @@ pub async fn meta_search(
                     "twitch" => media::search_twitch(&c, &q, per_source).await,
                     "odysee" => media::search_odysee(&c, &q, per_source).await,
                     "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
-                    "amazon" => amazon::search_amazon(&c, &q, per_source, "www.amazon.com").await,
+                    "amazon" => {
+                        amazon::search_amazon_with_config(
+                            &c,
+                            &q,
+                            per_source,
+                            &cfg_clone.search.amazon_domain,
+                            Some(&cfg_clone),
+                            proxy_clone.as_deref(),
+                            priv_flag,
+                        )
+                        .await
+                    }
                     "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
                         .await
                         .map(|x_res| {
@@ -465,20 +489,45 @@ pub async fn meta_search(
                                     .collect()
                             })
                     }
-                    other => Err(crate::error::LssError::InvalidArgument {
-                        field: "sources".to_string(),
-                        message: format!("unrecognized search source '{other}'"),
-                    }),
+                    other => {
+                        if let Some(custom_spec) = custom_sources::get_custom_source(other) {
+                            custom_sources::query_custom_source(
+                                &c,
+                                &custom_spec,
+                                &q,
+                                per_source,
+                                &cfg_clone,
+                                proxy_clone.as_deref(),
+                                via_tor_flag,
+                                priv_flag,
+                            )
+                            .await
+                        } else {
+                            Err(crate::error::LssError::InvalidArgument {
+                                field: "sources".to_string(),
+                                message: format!("unrecognized search source '{other}' (run `lss source list` or `lss source add` to register a custom source)"),
+                            })
+                        }
+                    }
                 }
             };
 
-            let res: Result<Vec<SearchHit>> = match tokio::time::timeout(src_timeout, fut).await {
-                Ok(inner) => inner,
-                Err(_) => Err(crate::error::LssError::Upstream {
-                    provider: src_name.clone(),
-                    message: format!("timed out after {}ms budget", src_timeout.as_millis()),
-                }),
+            let effective_timeout = if single_source || src_name == "amazon" {
+                src_timeout.max(Duration::from_millis(8_500))
+            } else {
+                src_timeout
             };
+            let res: Result<Vec<SearchHit>> =
+                match tokio::time::timeout(effective_timeout, fut).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(crate::error::LssError::Upstream {
+                        provider: src_name.clone(),
+                        message: format!(
+                            "timed out after {}ms budget",
+                            effective_timeout.as_millis()
+                        ),
+                    }),
+                };
 
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             match res {

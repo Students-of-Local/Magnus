@@ -6,7 +6,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 15-tool MCP server for Local Studio Search.
+ * Lean, composable 16-tool MCP server for Local Studio Search.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
@@ -372,6 +372,36 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       const report = await client.scan(args);
       return {
         content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "source_manage",
+    "Dynamically add, list, live-test, or remove custom search sources, OPDS/HTML catalogs, RSS feeds, or JSON APIs (including optional CSS/JSON selectors and 5-tier browser rendering) without recompiling. Once added, any source works immediately in search, answer, similar, and research.",
+    {
+      action: z.enum(["add", "list", "remove", "test"]).describe("Registry action"),
+      name: z.string().optional().describe("Short source slug (required for add/remove/test)"),
+      url: z.string().optional().describe("URL template with {query} or base URL (required for add)"),
+      kind: z.enum(["auto", "html", "json", "opds", "rss"]).optional(),
+      category: z.string().optional().describe("Category label such as catalog, web, commerce, paper, forum"),
+      presets: z.array(z.string()).optional().describe("Presets to subscribe this source to (e.g. ['books', 'gems'])"),
+      itemSelector: z.string().optional().describe("Optional CSS selector (HTML) or dotted JSON array path"),
+      titleSelector: z.string().optional().describe("Optional CSS selector or JSON field name for title"),
+      linkSelector: z.string().optional().describe("Optional CSS selector or JSON field name for link/URL"),
+      snippetSelector: z.string().optional().describe("Optional CSS selector or JSON field name for snippet"),
+      useBrowser: z.boolean().optional().describe("Render via Browserless / Local Studio Use / headless Chromium"),
+      query: z.string().optional().describe("Sample query for action='test'"),
+      limit: z.number().int().min(1).max(20).optional().describe("Max sample hits for action='test'"),
+    },
+    async (args) => {
+      const res = await client.sourceManage(args);
+      const text =
+        args.action === "test"
+          ? wrapUntrustedPayload(`source_test:${args.name ?? ""}`, res)
+          : JSON.stringify(res, null, 2);
+      return {
+        content: [{ type: "text", text }],
       };
     },
   );

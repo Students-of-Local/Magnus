@@ -50,7 +50,9 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 2. **Targeted parallel search with operators & live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query site:arxiv.org" --sources gems --hidden-gems --highlights --json
-   lss search "calculus" --sources books --json
+   lss search "anker usb-c cable" --sources amazon --json
+   lss source add mylib --url "https://catalog.example.org/search?q={query}" --preset books
+   lss source test mylib --query "linear algebra" --json
    lss archive catalog "topic" --url "https://catalog.example.org" --json
    ```
 3. **Firecrawl-class scrape, zero-LLM structured extract, crawl, `llms.txt` map & unstructured ingestion** (PDF/OCR/EPUB/DOCX/CSV/RSS + BM25 chunks):

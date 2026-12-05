@@ -103,21 +103,18 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         }),
     });
 
-    // 5. Browserless / Local Studio Use escalation
-    let has_browser =
-        cfg.browser.browserless_url.is_some() || cfg.browser.local_studio_browser_bin.is_some();
+    // 5. 5-tier Browserless / Local Studio Use / Headless Chromium escalation
+    let detected_browser = lss_core::crawl::browser::detect_available_browser(&cfg.browser);
     checks.push(CheckItem {
         name: "browser_escalation".to_string(),
-        ok: has_browser,
-        detail: if let Some(u) = &cfg.browser.browserless_url {
-            format!("Browserless configured ({u})")
-        } else if let Some(b) = &cfg.browser.local_studio_browser_bin {
-            format!("Local Studio Use configured ({b})")
+        ok: detected_browser.is_some(),
+        detail: if let Some(b) = &detected_browser {
+            format!("{} ready ({})", b.kind, b.target)
         } else {
-            "not configured (pure Rust HTTP + Wayback recovery active)".to_string()
+            "not detected (pure Rust HTTP + Wayback recovery active)".to_string()
         },
-        hint: (!has_browser).then(|| {
-            "Optional: set LSS_BROWSERLESS_URL or [browser].local_studio_browser_bin for JS-only SPAs".to_string()
+        hint: detected_browser.is_none().then(|| {
+            "Optional: set LSS_BROWSERLESS_URL, LSS_CHROME_BIN, or install Chromium / local-studio-browser for JS-only SPAs".to_string()
         }),
     });
 

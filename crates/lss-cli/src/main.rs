@@ -19,6 +19,7 @@ use lss_core::media;
 use lss_core::proxy::ProxyPool;
 use lss_core::research::{ResearchOptions, deep_research};
 use lss_core::scanner::{self, CustomSigDb};
+use lss_core::search::custom_sources::{self, CustomSourceSpec};
 use lss_core::search::{SearchOptions, archives, knowledge, meta_search};
 use lss_core::security::{UNTRUSTED_DATA_NOTICE, wrap_untrusted_content};
 use lss_core::x;
@@ -307,6 +308,12 @@ enum Commands {
         no_hash: bool,
     },
 
+    /// Add, list, test, or remove custom search engines, OPDS/HTML catalogs, or JSON/RSS APIs without recompiling
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
+
     /// Manage local response cache (e.g. `lss cache clear` for zero-trace cleanup)
     Cache {
         #[command(subcommand)]
@@ -331,6 +338,59 @@ enum Commands {
 
     /// Check installed binaries, Liquid d1-Omni-2B server, proxies, debrid, and optional integrations
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum SourceAction {
+    /// Register or update a custom search source or catalog (saved to 0600 sources.json)
+    Add {
+        /// Short source name (used with `--sources <name>`)
+        name: String,
+        /// URL template with `{query}` (e.g. "https://catalog.example.org/search?q={query}") or base URL
+        #[arg(long)]
+        url: String,
+        /// Parser mode: auto (default), html, json, opds, or rss
+        #[arg(long, default_value = "auto")]
+        kind: String,
+        /// Category label (catalog, web, commerce, paper, forum)
+        #[arg(long, default_value = "catalog")]
+        category: String,
+        /// Optional comma-separated presets to join automatically (e.g. books,gems)
+        #[arg(long)]
+        preset: Option<String>,
+        /// Optional custom header (`Name: Value`, repeatable)
+        #[arg(long)]
+        header: Vec<String>,
+        /// Optional CSS selector (HTML) or JSON array path (JSON) for result items
+        #[arg(long)]
+        item_selector: Option<String>,
+        /// Optional CSS selector (HTML) or JSON field name for item title
+        #[arg(long)]
+        title_selector: Option<String>,
+        /// Optional CSS selector (HTML) or JSON field name for item URL
+        #[arg(long)]
+        link_selector: Option<String>,
+        /// Optional CSS selector (HTML) or JSON field name for item snippet
+        #[arg(long)]
+        snippet_selector: Option<String>,
+        /// Render page via the 5-tier browser escalation stack before parsing
+        #[arg(long)]
+        browser: bool,
+    },
+    /// List registered custom sources (with header values redacted)
+    List,
+    /// Remove a custom source by name
+    Remove { name: String },
+    /// Live-test a registered custom source against a sample query
+    Test {
+        name: String,
+        #[arg(long, default_value = "rust")]
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        proxy: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1502,6 +1562,179 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
+        },
+
+        Commands::Source { action } => match action {
+            SourceAction::Add {
+                name,
+                url,
+                kind,
+                category,
+                preset,
+                header,
+                item_selector,
+                title_selector,
+                link_selector,
+                snippet_selector,
+                browser,
+            } => {
+                let mut headers = BTreeMap::new();
+                for h in header {
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+                let spec = CustomSourceSpec {
+                    name,
+                    url_template: url,
+                    kind: kind.to_ascii_lowercase(),
+                    category: category.to_ascii_lowercase(),
+                    presets: parse_csv_opt(preset),
+                    headers,
+                    item_selector,
+                    title_selector,
+                    link_selector,
+                    snippet_selector,
+                    use_browser: browser,
+                    enabled: true,
+                };
+                let (saved, path) = custom_sources::upsert_custom_source(spec)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "source": saved.redacted(),
+                            "registry_path": path
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "Registered custom source '{}' -> {} (saved to {})",
+                        saved.name,
+                        saved.url_template,
+                        path.display()
+                    );
+                    println!(
+                        "Test it now: lss source test {} --query \"example\" --json",
+                        saved.name
+                    );
+                }
+            }
+            SourceAction::List => {
+                let list: Vec<CustomSourceSpec> = custom_sources::load_custom_sources()
+                    .into_iter()
+                    .map(|s| s.redacted())
+                    .collect();
+                let path = custom_sources::sources_registry_path().ok();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "registry_path": path,
+                            "count": list.len(),
+                            "sources": list
+                        }))
+                        .unwrap()
+                    );
+                } else if list.is_empty() {
+                    println!(
+                        "No custom sources registered yet. Add one with:\n  lss source add <name> --url \"https://example.org/search?q={{query}}\" --preset books"
+                    );
+                } else {
+                    for s in &list {
+                        println!(
+                            "- {} [{} | presets: {:?} | browser: {}] -> {}",
+                            s.name, s.kind, s.presets, s.use_browser, s.url_template
+                        );
+                    }
+                }
+            }
+            SourceAction::Remove { name } => {
+                let removed = custom_sources::remove_custom_source(&name)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "name": name,
+                            "removed": removed
+                        }))
+                        .unwrap()
+                    );
+                } else if removed {
+                    println!("Removed custom source '{name}'.");
+                } else {
+                    println!("Custom source '{name}' was not found.");
+                }
+            }
+            SourceAction::Test {
+                name,
+                query,
+                limit,
+                proxy,
+            } => {
+                let spec = custom_sources::get_custom_source(&name).ok_or_else(|| {
+                    LssError::InvalidArgument {
+                        field: "name".to_string(),
+                        message: format!(
+                            "custom source '{name}' not found (run `lss source list`)"
+                        ),
+                    }
+                })?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                let client = build_client_with_privacy(
+                    &cfg.network,
+                    transport.proxy_url.as_deref(),
+                    transport.private_mode,
+                )?;
+                let started = std::time::Instant::now();
+                let hits = custom_sources::query_custom_source(
+                    &client,
+                    &spec,
+                    &query,
+                    limit,
+                    &cfg,
+                    transport.proxy_url.as_deref(),
+                    transport.via_tor,
+                    transport.private_mode,
+                )
+                .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "safety_notice": UNTRUSTED_DATA_NOTICE,
+                            "source": spec.name,
+                            "query": query,
+                            "elapsed_ms": elapsed_ms,
+                            "total_hits": hits.len(),
+                            "hits": hits
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "Custom source '{}' returned {} hit(s) in {}ms",
+                        spec.name,
+                        hits.len(),
+                        elapsed_ms
+                    );
+                    for (i, h) in hits.iter().enumerate() {
+                        println!("{}. {} -> {}", i + 1, h.title, h.url);
+                    }
+                }
             }
         },
 

@@ -85,6 +85,8 @@ pub struct SearchConfig {
     pub tavily_api_key: Option<String>,
     #[serde(default)]
     pub custom_catalog_urls: Vec<String>,
+    #[serde(default = "default_amazon_domain")]
+    pub amazon_domain: String,
     #[serde(default = "default_search_limit")]
     pub default_limit: usize,
     #[serde(default = "default_sources")]
@@ -99,13 +101,14 @@ impl Default for SearchConfig {
             exa_api_key: None,
             tavily_api_key: None,
             custom_catalog_urls: Vec::new(),
+            amazon_domain: default_amazon_domain(),
             default_limit: default_search_limit(),
             default_sources: default_sources(),
         }
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BrowserConfig {
     /// Browserless HTTP/CDP base URL (for example http://127.0.0.1:3000)
     #[serde(default)]
@@ -115,6 +118,28 @@ pub struct BrowserConfig {
     /// Optional local-studio-browser CLI path for Local Studio Use escalation
     #[serde(default)]
     pub local_studio_browser_bin: Option<String>,
+    /// Optional headless Chromium/Chrome/Brave binary path (auto-detected if unset & auto_detect_local=true)
+    #[serde(default)]
+    pub chrome_bin: Option<String>,
+    /// Optional generic HTTP HTML renderer URL (e.g. Lightpanda / Splash accepting `?url=...`)
+    #[serde(default)]
+    pub renderer_url: Option<String>,
+    /// Automatically detect local headless Chromium/Chrome/Brave or local-studio-browser for JS escalation
+    #[serde(default = "default_true")]
+    pub auto_detect_local: bool,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            browserless_url: None,
+            browserless_token: None,
+            local_studio_browser_bin: None,
+            chrome_bin: None,
+            renderer_url: None,
+            auto_detect_local: true,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -316,6 +341,12 @@ fn default_liquid_timeout_secs() -> u64 {
 fn default_max_media_bytes() -> usize {
     12 * 1024 * 1024
 }
+fn default_amazon_domain() -> String {
+    "www.amazon.com".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 fn default_tor_socks_url() -> String {
     "socks5h://127.0.0.1:9050".to_string()
 }
@@ -438,6 +469,26 @@ impl Config {
             && !v.is_empty()
         {
             self.browser.browserless_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_CHROME_BIN")
+            && !v.is_empty()
+        {
+            self.browser.chrome_bin = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_LOCAL_STUDIO_BROWSER_BIN")
+            && !v.is_empty()
+        {
+            self.browser.local_studio_browser_bin = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_RENDERER_URL")
+            && !v.is_empty()
+        {
+            self.browser.renderer_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_AMAZON_DOMAIN")
+            && !v.is_empty()
+        {
+            self.search.amazon_domain = v;
         }
         if let Ok(v) = std::env::var("LSS_LIQUID_URL")
             && !v.is_empty()

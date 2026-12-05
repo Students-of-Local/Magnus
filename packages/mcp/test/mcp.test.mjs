@@ -102,8 +102,9 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
-test("MCP server over stdio exposes all 15 tools, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
+test("MCP server over stdio exposes all 16 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
+  const tmpSourcesFile = path.join(mkdtempSync(path.join(tmpdir(), "lss-mcp-src-")), "sources.json");
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [cliEntry],
@@ -111,6 +112,7 @@ test("MCP server over stdio exposes all 15 tools, scans threats, ingests & extra
       ...process.env,
       LSS_BIN: resolveLssBinary(),
       LSS_ALLOW_PRIVATE_URLS: "1",
+      LSS_SOURCES_FILE: tmpSourcesFile,
     },
   });
   const mcp = new Client({ name: "lss-test-client", version: "0.1.0" });
@@ -134,8 +136,37 @@ test("MCP server over stdio exposes all 15 tools, scans threats, ingests & extra
       "scrape",
       "search",
       "similar",
+      "source_manage",
       "x_search",
     ]);
+
+    // Verify dynamic agent-extensible custom source registration + removal via MCP.
+    const addSrc = await mcp.callTool({
+      name: "source_manage",
+      arguments: {
+        action: "add",
+        name: "my_catalog",
+        url: `${baseUrl}/article?q={query}`,
+        kind: "html",
+        presets: ["books"],
+      },
+    });
+    const addJson = JSON.parse(addSrc.content[0].text);
+    assert.equal(addJson.ok, true);
+    assert.equal(addJson.source.name, "my_catalog");
+
+    const listSrc = await mcp.callTool({
+      name: "source_manage",
+      arguments: { action: "list" },
+    });
+    const listJson = JSON.parse(listSrc.content[0].text);
+    assert.equal(listJson.count, 1);
+
+    const rmSrc = await mcp.callTool({
+      name: "source_manage",
+      arguments: { action: "remove", name: "my_catalog" },
+    });
+    assert.equal(JSON.parse(rmSrc.content[0].text).removed, true);
 
     // Verify ultrafast Rust AV + prompt-injection scan tool over MCP.
     const scanRes = await mcp.callTool({

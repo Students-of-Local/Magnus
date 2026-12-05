@@ -718,3 +718,60 @@ async fn ssrf_connect_time_dns_and_redirect_policy_block_loopback_and_map_reads_
         serde_json::json!(["security@example.org"])
     );
 }
+
+#[tokio::test]
+async fn agent_can_register_and_query_custom_source_end_to_end() {
+    use lss_core::search::custom_sources::{CustomSourceSpec, query_custom_source};
+
+    let app = Router::new().route(
+        "/catalog",
+        get(|| async {
+            Html(
+                r#"<html><body>
+                  <div class="book-card">
+                    <h3 class="book-title">Designing Data-Intensive Applications</h3>
+                    <a class="book-link" href="/record/ddia-2026">Open Record</a>
+                    <p class="book-meta">Distributed systems, storage engines, consensus</p>
+                  </div>
+                </body></html>"#,
+            )
+        }),
+    );
+
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    let client = build_client(&cfg.network, None).unwrap();
+
+    let spec = CustomSourceSpec {
+        name: "local_test_catalog".to_string(),
+        url_template: format!("http://{addr}/catalog?q={{query}}"),
+        kind: "html".to_string(),
+        category: "catalog".to_string(),
+        presets: vec!["books".to_string()],
+        headers: std::collections::BTreeMap::new(),
+        item_selector: Some("div.book-card".to_string()),
+        title_selector: Some("h3.book-title".to_string()),
+        link_selector: Some("a.book-link".to_string()),
+        snippet_selector: Some("p.book-meta".to_string()),
+        use_browser: false,
+        enabled: true,
+    };
+
+    let hits = query_custom_source(
+        &client,
+        &spec,
+        "distributed systems",
+        5,
+        &cfg,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, "local_test_catalog");
+    assert_eq!(hits[0].title, "Designing Data-Intensive Applications");
+    assert_eq!(hits[0].url, format!("http://{addr}/record/ddia-2026"));
+}

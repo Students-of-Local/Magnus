@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 8.7 MB (`lto = "fat"`), starts in milliseconds with zero runtime dependencies (no Docker, Redis, or Python stack), and needs zero API keys out of the box.
+The stripped release binary is 9.0 MB (`lto = "fat"`), starts in milliseconds with zero runtime dependencies (no Docker, Redis, or Python stack), and needs zero API keys out of the box.
 
 ## Why use `lss` over Exa, Firecrawl, or SearXNG?
 
@@ -30,7 +30,7 @@ cargo build --release --bin lss
 ./target/release/lss doctor
 ```
 
-Register the 15-tool stdio MCP server in Claude Code, Codex, Cursor, or Antigravity:
+Register the 16-tool stdio MCP server in Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 claude mcp add --scope user local-studio-search -- node /path/to/local-studio-search/packages/mcp/dist/cli.js
@@ -63,6 +63,11 @@ lss similar "https://arxiv.org/abs/1706.03762" --json
 # Search with operators, domain filters, and live BM25 passage highlights
 lss search "rust async site:github.com -site:medium.com" --sources gems --highlights --json
 
+# Dynamically add ANY custom catalog, niche search engine, RSS feed, or JSON API (zero recompile)
+lss source add mylib --url "https://catalog.example.org/search?q={query}" --preset books,gems
+lss source test mylib --query "linear algebra" --json
+lss search "linear algebra" --sources mylib --json
+
 # Deep multi-wave research dossier (JSON)
 lss research "LFM3 d1-Omni-2B architecture" --crawl-top 4 --json
 ```
@@ -81,7 +86,7 @@ lss extract "https://arxiv.org/abs/1706.03762" --fields "title,author,date,summa
 ```
 
 - Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy. Remote PDFs, EPUBs, DOCX, CSVs, and RSS feeds automatically route through the unstructured ingestion engine (`rust_ingest_*`).
-- Tier 2: Optional Browserless CDP (`LSS_BROWSERLESS_URL`) or Local Studio Use (`local-studio-browser`) escalation for JS-only SPAs.
+- Tier 2: Automatic 5-tier browser escalation for JS-only SPAs and e-commerce pages: Browserless v2 (`LSS_BROWSERLESS_URL`, blocking images/fonts/media for speed) -> Local Studio Use (`local-studio-browser`) -> auto-detected local headless Chromium/Chrome/Brave (`--headless=new --dump-dom` in an isolated ephemeral profile deleted on exit, respecting `--proxy`/`--tor`) -> generic renderer (`LSS_RENDERER_URL`, e.g. Lightpanda).
 - Tier 3: Automatic Wayback Machine CDX snapshot recovery for unreachable, 403, or deleted pages (`--no-archive` disables it).
 - Anti-bot challenge pages fail closed with `challenge_blocked`; `lss` does not attempt to bypass CAPTCHAs.
 - Measured live: ingesting, scanning, chunking (1,146 chunks), and BM25-ranking the full 1.23 MB Project Gutenberg EPUB of *Moby Dick* finishes in **90 ms**; ingesting and BM25-ranking the arXiv PDF `1706.03762` finishes in **122 ms**.
@@ -147,7 +152,7 @@ Start the loopback HTTP API (`127.0.0.1:8787` by default):
 lss serve --bind 127.0.0.1:8787
 ```
 
-The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 15 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
+The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 16 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `source_manage`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
 
 When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is required (fail-closed, constant-time Bearer token auth, 2 MB body cap, strict no-store/nosniff/no-referrer headers).
 

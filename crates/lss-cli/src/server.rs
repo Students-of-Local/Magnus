@@ -70,6 +70,7 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/ingest", post(api_ingest))
         .route("/v1/scan", post(api_scan))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
+        .route("/v1/sources", get(api_sources_list).post(api_sources_add))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
@@ -682,4 +683,24 @@ async fn api_debrid_resolve(
     .await
     .map(|r| Json(json!(r)))
     .map_err(err_resp)
+}
+
+async fn api_sources_list() -> Json<Value> {
+    let list: Vec<_> = lss_core::search::custom_sources::load_custom_sources()
+        .into_iter()
+        .map(|s| s.redacted())
+        .collect();
+    Json(json!({ "count": list.len(), "sources": list }))
+}
+
+async fn api_sources_add(
+    Json(spec): Json<lss_core::search::custom_sources::CustomSourceSpec>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (saved, path) =
+        lss_core::search::custom_sources::upsert_custom_source(spec).map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "source": saved.redacted(),
+        "registry_path": path
+    })))
 }

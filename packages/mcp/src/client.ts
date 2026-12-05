@@ -592,6 +592,45 @@ export class LssClient {
     return this.execJson<DebridResolution>(args);
   }
 
+  async sourceManage(params: {
+    action: "add" | "list" | "remove" | "test";
+    name?: string;
+    url?: string;
+    kind?: "auto" | "html" | "json" | "opds" | "rss";
+    category?: string;
+    presets?: string[];
+    itemSelector?: string;
+    titleSelector?: string;
+    linkSelector?: string;
+    snippetSelector?: string;
+    useBrowser?: boolean;
+    query?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    if (params.action === "list") {
+      return this.execJson<Record<string, unknown>>(["source", "list"]);
+    }
+    if (params.action === "remove") {
+      return this.execJson<Record<string, unknown>>(["source", "remove", params.name ?? ""]);
+    }
+    if (params.action === "test") {
+      const args = ["source", "test", params.name ?? ""];
+      if (params.query) args.push("--query", params.query);
+      if (params.limit) args.push("--limit", String(params.limit));
+      return this.execJson<Record<string, unknown>>(args);
+    }
+    const args = ["source", "add", params.name ?? "", "--url", params.url ?? ""];
+    if (params.kind) args.push("--kind", params.kind);
+    if (params.category) args.push("--category", params.category);
+    if (params.presets?.length) args.push("--preset", params.presets.join(","));
+    if (params.itemSelector) args.push("--item-selector", params.itemSelector);
+    if (params.titleSelector) args.push("--title-selector", params.titleSelector);
+    if (params.linkSelector) args.push("--link-selector", params.linkSelector);
+    if (params.snippetSelector) args.push("--snippet-selector", params.snippetSelector);
+    if (params.useBrowser) args.push("--browser");
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
   async doctor(): Promise<DoctorReport> {
     return this.execJson<DoctorReport>(["doctor"]);
   }

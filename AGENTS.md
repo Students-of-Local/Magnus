@@ -7,7 +7,7 @@ Local Studio Search (`lss`) combines a compiled Rust search/crawl/media/decision
 - `crates/lss-core/src/security.rs` and `http.rs`: fail-closed socket-time SSRF and `.onion` DNS-leak protection (`SafePublicResolver` + per-hop redirect validator), credential redaction, invisible Unicode stripping, fence-escape neutralization, constant-time auth helper, and `UNTRUSTED_DATA_NOTICE` framing.
 - `crates/lss-core/src/cache.rs`: bounded owner-only (`0700`/`0600`) memory + disk TTL cache (`LSS_NO_CACHE=1`, `lss cache clear`).
 - `crates/lss-core/src/scanner.rs`: multi-core SIMD Aho-Corasick + hardware SHA-256 ClamAV-compatible malware, zip-bomb, masquerade, and prompt-injection scanner.
-- `crates/lss-core/src/search/`: parallel fan-out search across 28 sources (`web`, `knowledge`, `archives`, `amazon`, `searxng`, plus `operators.rs` for `site:`/`-site:`/`filetype:`/`intitle:` and adaptive per-engine circuit breaker) with Reciprocal Rank Fusion, hidden-gem boosting, and live highlights.
+- `crates/lss-core/src/search/`: parallel fan-out search across 28 built-in sources (`web`, `knowledge`, `archives`, `amazon` 3-tier product search, `searxng`, `operators.rs` for `site:`/`-site:`/`filetype:`/`intitle:` and adaptive circuit breaker) plus `custom_sources.rs` (agent-extensible `sources.json` registry for adding HTML/JSON/OPDS/RSS sources without recompiling).
 - `crates/lss-core/src/answer.rs`: local Exa-class grounded citation-backed `answer_query` and `find_similar` engines.
 - `crates/lss-core/src/extract.rs`: local zero-LLM Firecrawl-class 5-layer structured JSON field extractor (`lss extract`).
 - `crates/lss-core/src/ingest.rs`: unstructured document ingestion (PDF/OCR, EPUB, DOCX/PPTX/ODT, CSV/TSV, RSS/XML, JSON/JSONL, images) with entity extraction and Okapi BM25 chunking.
@@ -17,7 +17,7 @@ Local Studio Search (`lss`) combines a compiled Rust search/crawl/media/decision
 - `crates/lss-core/src/debrid.rs` and `download.rs`: fail-closed privacy-first downloader (BYOK cloud download APIs -> Tor SOCKS5h -> verified proxy) with automatic malware quarantine.
 - `crates/lss-core/src/liquid.rs`: Liquid AI `d1-Omni-2B` / `d1-2B` `/v1/systemone` client for single-forward-pass text, image, audio, and video decisions and search reranking.
 - `crates/lss-core/src/research.rs`: concurrent multi-wave autonomous deep research with hidden-gem pivot queries.
-- `packages/mcp/`: TypeScript SDK (`LssClient`) and 15-tool stdio MCP server (`local-studio-search-mcp`).
+- `packages/mcp/`: TypeScript SDK (`LssClient`) and 16-tool stdio MCP server (`local-studio-search-mcp`).
 
 ## Verification
 

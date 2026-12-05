@@ -123,9 +123,14 @@ pub async fn scrape_url(
 
     // Optional direct browser mode when requested.
     if opts.use_browser
-        && let Some((html, tier)) =
-            browser::fetch_via_browser_escalation(validated.as_str(), &cfg.browser, &cfg.network)
-                .await?
+        && let Some((html, tier)) = browser::fetch_via_browser_escalation_with_transport(
+            validated.as_str(),
+            &cfg.browser,
+            &cfg.network,
+            chosen_proxy.as_deref(),
+            transport.private_mode,
+        )
+        .await?
     {
         return Ok(build_scrape_result(
             validated.as_str(),
@@ -292,9 +297,14 @@ pub async fn scrape_url(
 
     // If HTTP 403/429/503 or JS-only empty shell, escalate cleanly.
     if (fetched.status == 403 || fetched.status == 503 || extracted.js_heavy_detected)
-        && let Ok(Some((html, tier))) =
-            browser::fetch_via_browser_escalation(&fetched.final_url, &cfg.browser, &cfg.network)
-                .await
+        && let Ok(Some((html, tier))) = browser::fetch_via_browser_escalation_with_transport(
+            &fetched.final_url,
+            &cfg.browser,
+            &cfg.network,
+            chosen_proxy.as_deref(),
+            transport.private_mode,
+        )
+        .await
     {
         return Ok(build_scrape_result(
             validated.as_str(),
