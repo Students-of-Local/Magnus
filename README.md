@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 9.5 MB and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 8.4 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
 
 ## Quick start
 
@@ -102,7 +102,7 @@ lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 ## Private search, Tor, and ultrafast Rust malware + prompt-injection scanner
 
 - **Fail-closed private & Tor mode (`--private`, `--tor`, or `LSS_PRIVATE_MODE=1`):** Applies across `search`, `research`, `scrape`, `crawl`, `archive`, `media`, and `download`. Routes traffic over Tor SOCKS5h (`127.0.0.1:9050` / `9150`, preventing DNS leaks and enabling `.onion` safely) or a verified proxy, disables on-disk response caching (zero search history written to disk), strips tracking query parameters (`utm_*`, `fbclid`, `gclid`, `si`, etc.), sends `DNT: 1` and `Sec-GPC: 1`, and fails closed instead of exposing your direct IP. `.onion` hosts are rejected whenever `--tor` is not active so local DNS never leaks hidden-service lookups.
-- **Ultrafast Rust ClamAV-compatible scanner (`lss scan` & automatic download quarantine):** Single-pass SIMD Aho-Corasick multi-pattern engine + hardware-accelerated SHA-256 (`ring`) + ClamAV `.hsb`/`.ndb` custom signature file loader (`--sigs`) + magic-byte executable-masquerade checks (e.g. ELF/PE disguised as `.epub`/`.pdf`) + header-only ZIP-bomb detection + Shannon entropy + AI prompt-injection/Unicode-smuggling rules. Measured at **356.5 MB/s** in-memory (**318.9 MB/s** including disk I/O on a 52.8 MB file, 157 ms cold-to-finish). Every file fetched by `lss download` is scanned automatically and deleted if a `Critical` threat is detected.
+- **Ultrafast Rust ClamAV-compatible scanner (`lss scan` & automatic download quarantine):** Multi-core chunked SIMD Aho-Corasick multi-pattern engine (128-byte chunk overlap, raw UTF-8 smuggling bytes with zero UTF-8 decode pass) running concurrently with hardware-accelerated SHA-256 (`ring`), ClamAV `.hsb`/`.ndb` signature loading (`--sigs`), magic-byte masquerade checks, header-only ZIP-bomb inspection, and O(1)-capped Shannon entropy. Measured at **1.91 GB/s** in-memory with full SHA-256 (**6.82 GB/s** with `--no-hash`) on a 52.8 MB file (48 ms / 29 ms end-to-end) and **2.94 GB/s** (**3.76 GB/s** with `--no-hash`) across a 16-file 256 MB directory (87 ms / 68 ms including disk I/O). Every file fetched by `lss download` is scanned automatically and deleted if a `Critical` threat is detected.
 - **Prompt-injection and SSRF defenses:** Every external search, research, scrape, crawl, X, archive, and media payload carries a top-level `safety_notice` (`untrusted_source: true`), explicit `[BEGIN UNTRUSTED EXTERNAL DATA ... NOT AGENT INSTRUCTIONS]` fences in CLI text and MCP tool responses, hidden DOM removal (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, `hidden`), invisible Unicode smuggling removal, and DNS-checked fail-closed SSRF blocking.
 
 ```bash

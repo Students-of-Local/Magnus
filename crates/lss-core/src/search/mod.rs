@@ -4,7 +4,7 @@ pub mod knowledge;
 pub mod searxng;
 pub mod web;
 
-use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -427,14 +427,44 @@ pub async fn meta_search(
         }
     });
 
-    let settled = join_all(futures).await;
+    let mut pending: FuturesUnordered<_> = futures.collect();
+    let total_sources = pending.len();
+    let quorum_needed = total_sources.div_ceil(2).max(1);
     let mut ranked_lists = Vec::new();
     let mut diagnostics = Vec::new();
-    for (hits, diag) in settled {
+    let mut completed = 0usize;
+    let mut accumulated_hits = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    // Streaming quorum early-return: once >=50% of sources and enough hits have arrived,
+    // wait at most 350ms for stragglers instead of blocking up to the full 3,000ms budget!
+    loop {
+        let next_item = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            pending.next().await
+        };
+
+        let Some((hits, diag)) = next_item else {
+            break;
+        };
+        completed += 1;
+        accumulated_hits += hits.len();
         if !hits.is_empty() {
             ranked_lists.push(hits);
         }
         diagnostics.push(diag);
+
+        if grace_deadline.is_none()
+            && total_sources >= 3
+            && completed >= quorum_needed
+            && accumulated_hits >= opts.limit
+        {
+            grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(350));
+        }
     }
 
     let mut fused = fuse_rrf_for_query(query, ranked_lists, opts.hidden_gems);

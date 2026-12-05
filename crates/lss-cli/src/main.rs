@@ -223,6 +223,9 @@ enum Commands {
         /// Exit with status code 2 if any threat or prompt-injection finding is detected
         #[arg(long)]
         fail_on_threat: bool,
+        /// Skip SHA-256 hashing for maximum multi-GB/s pure SIMD pattern and heuristic throughput
+        #[arg(long)]
+        no_hash: bool,
     },
 
     /// Start lightweight local HTTP JSON server (loopback only by default)
@@ -1109,13 +1112,20 @@ async fn run(cli: Cli) -> Result<()> {
             text,
             sigs,
             fail_on_threat,
+            no_hash,
         } => {
             let custom_db = match sigs.as_deref() {
                 Some(p) => Some(CustomSigDb::load_clamav_file(p)?),
                 None => None,
             };
+            let compute_sha256 = !no_hash;
             if let Some(raw_text) = text {
-                let report = scanner::scan_bytes(raw_text.as_bytes(), "<text>", custom_db.as_ref());
+                let report = scanner::scan_bytes_with_options(
+                    raw_text.as_bytes(),
+                    "<text>",
+                    custom_db.as_ref(),
+                    compute_sha256,
+                );
                 let infected = !report.clean;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1135,7 +1145,11 @@ async fn run(cli: Cli) -> Result<()> {
                     std::process::exit(2);
                 }
             } else if let Some(target_path) = path {
-                let batch = scanner::scan_path(&target_path, custom_db.as_ref())?;
+                let batch = scanner::scan_path_with_options(
+                    &target_path,
+                    custom_db.as_ref(),
+                    compute_sha256,
+                )?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&batch).unwrap());
                 } else {

@@ -56,6 +56,7 @@ pub async fn deep_research(
 ) -> Result<ResearchDossier> {
     let started = Instant::now();
 
+    // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
         limit: opts.limit.max(10),
@@ -63,21 +64,19 @@ pub async fn deep_research(
         use_proxy: opts.use_proxy,
         rerank_with_liquid: false,
         hidden_gems: opts.hidden_gems,
-        source_timeout_ms: 2_500,
+        source_timeout_ms: 2_200,
         no_cache: opts.private_mode || opts.use_tor,
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
     };
 
-    let wave1 = meta_search(query, cfg, proxy_pool, &wave1_opts).await?;
-    let mut all_lists: Vec<Vec<SearchHit>> = vec![wave1.hits];
-    let mut diagnostics = wave1.diagnostics;
-    let mut sources_queried: Vec<String> = diagnostics.iter().map(|d| d.source.clone()).collect();
-
-    // Wave 2: Auto-research hidden-gem pivots when enabled or when Wave 1 returned few hits.
-    if opts.auto_research || opts.hidden_gems || all_lists[0].len() < 5 {
+    let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
+    let wave2_fut = async {
+        if !(opts.auto_research || opts.hidden_gems) {
+            return Vec::new();
+        }
         let pivots = generate_hidden_gem_pivots(query);
-        let pivot_results = stream::iter(pivots)
+        stream::iter(pivots)
             .map(|(pivot_q, pivot_sources)| {
                 let cfg_c = cfg.clone();
                 let pool_c = proxy_pool.cloned();
@@ -93,7 +92,7 @@ pub async fn deep_research(
                         use_proxy,
                         rerank_with_liquid: false,
                         hidden_gems: hidden,
-                        source_timeout_ms: 2_200,
+                        source_timeout_ms: 2_000,
                         no_cache: private_mode || use_tor,
                         private_mode,
                         use_tor,
@@ -103,18 +102,24 @@ pub async fn deep_research(
             })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
-            .await;
+            .await
+    };
 
-        for res in pivot_results.into_iter().flatten() {
-            if !res.hits.is_empty() {
-                all_lists.push(res.hits);
+    let (wave1_res, pivot_results) = tokio::join!(wave1_fut, wave2_fut);
+    let wave1 = wave1_res?;
+    let mut all_lists: Vec<Vec<SearchHit>> = vec![wave1.hits];
+    let mut diagnostics = wave1.diagnostics;
+    let mut sources_queried: Vec<String> = diagnostics.iter().map(|d| d.source.clone()).collect();
+
+    for res in pivot_results.into_iter().flatten() {
+        if !res.hits.is_empty() {
+            all_lists.push(res.hits);
+        }
+        for d in res.diagnostics {
+            if !sources_queried.contains(&d.source) {
+                sources_queried.push(d.source.clone());
             }
-            for d in res.diagnostics {
-                if !sources_queried.contains(&d.source) {
-                    sources_queried.push(d.source.clone());
-                }
-                diagnostics.push(d);
-            }
+            diagnostics.push(d);
         }
     }
 

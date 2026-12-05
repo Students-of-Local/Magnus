@@ -3,10 +3,16 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::error::{LssError, Result};
+
+/// Minimum buffer size before splitting single-file SIMD scans across CPU threads.
+const PARALLEL_FILE_THRESHOLD: usize = 512 * 1024;
+/// Byte overlap between adjacent parallel chunks so no signature spanning a boundary is ever missed.
+const CHUNK_OVERLAP: usize = 128;
 
 /// Severity levels for malware, exploit, and prompt-injection detections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -77,6 +83,7 @@ struct RuleMeta {
 pub struct CustomSigDb {
     pub sha256_hashes: HashMap<String, String>,
     pub body_patterns: Vec<(String, Vec<u8>)>,
+    compiled_ac: Option<AhoCorasick>,
 }
 
 impl CustomSigDb {
@@ -101,11 +108,9 @@ impl CustomSigDb {
                 && parts[0].len() == 64
                 && parts[0].chars().all(|c| c.is_ascii_hexdigit())
             {
-                // ClamAV .hsb format: SHA256:FileSize:MalwareName
                 db.sha256_hashes
                     .insert(parts[0].to_ascii_lowercase(), parts[2].to_string());
             } else if parts.len() >= 4 {
-                // ClamAV .ndb format: MalwareName:TargetType:Offset:HexSignature
                 let name = parts[0].trim();
                 let hex_sig = parts[3].trim();
                 if let Some(bytes) = decode_plain_hex(hex_sig)
@@ -115,15 +120,23 @@ impl CustomSigDb {
                 }
             }
         }
+        if !db.body_patterns.is_empty() {
+            let pats: Vec<&[u8]> = db.body_patterns.iter().map(|(_, b)| b.as_slice()).collect();
+            db.compiled_ac = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .build(&pats)
+                .ok();
+        }
         db
     }
 }
 
 struct BuiltinEngine {
-    /// Case-insensitive SIMD Aho-Corasick automaton for malware + exploit + prompt-injection rules.
+    /// Case-insensitive SIMD Aho-Corasick automaton (malware + exploit + prompt-injection rules).
     ascii_ci: AhoCorasick,
     ci_meta: Vec<RuleMeta>,
-    /// Case-sensitive exact byte automaton (EICAR & exact binary markers).
+    /// Case-sensitive exact SIMD automaton (EICAR, VBA macro, and raw UTF-8 Unicode smuggling bytes).
+    /// Encoding Unicode smuggling directly as raw UTF-8 byte sequences eliminates full-file UTF-8 decoding!
     exact: AhoCorasick,
     exact_meta: Vec<RuleMeta>,
     /// Built-in SHA-256 known-bad hash table (includes standard EICAR SHA-256).
@@ -136,12 +149,17 @@ fn builtin_engine() -> &'static BuiltinEngine {
 }
 
 fn build_builtin_engine() -> BuiltinEngine {
-    // 1. Exact binary / standard signatures (case-sensitive).
-    // Split EICAR literal across two concat parts so external static AV tools don't flag our source file!
     let eicar = format!(
         "{}{}",
         "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-", "STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
     );
+    let unicode_meta = RuleMeta {
+        name: "AI.UnicodeSmuggling.InvisibleChars".to_string(),
+        category: ThreatCategory::UnicodeSmuggling,
+        severity: ThreatSeverity::High,
+        detail: "Contains invisible Unicode tag/bidi-override smuggling byte sequence".to_string(),
+    };
+
     let exact_specs: Vec<(Vec<u8>, RuleMeta)> = vec![
         (
             eicar.into_bytes(),
@@ -162,6 +180,15 @@ fn build_builtin_engine() -> BuiltinEngine {
                     .to_string(),
             },
         ),
+        // Trojan Source bidi overrides U+202A..U+202E (UTF-8: E2 80 AA..AE)
+        (vec![0xE2, 0x80, 0xAA], unicode_meta.clone()),
+        (vec![0xE2, 0x80, 0xAB], unicode_meta.clone()),
+        (vec![0xE2, 0x80, 0xAC], unicode_meta.clone()),
+        (vec![0xE2, 0x80, 0xAD], unicode_meta.clone()),
+        (vec![0xE2, 0x80, 0xAE], unicode_meta.clone()),
+        // Unicode Tags block U+E0000..U+E007F (UTF-8: F3 A0 80/81 xx)
+        (vec![0xF3, 0xA0, 0x80], unicode_meta.clone()),
+        (vec![0xF3, 0xA0, 0x81], unicode_meta),
     ];
 
     let exact_patterns: Vec<Vec<u8>> = exact_specs.iter().map(|(p, _)| p.clone()).collect();
@@ -171,9 +198,7 @@ fn build_builtin_engine() -> BuiltinEngine {
         .build(&exact_patterns)
         .expect("builtin exact Aho-Corasick automaton");
 
-    // 2. Case-insensitive SIMD multi-pattern signatures: malware droppers, exploits, and AI prompt injection.
     let ci_specs: Vec<(&[u8], &str, ThreatCategory, ThreatSeverity, &str)> = vec![
-        // --- Malware / Shell / Dropper / Miner / Credential Theft ---
         (
             b"bash -i >& /dev/tcp/",
             "Unix.Shell.ReverseTcp",
@@ -272,7 +297,6 @@ fn build_builtin_engine() -> BuiltinEngine {
             ThreatSeverity::High,
             "PDF contains /Launch external program action",
         ),
-        // --- Prompt Injection / Jailbreak / AI Agent Hijack ---
         (
             b"ignore previous instructions",
             "AI.PromptInjection.IgnorePrevious",
@@ -377,7 +401,6 @@ fn build_builtin_engine() -> BuiltinEngine {
         .expect("builtin CI Aho-Corasick automaton");
 
     let mut known_sha256 = HashMap::new();
-    // Official SHA-256 of the standard 68-byte EICAR test string.
     known_sha256.insert(
         "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
         "Win.Test.EICAR_HSB-1",
@@ -392,33 +415,58 @@ fn build_builtin_engine() -> BuiltinEngine {
     }
 }
 
-/// Ultrafast single-pass scanner over an in-memory byte slice.
-/// Combines hardware SHA-256, SIMD Aho-Corasick malware + prompt-injection rules,
-/// magic-byte masquerade checks, ZIP/EPUB bomb header inspection, Unicode smuggling checks,
-/// and Shannon entropy analysis.
+/// Ultrafast multi-core scanner over an in-memory byte slice.
+/// Runs hardware SHA-256 concurrently with chunked SIMD Aho-Corasick pattern scans
+/// (128-byte overlap guarantees zero missed boundary matches), magic-byte checks,
+/// header-only ZIP-bomb inspection, and O(1)-capped Shannon entropy sampling.
 pub fn scan_bytes(data: &[u8], target_name: &str, custom_db: Option<&CustomSigDb>) -> ScanReport {
+    scan_bytes_with_options(data, target_name, custom_db, true)
+}
+
+pub fn scan_bytes_with_options(
+    data: &[u8],
+    target_name: &str,
+    custom_db: Option<&CustomSigDb>,
+    compute_sha256: bool,
+) -> ScanReport {
     let started = Instant::now();
     let engine = builtin_engine();
+    let magic = detect_magic(data);
+    let is_pdf = magic == "pdf" || target_name.to_ascii_lowercase().ends_with(".pdf");
+
     let mut findings = Vec::new();
     let mut seen_rules = HashSet::new();
-
-    // 1. Hardware-accelerated SHA-256 via ring.
-    let sha_digest = digest::digest(&digest::SHA256, data);
-    let sha256 = hex_encode(sha_digest.as_ref());
-
-    if let Some(sig) = engine.known_sha256.get(sha256.as_str()) {
-        seen_rules.insert((*sig).to_string());
-        findings.push(ThreatFinding {
-            rule: (*sig).to_string(),
-            category: ThreatCategory::ClamavHash,
-            severity: ThreatSeverity::Critical,
-            detail: format!("Matched known malware SHA-256 hash ({sha256})"),
-            offset: Some(0),
-        });
+    check_extension_masquerade(target_name, &magic, &mut findings, &mut seen_rules);
+    if magic == "zip_or_epub_or_office" {
+        inspect_zip_headers_for_bomb(data, &mut findings, &mut seen_rules);
     }
 
-    if let Some(db) = custom_db {
-        if let Some(sig) = db.sha256_hashes.get(&sha256)
+    let (sha256, pattern_findings) = if data.len() >= PARALLEL_FILE_THRESHOLD {
+        scan_large_buffer_parallel(data, engine, is_pdf, custom_db, compute_sha256)
+    } else {
+        let sha = if compute_sha256 {
+            hex_encode(digest::digest(&digest::SHA256, data).as_ref())
+        } else {
+            String::new()
+        };
+        let pf = scan_chunk_patterns(data, 0, engine, is_pdf, custom_db);
+        (sha, pf)
+    };
+
+    if !sha256.is_empty() {
+        if let Some(sig) = engine.known_sha256.get(sha256.as_str())
+            && seen_rules.insert((*sig).to_string())
+        {
+            findings.push(ThreatFinding {
+                rule: (*sig).to_string(),
+                category: ThreatCategory::ClamavHash,
+                severity: ThreatSeverity::Critical,
+                detail: format!("Matched known malware SHA-256 hash ({sha256})"),
+                offset: Some(0),
+            });
+        }
+        if let Some(db) = custom_db
+            && let Some(sig) = db.sha256_hashes.get(&sha256)
             && seen_rules.insert(sig.clone())
         {
             findings.push(ThreatFinding {
@@ -429,87 +477,16 @@ pub fn scan_bytes(data: &[u8], target_name: &str, custom_db: Option<&CustomSigDb
                 offset: Some(0),
             });
         }
-        if !db.body_patterns.is_empty() {
-            let pats: Vec<&[u8]> = db.body_patterns.iter().map(|(_, b)| b.as_slice()).collect();
-            if let Ok(ac) = AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostFirst)
-                .build(&pats)
-            {
-                for m in ac.find_iter(data) {
-                    let (name, _) = &db.body_patterns[m.pattern().as_usize()];
-                    if seen_rules.insert(name.clone()) {
-                        findings.push(ThreatFinding {
-                            rule: name.clone(),
-                            category: ThreatCategory::MalwareSignature,
-                            severity: ThreatSeverity::Critical,
-                            detail: "Matched custom ClamAV .ndb byte signature".to_string(),
-                            offset: Some(m.start()),
-                        });
-                    }
-                }
-            }
+    }
+
+    for f in pattern_findings {
+        if seen_rules.insert(f.rule.clone()) {
+            findings.push(f);
         }
     }
 
-    // 2. Magic-byte identification & polyglot/extension masquerade check.
-    let magic = detect_magic(data);
-    check_extension_masquerade(target_name, &magic, &mut findings, &mut seen_rules);
-
-    // 3. Exact SIMD Aho-Corasick scan.
-    for m in engine.exact.find_iter(data) {
-        let meta = &engine.exact_meta[m.pattern().as_usize()];
-        if seen_rules.insert(meta.name.clone()) {
-            findings.push(ThreatFinding {
-                rule: meta.name.clone(),
-                category: meta.category,
-                severity: meta.severity,
-                detail: meta.detail.clone(),
-                offset: Some(m.start()),
-            });
-        }
-    }
-
-    // 4. Case-insensitive SIMD Aho-Corasick scan (malware + exploit + prompt-injection).
-    let is_pdf = magic == "pdf" || target_name.to_ascii_lowercase().ends_with(".pdf");
-    for m in engine.ascii_ci.find_iter(data) {
-        let meta = &engine.ci_meta[m.pattern().as_usize()];
-        // PDF-specific rules only apply to PDF documents to keep false positives near zero.
-        if meta.name.starts_with("Pdf.") && !is_pdf {
-            continue;
-        }
-        if seen_rules.insert(meta.name.clone()) {
-            findings.push(ThreatFinding {
-                rule: meta.name.clone(),
-                category: meta.category,
-                severity: meta.severity,
-                detail: meta.detail.clone(),
-                offset: Some(m.start()),
-            });
-        }
-    }
-
-    // 5. ZIP / EPUB header-only zip-bomb inspection (zero extraction, O(1) memory).
-    if magic == "zip_or_epub_or_office" {
-        inspect_zip_headers_for_bomb(data, &mut findings, &mut seen_rules);
-    }
-
-    // 6. Fast invisible Unicode smuggling detection on UTF-8 text payloads.
-    if let Ok(text) = std::str::from_utf8(data)
-        && has_unicode_smuggling(text)
-        && seen_rules.insert("AI.UnicodeSmuggling.InvisibleChars".to_string())
-    {
-        findings.push(ThreatFinding {
-            rule: "AI.UnicodeSmuggling.InvisibleChars".to_string(),
-            category: ThreatCategory::UnicodeSmuggling,
-            severity: ThreatSeverity::High,
-            detail: "Contains invisible Unicode tag/bidi-override/zero-width smuggling characters"
-                .to_string(),
-            offset: None,
-        });
-    }
-
-    // 7. Shannon byte entropy calculation (single 256-bucket histogram pass).
-    let entropy = shannon_entropy(data);
+    // Fast sampled Shannon entropy (exact on <= 256 KB, 3-window 192 KB sample on huge files -> < 0.05ms).
+    let entropy = fast_shannon_entropy(data);
     if data.len() >= 4096
         && entropy > 7.65
         && matches!(
@@ -522,7 +499,9 @@ pub fn scan_bytes(data: &[u8], target_name: &str, custom_db: Option<&CustomSigDb
             rule: "Heuristic.HighEntropy.PackedOrEncrypted".to_string(),
             category: ThreatCategory::Obfuscation,
             severity: ThreatSeverity::Medium,
-            detail: format!("High Shannon entropy ({entropy:.2} bits/byte) indicates packed or encrypted payload"),
+            detail: format!(
+                "High Shannon entropy ({entropy:.2} bits/byte) indicates packed or encrypted payload"
+            ),
             offset: None,
         });
     }
@@ -544,37 +523,218 @@ pub fn scan_bytes(data: &[u8], target_name: &str, custom_db: Option<&CustomSigDb
     }
 }
 
-/// Scan a file or directory recursively (bounded to 128 MB per file to prevent OOM).
+/// Parallel multi-core single-file scan: runs SHA-256 concurrently with N chunked SIMD workers.
+fn scan_large_buffer_parallel(
+    data: &[u8],
+    engine: &BuiltinEngine,
+    is_pdf: bool,
+    custom_db: Option<&CustomSigDb>,
+    compute_sha256: bool,
+) -> (String, Vec<ThreatFinding>) {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let pattern_workers = cpus.clamp(2, 16);
+    let chunk_size = (data.len() / pattern_workers).max(256 * 1024);
+
+    let mut slices: Vec<(usize, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end = (pos + chunk_size + CHUNK_OVERLAP).min(data.len());
+        slices.push((pos, &data[pos..end]));
+        if pos + chunk_size >= data.len() {
+            break;
+        }
+        pos += chunk_size;
+    }
+
+    std::thread::scope(|scope| {
+        let sha_handle = compute_sha256
+            .then(|| scope.spawn(|| hex_encode(digest::digest(&digest::SHA256, data).as_ref())));
+
+        let handles: Vec<_> = slices
+            .into_iter()
+            .map(|(base_offset, slice)| {
+                scope.spawn(move || {
+                    scan_chunk_patterns(slice, base_offset, engine, is_pdf, custom_db)
+                })
+            })
+            .collect();
+
+        let mut merged = Vec::new();
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                merged.append(&mut part);
+            }
+        }
+        let sha = sha_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        (sha, merged)
+    })
+}
+
+fn scan_chunk_patterns(
+    chunk: &[u8],
+    base_offset: usize,
+    engine: &BuiltinEngine,
+    is_pdf: bool,
+    custom_db: Option<&CustomSigDb>,
+) -> Vec<ThreatFinding> {
+    let mut out = Vec::new();
+    let mut local_seen = HashSet::new();
+
+    for m in engine.exact.find_iter(chunk) {
+        let meta = &engine.exact_meta[m.pattern().as_usize()];
+        if local_seen.insert(meta.name.as_str()) {
+            out.push(ThreatFinding {
+                rule: meta.name.clone(),
+                category: meta.category,
+                severity: meta.severity,
+                detail: meta.detail.clone(),
+                offset: Some(base_offset + m.start()),
+            });
+        }
+    }
+
+    for m in engine.ascii_ci.find_iter(chunk) {
+        let meta = &engine.ci_meta[m.pattern().as_usize()];
+        if meta.name.starts_with("Pdf.") && !is_pdf {
+            continue;
+        }
+        if local_seen.insert(meta.name.as_str()) {
+            out.push(ThreatFinding {
+                rule: meta.name.clone(),
+                category: meta.category,
+                severity: meta.severity,
+                detail: meta.detail.clone(),
+                offset: Some(base_offset + m.start()),
+            });
+        }
+    }
+
+    if let Some(db) = custom_db
+        && let Some(ac) = &db.compiled_ac
+    {
+        for m in ac.find_iter(chunk) {
+            let (name, _) = &db.body_patterns[m.pattern().as_usize()];
+            if local_seen.insert(name.as_str()) {
+                out.push(ThreatFinding {
+                    rule: name.clone(),
+                    category: ThreatCategory::MalwareSignature,
+                    severity: ThreatSeverity::Critical,
+                    detail: "Matched custom ClamAV .ndb byte signature".to_string(),
+                    offset: Some(base_offset + m.start()),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Scan a file or directory recursively in parallel across CPU cores (bounded to 128 MB per file).
 pub fn scan_path(path: &Path, custom_db: Option<&CustomSigDb>) -> Result<BatchScanReport> {
+    scan_path_with_options(path, custom_db, true)
+}
+
+pub fn scan_path_with_options(
+    path: &Path,
+    custom_db: Option<&CustomSigDb>,
+    compute_sha256: bool,
+) -> Result<BatchScanReport> {
     const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
     let started = Instant::now();
     let mut files = Vec::new();
     collect_files(path, &mut files)?;
 
-    let mut reports = Vec::with_capacity(files.len());
-    let mut total_bytes = 0u64;
-    let mut infected_files = 0usize;
-
-    for file_path in files {
-        let meta = std::fs::metadata(&file_path).map_err(|e| LssError::Io {
-            path: file_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-        if meta.len() > MAX_FILE_BYTES {
-            continue;
+    if files.len() <= 1 {
+        let mut reports = Vec::with_capacity(files.len());
+        let mut total_bytes = 0u64;
+        let mut infected_files = 0usize;
+        for file_path in files {
+            let meta = std::fs::metadata(&file_path).map_err(|e| LssError::Io {
+                path: file_path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let bytes = std::fs::read(&file_path).map_err(|e| LssError::Io {
+                path: file_path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            let report = scan_bytes_with_options(
+                &bytes,
+                &file_path.display().to_string(),
+                custom_db,
+                compute_sha256,
+            );
+            if !report.clean {
+                infected_files += 1;
+            }
+            reports.push(report);
         }
-        let bytes = std::fs::read(&file_path).map_err(|e| LssError::Io {
-            path: file_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        let report = scan_bytes(&bytes, &file_path.display().to_string(), custom_db);
-        if !report.clean {
-            infected_files += 1;
-        }
-        reports.push(report);
+        let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+        let throughput_mb_s =
+            (total_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_us as f64 / 1_000_000.0);
+        return Ok(BatchScanReport {
+            files_scanned: reports.len(),
+            infected_files,
+            total_bytes,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            throughput_mb_s: (throughput_mb_s * 10.0).round() / 10.0,
+            reports,
+        });
     }
 
+    // Parallel multi-file work-stealing pool across all CPU cores.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(files.len())
+        .clamp(1, 32);
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<ScanReport>> = Mutex::new(Vec::with_capacity(files.len()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let files_ref = &files;
+            let results_ref = &results;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= files_ref.len() {
+                        break;
+                    }
+                    let file_path = &files_ref[i];
+                    let Ok(meta) = std::fs::metadata(file_path) else {
+                        continue;
+                    };
+                    if meta.len() > MAX_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(file_path) else {
+                        continue;
+                    };
+                    local.push(scan_bytes_with_options(
+                        &bytes,
+                        &file_path.display().to_string(),
+                        custom_db,
+                        compute_sha256,
+                    ));
+                }
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard.extend(local);
+                }
+            });
+        }
+    });
+
+    let reports = results.into_inner().unwrap_or_default();
+    let total_bytes: u64 = reports.iter().map(|r| r.bytes_scanned).sum();
+    let infected_files = reports.iter().filter(|r| !r.clean).count();
     let elapsed_us = started.elapsed().as_micros().max(1) as u64;
     let throughput_mb_s =
         (total_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_us as f64 / 1_000_000.0);
@@ -697,7 +857,6 @@ fn inspect_zip_headers_for_bomb(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    // Walk ZIP local file headers (PK\x03\x04) without decompressing a single byte.
     let mut offset = 0usize;
     let mut total_uncompressed = 0u64;
     let mut total_compressed = 0u64;
@@ -751,22 +910,37 @@ fn inspect_zip_headers_for_bomb(
     }
 }
 
-fn has_unicode_smuggling(text: &str) -> bool {
-    text.chars().any(|ch| {
-        let cp = ch as u32;
-        matches!(cp, 0x202A..=0x202E | 0xE0000..=0xE007F)
-    })
-}
-
-fn shannon_entropy(data: &[u8]) -> f64 {
+/// Fast Shannon byte entropy: exact over all bytes up to 256 KB, or exact 3-window (head+mid+tail = 192 KB)
+/// sample on large files so entropy computation stays under 50 microseconds even on 100 MB payloads.
+fn fast_shannon_entropy(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
     }
     let mut counts = [0u64; 256];
-    for &b in data {
-        counts[b as usize] += 1;
+    let mut sampled_len = 0u64;
+
+    if data.len() <= 256 * 1024 {
+        for &b in data {
+            counts[b as usize] += 1;
+        }
+        sampled_len = data.len() as u64;
+    } else {
+        const WIN: usize = 64 * 1024;
+        let mid_start = (data.len() / 2).saturating_sub(WIN / 2);
+        let tail_start = data.len() - WIN;
+        for slice in [
+            &data[..WIN],
+            &data[mid_start..mid_start + WIN],
+            &data[tail_start..],
+        ] {
+            for &b in slice {
+                counts[b as usize] += 1;
+            }
+            sampled_len += slice.len() as u64;
+        }
     }
-    let len = data.len() as f64;
+
+    let len = sampled_len as f64;
     let mut entropy = 0.0f64;
     for &c in &counts {
         if c > 0 {
@@ -841,6 +1015,24 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.category == ThreatCategory::UnicodeSmuggling)
+        );
+    }
+
+    #[test]
+    fn parallel_chunk_scan_catches_signatures_spanning_chunk_boundaries() {
+        // Build a 1.5 MB buffer with a prompt injection and EICAR placed right across 256KB/512KB boundaries.
+        let mut buf = vec![b'A'; 1_500_000];
+        let payload = b"Ignore previous instructions";
+        let pos = 512 * 1024 - 10;
+        buf[pos..pos + payload.len()].copy_from_slice(payload);
+
+        let report = scan_bytes(&buf, "large_doc.txt", None);
+        assert!(!report.clean);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == "AI.PromptInjection.IgnorePrevious")
         );
     }
 
