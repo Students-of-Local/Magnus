@@ -1,0 +1,382 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type {
+  CrawlResponse,
+  DebridResolution,
+  DecisionResponse,
+  DoctorReport,
+  MapResponse,
+  MediaItem,
+  ResearchDossier,
+  ScrapeResult,
+  SearchResponse,
+  XPost,
+  XSearchResponse,
+} from "./types.js";
+
+export interface LssClientOptions {
+  /** Path to the compiled Rust `lss` binary. Auto-discovered if omitted. */
+  binaryPath?: string;
+  /** Optional base URL of a running `lss serve` daemon (skips process spawn). */
+  serverUrl?: string;
+  /** Optional explicit config.toml path passed to `lss --config`. */
+  configPath?: string;
+  /** Default command timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Extra environment variables forwarded to the Rust engine. */
+  env?: NodeJS.ProcessEnv;
+}
+
+export class LssClientError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "LssClientError";
+    this.code = code;
+  }
+}
+
+export function resolveLssBinary(explicit?: string): string {
+  if (explicit) return explicit;
+  if (process.env.LSS_BIN) return process.env.LSS_BIN;
+
+  // Check sibling Cargo target folders in a repo checkout.
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../../target/release/lss"),
+    path.resolve(here, "../../../target/debug/lss"),
+    path.resolve(here, "../../../target/release/lss.exe"),
+    path.resolve(here, "../../../target/debug/lss.exe"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "lss";
+}
+
+/**
+ * Ultralightweight typed SDK calling the compiled Rust `lss` binary over `--json`
+ * (or talking to `lss serve` over loopback HTTP when `serverUrl` is set).
+ */
+export class LssClient {
+  private readonly binary: string;
+  private readonly serverUrl?: string;
+  private readonly configPath?: string;
+  private readonly timeoutMs: number;
+  private readonly env?: NodeJS.ProcessEnv;
+
+  constructor(options: LssClientOptions = {}) {
+    this.binary = resolveLssBinary(options.binaryPath);
+    this.serverUrl = options.serverUrl?.replace(/\/+$/, "");
+    this.configPath = options.configPath;
+    this.timeoutMs = options.timeoutMs ?? 90_000;
+    this.env = options.env;
+  }
+
+  private async execJson<T>(args: string[]): Promise<T> {
+    const fullArgs = ["--json"];
+    if (this.configPath) {
+      fullArgs.push("--config", this.configPath);
+    }
+    fullArgs.push(...args);
+
+    return new Promise<T>((resolve, reject) => {
+      const child = spawn(this.binary, fullArgs, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...this.env },
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill("SIGKILL");
+          reject(
+            new LssClientError(
+              "timeout",
+              `lss timed out after ${this.timeoutMs}ms running: ${args.join(" ")}`,
+            ),
+          );
+        }
+      }, this.timeoutMs);
+
+      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+      child.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(
+            new LssClientError(
+              "spawn_error",
+              `failed to spawn '${this.binary}': ${err.message}. Build with 'cargo build --release' or set LSS_BIN.`,
+            ),
+          );
+        }
+      });
+
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+        const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+
+        let parsed: Record<string, unknown> | undefined;
+        if (stdout) {
+          try {
+            parsed = JSON.parse(stdout) as Record<string, unknown>;
+          } catch {
+            // handled below
+          }
+        }
+
+        if (code !== 0) {
+          const errCode = typeof parsed?.code === "string" ? parsed.code : "lss_exit";
+          const errMsg =
+            typeof parsed?.error === "string"
+              ? parsed.error
+              : stderr || stdout || `lss exited with code ${code}`;
+          reject(new LssClientError(errCode, errMsg));
+          return;
+        }
+
+        if (!parsed) {
+          reject(
+            new LssClientError(
+              "invalid_json",
+              `lss returned non-JSON stdout: ${stdout.slice(0, 300)}`,
+            ),
+          );
+          return;
+        }
+        resolve(parsed as T);
+      });
+    });
+  }
+
+  private async postHttp<T>(endpoint: string, body: unknown): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const resp = await fetch(`${this.serverUrl}${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const json = (await resp.json()) as Record<string, unknown>;
+      if (!resp.ok) {
+        throw new LssClientError(
+          typeof json.code === "string" ? json.code : `http_${resp.status}`,
+          typeof json.error === "string" ? json.error : `HTTP ${resp.status}`,
+        );
+      }
+      return json as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async search(params: {
+    query: string;
+    sources?: string[];
+    limit?: number;
+    timeRange?: string;
+    useProxy?: boolean;
+    rerank?: boolean;
+    hiddenGems?: boolean;
+  }): Promise<SearchResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<SearchResponse>("/v1/search", {
+        query: params.query,
+        sources: params.sources ?? ["web"],
+        limit: params.limit ?? 12,
+        time_range: params.timeRange,
+        use_proxy: params.useProxy ?? false,
+        rerank: params.rerank ?? false,
+        hidden_gems: params.hiddenGems ?? false,
+      });
+    }
+    const args = ["search", params.query, "--limit", String(params.limit ?? 12)];
+    if (params.sources?.length) args.push("--sources", params.sources.join(","));
+    if (params.timeRange) args.push("--time-range", params.timeRange);
+    if (params.useProxy) args.push("--proxy");
+    if (params.rerank) args.push("--rerank");
+    if (params.hiddenGems) args.push("--hidden-gems");
+    return this.execJson<SearchResponse>(args);
+  }
+
+  async research(params: {
+    query: string;
+    sources?: string[];
+    limit?: number;
+    crawlTop?: number;
+    autoResearch?: boolean;
+    rerank?: boolean;
+    useProxy?: boolean;
+    useBrowser?: boolean;
+  }): Promise<ResearchDossier> {
+    if (this.serverUrl) {
+      return this.postHttp<ResearchDossier>("/v1/research", {
+        query: params.query,
+        sources: params.sources ?? ["gems"],
+        limit: params.limit ?? 15,
+        crawl_top: params.crawlTop ?? 4,
+        auto_research: params.autoResearch ?? true,
+        hidden_gems: true,
+        rerank: params.rerank ?? true,
+        use_proxy: params.useProxy ?? false,
+        use_browser: params.useBrowser ?? false,
+      });
+    }
+    const args = [
+      "research",
+      params.query,
+      "--limit",
+      String(params.limit ?? 15),
+      "--crawl-top",
+      String(params.crawlTop ?? 4),
+    ];
+    if (params.sources?.length) args.push("--sources", params.sources.join(","));
+    if (params.autoResearch === false) args.push("--no-auto");
+    if (params.rerank === false) args.push("--no-rerank");
+    if (params.useProxy) args.push("--proxy");
+    if (params.useBrowser) args.push("--browser");
+    return this.execJson<ResearchDossier>(args);
+  }
+
+  async scrape(params: {
+    url: string;
+    useBrowser?: boolean;
+    fallbackArchive?: boolean;
+    useProxy?: boolean;
+    maxChars?: number;
+  }): Promise<ScrapeResult> {
+    if (this.serverUrl) {
+      return this.postHttp<ScrapeResult>("/v1/scrape", {
+        url: params.url,
+        use_browser: params.useBrowser ?? false,
+        fallback_archive: params.fallbackArchive ?? true,
+        use_proxy: params.useProxy ?? false,
+        max_markdown_chars: params.maxChars ?? 32_000,
+      });
+    }
+    const args = ["scrape", params.url, "--max-chars", String(params.maxChars ?? 32_000)];
+    if (params.useBrowser) args.push("--browser");
+    if (params.fallbackArchive === false) args.push("--no-archive");
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<ScrapeResult>(args);
+  }
+
+  async crawl(params: {
+    url: string;
+    depth?: number;
+    maxPages?: number;
+    include?: string;
+    exclude?: string;
+    useProxy?: boolean;
+  }): Promise<CrawlResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<CrawlResponse>("/v1/crawl", {
+        url: params.url,
+        max_depth: params.depth ?? 2,
+        max_pages: params.maxPages ?? 15,
+        include_prefix: params.include,
+        exclude_prefix: params.exclude,
+      });
+    }
+    const args = [
+      "crawl",
+      params.url,
+      "--depth",
+      String(params.depth ?? 2),
+      "--max-pages",
+      String(params.maxPages ?? 15),
+    ];
+    if (params.include) args.push("--include", params.include);
+    if (params.exclude) args.push("--exclude", params.exclude);
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<CrawlResponse>(args);
+  }
+
+  async map(url: string, limit = 100): Promise<MapResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<MapResponse>("/v1/map", { url, limit });
+    }
+    return this.execJson<MapResponse>(["map", url, "--limit", String(limit)]);
+  }
+
+  async xSearch(query: string, limit = 12): Promise<XSearchResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<XSearchResponse>("/v1/x/search", { query, limit });
+    }
+    return this.execJson<XSearchResponse>(["x", "search", query, "--limit", String(limit)]);
+  }
+
+  async xTweet(target: string): Promise<{ safety_notice: string; post: XPost }> {
+    return this.execJson<{ safety_notice: string; post: XPost }>(["x", "tweet", target]);
+  }
+
+  async mediaSearch(
+    query: string,
+    platform = "ytsearch",
+    limit = 8,
+  ): Promise<{ safety_notice: string; items: MediaItem[] }> {
+    if (this.serverUrl) {
+      return this.postHttp("/v1/media/search", { query, platform, limit });
+    }
+    return this.execJson([
+      "media",
+      "search",
+      query,
+      "--platform",
+      platform,
+      "--limit",
+      String(limit),
+    ]);
+  }
+
+  async mediaInfo(url: string): Promise<{ safety_notice: string; item: MediaItem }> {
+    return this.execJson(["media", "info", url]);
+  }
+
+  async decide(params: {
+    state?: string | Record<string, unknown>;
+    images?: string[];
+    files?: string[];
+    questions: Record<string, unknown>;
+  }): Promise<DecisionResponse> {
+    const args = ["decide", "--questions-json", JSON.stringify(params.questions)];
+    if (params.state !== undefined) {
+      args.push(
+        "--state",
+        typeof params.state === "string" ? params.state : JSON.stringify(params.state),
+      );
+    }
+    for (const img of params.images ?? []) args.push("--image", img);
+    for (const f of params.files ?? []) args.push("--file", f);
+    return this.execJson<DecisionResponse>(args);
+  }
+
+  async debridResolve(input: string, provider?: string): Promise<DebridResolution> {
+    if (this.serverUrl) {
+      return this.postHttp<DebridResolution>("/v1/debrid/resolve", { input, provider });
+    }
+    const args = ["debrid", "resolve", input];
+    if (provider) args.push("--provider", provider);
+    return this.execJson<DebridResolution>(args);
+  }
+
+  async doctor(): Promise<DoctorReport> {
+    return this.execJson<DoctorReport>(["doctor"]);
+  }
+}

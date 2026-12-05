@@ -1,0 +1,172 @@
+use lss_core::config::Config;
+use lss_core::liquid;
+use lss_core::proxy::ProxyPool;
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckItem {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub config_path: Option<String>,
+    pub checks: Vec<CheckItem>,
+}
+
+pub async fn run_doctor(cfg: &Config) -> DoctorReport {
+    let mut checks = Vec::new();
+
+    // 1. yt-dlp
+    let (yt_ok, yt_detail) = probe_binary(&cfg.media.ytdlp_bin, &["--version"]).await;
+    checks.push(CheckItem {
+        name: "yt-dlp".to_string(),
+        ok: yt_ok,
+        detail: yt_detail,
+        hint: (!yt_ok).then(|| "Install yt-dlp (`pipx install yt-dlp` or `brew install yt-dlp`) for video/audio search & download".to_string()),
+    });
+
+    // 2. ffmpeg
+    let (ff_ok, ff_detail) = probe_binary(&cfg.media.ffmpeg_bin, &["-version"]).await;
+    checks.push(CheckItem {
+        name: "ffmpeg".to_string(),
+        ok: ff_ok,
+        detail: ff_detail,
+        hint: (!ff_ok).then(|| {
+            "Install ffmpeg for Liquid d1-Omni-2B video frame & audio clip inspection".to_string()
+        }),
+    });
+
+    // 3. Liquid AI d1-Omni-2B (/v1/systemone)
+    let liquid_ok = liquid::check_health(&cfg.liquid).await;
+    checks.push(CheckItem {
+        name: "liquid_d1".to_string(),
+        ok: liquid_ok,
+        detail: if liquid_ok {
+            format!(
+                "reachable at {} ({})",
+                cfg.liquid.base_url, cfg.liquid.model
+            )
+        } else {
+            format!("not reachable at {}", cfg.liquid.base_url)
+        },
+        hint: (!liquid_ok).then(|| {
+            format!(
+                "Start local Liquid decision model: llama-server -hf {} -b 8192 -ub 8192",
+                cfg.liquid.model
+            )
+        }),
+    });
+
+    // 4. SearXNG
+    checks.push(CheckItem {
+        name: "searxng".to_string(),
+        ok: !cfg.search.searxng_urls.is_empty(),
+        detail: if cfg.search.searxng_urls.is_empty() {
+            "not configured (using zero-key DuckDuckGo + Wikipedia + HN + Reddit + GitHub + Archives)".to_string()
+        } else {
+            format!("{} instance(s) configured", cfg.search.searxng_urls.len())
+        },
+        hint: cfg.search.searxng_urls.is_empty().then(|| {
+            "Optional: set LSS_SEARXNG_URLS=http://127.0.0.1:8888 to include self-hosted SearXNG".to_string()
+        }),
+    });
+
+    // 5. Browserless / Local Studio Use escalation
+    let has_browser =
+        cfg.browser.browserless_url.is_some() || cfg.browser.local_studio_browser_bin.is_some();
+    checks.push(CheckItem {
+        name: "browser_escalation".to_string(),
+        ok: has_browser,
+        detail: if let Some(u) = &cfg.browser.browserless_url {
+            format!("Browserless configured ({u})")
+        } else if let Some(b) = &cfg.browser.local_studio_browser_bin {
+            format!("Local Studio Use configured ({b})")
+        } else {
+            "not configured (pure Rust HTTP + Wayback recovery active)".to_string()
+        },
+        hint: (!has_browser).then(|| {
+            "Optional: set LSS_BROWSERLESS_URL or [browser].local_studio_browser_bin for JS-only SPAs".to_string()
+        }),
+    });
+
+    // 6. Proxy Pool
+    let pool = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
+    let _ = pool.load_cache().await;
+    let proxies = pool.list().await;
+    checks.push(CheckItem {
+        name: "proxies".to_string(),
+        ok: !proxies.is_empty(),
+        detail: format!(
+            "{} proxy(ies) loaded (free harvesting: {})",
+            proxies.len(),
+            if cfg.proxy.enable_free_proxies { "enabled" } else { "opt-in" }
+        ),
+        hint: proxies.is_empty().then(|| {
+            "Optional: run `lss proxy refresh` to harvest & verify free proxies or set LSS_PROXIES".to_string()
+        }),
+    });
+
+    // 7. X / Scweet Accounts
+    checks.push(CheckItem {
+        name: "x_scraper".to_string(),
+        ok: true,
+        detail: if cfg.x.accounts.is_empty() {
+            format!(
+                "zero-login mode (syndication + {} Nitter instances + web index)",
+                cfg.x.nitter_instances.len()
+            )
+        } else {
+            format!(
+                "{} authenticated GraphQL account(s) + syndication/Nitter fallback",
+                cfg.x.accounts.len()
+            )
+        },
+        hint: cfg.x.accounts.is_empty().then(|| {
+            "Optional: add [[x.accounts]] (auth_token + ct0 + sticky proxy) in config.toml for full Scweet-style GraphQL search".to_string()
+        }),
+    });
+
+    // 8. Debrid Providers
+    let debrid_list = cfg.debrid.configured_providers();
+    checks.push(CheckItem {
+        name: "debrid".to_string(),
+        ok: !debrid_list.is_empty(),
+        detail: if debrid_list.is_empty() {
+            "no BYOK debrid providers configured".to_string()
+        } else {
+            format!("configured: {}", debrid_list.join(", "))
+        },
+        hint: debrid_list.is_empty().then(|| {
+            "Optional: set LSS_REAL_DEBRID_KEY, LSS_TORBOX_KEY, LSS_ALLDEBRID_KEY, or LSS_PREMIUMIZE_KEY".to_string()
+        }),
+    });
+
+    DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        config_path: Config::default_config_path().map(|p| p.display().to_string()),
+        checks,
+    }
+}
+
+async fn probe_binary(bin: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(bin).args(args).output().await {
+        Ok(out) if out.status.success() => {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("installed")
+                .trim()
+                .to_string();
+            (true, first)
+        }
+        Ok(out) => (false, format!("exited with status {}", out.status)),
+        Err(_) => (false, format!("'{bin}' not found on PATH")),
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "lss-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI and local HTTP daemon for Local Studio Search (lss)"
+
+[[bin]]
+name = "lss"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+lss-core = { path = "../lss-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+toml = "0.8"
+url = "2"

@@ -1,0 +1,542 @@
+pub mod browser;
+pub mod markdown;
+
+use futures::stream::{self, StreamExt};
+use reqwest::header::{HeaderMap, HeaderValue};
+use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
+use url::Url;
+
+use crate::config::Config;
+use crate::error::{LssError, Result};
+use crate::http::{build_client, fetch_bounded};
+use crate::proxy::ProxyPool;
+use crate::security::{
+    UNTRUSTED_DATA_NOTICE, detect_prompt_injection_signals, sanitize_external_text,
+    validate_remote_url,
+};
+use crate::types::{CrawlResponse, MapResponse, ScrapeResult};
+
+#[derive(Debug, Clone)]
+pub struct ScrapeOptions {
+    pub use_browser: bool,
+    pub fallback_archive: bool,
+    pub use_proxy: bool,
+    pub max_markdown_chars: usize,
+}
+
+impl Default for ScrapeOptions {
+    fn default() -> Self {
+        Self {
+            use_browser: false,
+            fallback_archive: true,
+            use_proxy: false,
+            max_markdown_chars: 32_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CrawlOptions {
+    pub max_depth: usize,
+    pub max_pages: usize,
+    pub concurrency: usize,
+    pub same_host_only: bool,
+    pub include_prefix: Option<String>,
+    pub exclude_prefix: Option<String>,
+    pub scrape: ScrapeOptions,
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: 2,
+            max_pages: 20,
+            concurrency: 6,
+            same_host_only: true,
+            include_prefix: None,
+            exclude_prefix: None,
+            scrape: ScrapeOptions::default(),
+        }
+    }
+}
+
+/// Realistic Chrome navigation headers so strict sites (such as Amazon or e-commerce pages)
+/// serve normal HTML over lightweight Rust HTTP without launching a browser.
+fn browser_profile_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "accept-language",
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    h.insert(
+        "sec-ch-ua",
+        HeaderValue::from_static("\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\""),
+    );
+    h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+    h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Linux\""));
+    h.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+    h.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+    h.insert("sec-fetch-site", HeaderValue::from_static("none"));
+    h.insert("sec-fetch-user", HeaderValue::from_static("?1"));
+    h.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
+    h
+}
+
+/// Firecrawl-class multi-tier scraper:
+/// Tier 1: Direct ultralightweight Rust HTTP with realistic headers + optional rotating proxy.
+/// Tier 2: Optional Browserless CDP / Local Studio Use escalation for JS-only SPAs.
+/// Tier 3: Optional Wayback Machine latest-snapshot recovery for previously unreachable or blocked pages.
+pub async fn scrape_url(
+    url: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &ScrapeOptions,
+) -> Result<ScrapeResult> {
+    let started = Instant::now();
+    let validated = validate_remote_url(url, cfg.network.allow_private_urls).await?;
+
+    let chosen_proxy = if opts.use_proxy {
+        match proxy_pool {
+            Some(pool) => pool.pick(validated.host_str()).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+
+    // Optional direct browser mode when requested.
+    if opts.use_browser
+        && let Some((html, tier)) =
+            browser::fetch_via_browser_escalation(validated.as_str(), &cfg.browser, &cfg.network)
+                .await?
+    {
+        return Ok(build_scrape_result(
+            validated.as_str(),
+            validated.as_str(),
+            200,
+            "text/html",
+            &html,
+            &tier,
+            true,
+            false,
+            opts.max_markdown_chars,
+            started,
+        ));
+    }
+
+    let fetch_res = fetch_bounded(
+        &client,
+        validated.as_str(),
+        &cfg.network,
+        Some(browser_profile_headers()),
+    )
+    .await;
+
+    let fetched = match fetch_res {
+        Ok(body) => {
+            if let Some(p) = chosen_proxy.as_deref()
+                && let Some(pool) = proxy_pool
+            {
+                pool.report(
+                    p,
+                    body.status < 500,
+                    Some(started.elapsed().as_millis() as u64),
+                )
+                .await;
+            }
+            body
+        }
+        Err(err) => {
+            if let Some(p) = chosen_proxy.as_deref()
+                && let Some(pool) = proxy_pool
+            {
+                pool.report(p, false, None).await;
+            }
+            // Try Wayback Machine snapshot recovery if enabled and direct fetch failed.
+            if opts.fallback_archive
+                && let Ok(Some(archived)) =
+                    try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started)
+                        .await
+            {
+                return Ok(archived);
+            }
+            return Err(err);
+        }
+    };
+
+    let text = String::from_utf8_lossy(&fetched.bytes).into_owned();
+    let is_markdown_or_plain = fetched.content_type.contains("text/markdown")
+        || fetched.content_type.contains("text/plain")
+        || fetched.content_type.contains("application/json");
+
+    if is_markdown_or_plain && fetched.status < 400 {
+        let warnings = detect_prompt_injection_signals(&text);
+        return Ok(ScrapeResult {
+            safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+            url: validated.to_string(),
+            final_url: fetched.final_url,
+            status: fetched.status,
+            content_type: fetched.content_type,
+            title: validated.to_string(),
+            description: None,
+            markdown: sanitize_external_text(&text, opts.max_markdown_chars),
+            links: Vec::new(),
+            media: Vec::new(),
+            json_ld: Vec::new(),
+            product: None,
+            fetch_tier: "rust_http_direct".to_string(),
+            used_browser_fallback: false,
+            used_archive_fallback: false,
+            js_heavy_detected: false,
+            injection_warnings: warnings,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            untrusted_source: true,
+        });
+    }
+
+    let extracted = markdown::extract_html(&text, &fetched.final_url, opts.max_markdown_chars);
+
+    // If a CAPTCHA / anti-bot gate was encountered, NEVER bypass it.
+    // Either recover an archived public snapshot (if enabled) or fail closed with ChallengeBlocked.
+    if let Some(challenge_kind) = extracted.challenge_detected.as_deref() {
+        if opts.fallback_archive
+            && let Ok(Some(archived)) =
+                try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started)
+                    .await
+        {
+            return Ok(archived);
+        }
+        return Err(LssError::ChallengeBlocked {
+            url: fetched.final_url,
+            reason: format!("detected {challenge_kind} (HTTP {})", fetched.status),
+        });
+    }
+
+    // If HTTP 403/429/503 or JS-only empty shell, escalate cleanly.
+    if (fetched.status == 403 || fetched.status == 503 || extracted.js_heavy_detected)
+        && let Ok(Some((html, tier))) =
+            browser::fetch_via_browser_escalation(&fetched.final_url, &cfg.browser, &cfg.network)
+                .await
+    {
+        return Ok(build_scrape_result(
+            validated.as_str(),
+            &fetched.final_url,
+            200,
+            "text/html",
+            &html,
+            &tier,
+            true,
+            false,
+            opts.max_markdown_chars,
+            started,
+        ));
+    }
+
+    if (fetched.status == 403
+        || fetched.status == 404
+        || fetched.status == 410
+        || fetched.status == 503)
+        && opts.fallback_archive
+        && let Ok(Some(archived)) =
+            try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started).await
+    {
+        return Ok(archived);
+    }
+
+    Ok(ScrapeResult {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        url: validated.to_string(),
+        final_url: fetched.final_url,
+        status: fetched.status,
+        content_type: fetched.content_type,
+        title: extracted.title,
+        description: extracted.description,
+        markdown: extracted.markdown,
+        links: extracted.links,
+        media: extracted.media,
+        json_ld: extracted.json_ld,
+        product: extracted.product,
+        fetch_tier: if chosen_proxy.is_some() {
+            "rust_http_proxy".to_string()
+        } else {
+            "rust_http_direct".to_string()
+        },
+        used_browser_fallback: false,
+        used_archive_fallback: false,
+        js_heavy_detected: extracted.js_heavy_detected,
+        injection_warnings: extracted.injection_warnings,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        untrusted_source: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scrape_result(
+    url: &str,
+    final_url: &str,
+    status: u16,
+    content_type: &str,
+    html: &str,
+    tier: &str,
+    used_browser: bool,
+    used_archive: bool,
+    max_chars: usize,
+    started: Instant,
+) -> ScrapeResult {
+    let extracted = markdown::extract_html(html, final_url, max_chars);
+    ScrapeResult {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        url: url.to_string(),
+        final_url: final_url.to_string(),
+        status,
+        content_type: content_type.to_string(),
+        title: extracted.title,
+        description: extracted.description,
+        markdown: extracted.markdown,
+        links: extracted.links,
+        media: extracted.media,
+        json_ld: extracted.json_ld,
+        product: extracted.product,
+        fetch_tier: tier.to_string(),
+        used_browser_fallback: used_browser,
+        used_archive_fallback: used_archive,
+        js_heavy_detected: extracted.js_heavy_detected,
+        injection_warnings: extracted.injection_warnings,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        untrusted_source: true,
+    }
+}
+
+/// Recover previously unreachable, deleted, or blocked pages via Internet Archive Wayback Machine CDX.
+async fn try_wayback_recovery(
+    target_url: &str,
+    cfg: &Config,
+    max_chars: usize,
+    started: Instant,
+) -> Result<Option<ScrapeResult>> {
+    // Do not query Wayback for private/local test hosts.
+    if validate_remote_url(target_url, false).await.is_err() {
+        return Ok(None);
+    }
+    let client = build_client(&cfg.network, None)?;
+    let cdx = format!(
+        "https://web.archive.org/cdx/search/cdx?url={}&output=json&limit=1&filter=statuscode:200&fastLatest=true",
+        urlencoding_component(target_url)
+    );
+    let resp = match client.get(&cdx).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Ok(None),
+    };
+    let rows: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let Some(arr) = rows.as_array() else {
+        return Ok(None);
+    };
+    if arr.len() < 2 {
+        return Ok(None);
+    }
+    let timestamp = arr[1].get(1).and_then(|v| v.as_str()).unwrap_or("");
+    let original = arr[1].get(2).and_then(|v| v.as_str()).unwrap_or(target_url);
+    if timestamp.is_empty() {
+        return Ok(None);
+    }
+
+    let snapshot_url = format!("https://web.archive.org/web/{timestamp}id_/{original}");
+    let fetched = fetch_bounded(&client, &snapshot_url, &cfg.network, None).await?;
+    if fetched.status >= 400 {
+        return Ok(None);
+    }
+    let html = String::from_utf8_lossy(&fetched.bytes).into_owned();
+    Ok(Some(build_scrape_result(
+        target_url,
+        &snapshot_url,
+        fetched.status,
+        &fetched.content_type,
+        &html,
+        "wayback_archive_recovery",
+        false,
+        true,
+        max_chars,
+        started,
+    )))
+}
+
+/// Bounded BFS site crawler modeled after Firecrawl `/crawl`.
+pub async fn crawl_site(
+    start_url: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &CrawlOptions,
+) -> Result<CrawlResponse> {
+    let started = Instant::now();
+    let root = validate_remote_url(start_url, cfg.network.allow_private_urls).await?;
+    let root_host = root.host_str().unwrap_or_default().to_ascii_lowercase();
+    let max_pages = opts.max_pages.clamp(1, 200);
+    let concurrency = opts.concurrency.clamp(1, 16);
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(normalize_crawl_url(&root));
+    queue.push_back((root.to_string(), 0usize));
+
+    let mut pages = Vec::new();
+    let mut errors = Vec::new();
+
+    while !queue.is_empty() && pages.len() < max_pages {
+        let remaining = max_pages.saturating_sub(pages.len());
+        let batch_size = queue.len().min(concurrency).min(remaining);
+        let mut batch = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            if let Some(item) = queue.pop_front() {
+                batch.push(item);
+            }
+        }
+
+        let results = stream::iter(batch)
+            .map(|(u, depth)| {
+                let cfg_ref = cfg;
+                let scrape_opts = opts.scrape.clone();
+                async move {
+                    (
+                        u.clone(),
+                        depth,
+                        scrape_url(&u, cfg_ref, proxy_pool, &scrape_opts).await,
+                    )
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        for (u, depth, res) in results {
+            match res {
+                Ok(page) => {
+                    if depth < opts.max_depth {
+                        for link in &page.links {
+                            if let Ok(parsed) = Url::parse(link) {
+                                if opts.same_host_only
+                                    && parsed.host_str().unwrap_or_default().to_ascii_lowercase()
+                                        != root_host
+                                {
+                                    continue;
+                                }
+                                if let Some(inc) = opts.include_prefix.as_deref()
+                                    && !parsed.path().starts_with(inc)
+                                {
+                                    continue;
+                                }
+                                if let Some(exc) = opts.exclude_prefix.as_deref()
+                                    && parsed.path().starts_with(exc)
+                                {
+                                    continue;
+                                }
+                                let norm = normalize_crawl_url(&parsed);
+                                if visited.insert(norm) {
+                                    queue.push_back((parsed.to_string(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    pages.push(page);
+                }
+                Err(e) => errors.push(format!("{u}: {e}")),
+            }
+        }
+    }
+
+    Ok(CrawlResponse {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        start_url: root.to_string(),
+        pages_crawled: pages.len(),
+        pages_failed: errors.len(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        pages,
+        errors,
+    })
+}
+
+/// Fast Firecrawl-style site URL mapper using `sitemap.xml` + root page link discovery.
+pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<MapResponse> {
+    let started = Instant::now();
+    let root = validate_remote_url(start_url, cfg.network.allow_private_urls).await?;
+    let client = build_client(&cfg.network, None)?;
+
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut sitemap_urls_found = 0usize;
+
+    // 1. Check /sitemap.xml
+    if let Ok(sitemap_url) = root.join("/sitemap.xml")
+        && let Ok(fetched) = fetch_bounded(&client, sitemap_url.as_str(), &cfg.network, None).await
+        && fetched.status < 400
+    {
+        let body = String::from_utf8_lossy(&fetched.bytes);
+        for loc in extract_sitemap_locs(&body) {
+            if seen.insert(loc.clone()) {
+                urls.push(loc);
+                sitemap_urls_found += 1;
+                if urls.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Also scrape root page links to catch non-sitemap URLs.
+    if urls.len() < limit
+        && let Ok(page) = scrape_url(root.as_str(), cfg, None, &ScrapeOptions::default()).await
+    {
+        let root_host = root.host_str().unwrap_or_default().to_ascii_lowercase();
+        for link in page.links {
+            if urls.len() >= limit {
+                break;
+            }
+            if let Ok(parsed) = Url::parse(&link)
+                && parsed.host_str().unwrap_or_default().to_ascii_lowercase() == root_host
+                && seen.insert(link.clone())
+            {
+                urls.push(link);
+            }
+        }
+    }
+
+    Ok(MapResponse {
+        start_url: root.to_string(),
+        total_urls: urls.len(),
+        sitemap_urls_found,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        urls,
+    })
+}
+
+fn extract_sitemap_locs(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<loc>") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find("</loc>") else {
+            break;
+        };
+        let loc = after[..end].trim();
+        if loc.starts_with("http://") || loc.starts_with("https://") {
+            out.push(loc.to_string());
+        }
+        rest = &after[end + 6..];
+    }
+    out
+}
+
+fn normalize_crawl_url(u: &Url) -> String {
+    let mut cloned = u.clone();
+    cloned.set_fragment(None);
+    cloned.to_string()
+}
+
+pub fn urlencoding_component(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}

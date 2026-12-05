@@ -1,0 +1,573 @@
+use reqwest::Client;
+use scraper::{Html, Selector};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use url::Url;
+
+use crate::crawl::urlencoding_component;
+use crate::error::{LssError, Result};
+use crate::security::sanitize_external_text;
+use crate::types::SearchHit;
+
+/// Zero-key DuckDuckGo HTML web search parser, with automatic Bing RSS fallback if DDG serves an HTTP 202 interstitial.
+pub async fn search_ddg(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        urlencoding_component(query)
+    );
+    let resp = client
+        .get(&url)
+        .header("referer", "https://html.duckduckgo.com/")
+        .send()
+        .await;
+
+    if let Ok(r) = resp
+        && r.status().as_u16() == 200
+        && let Ok(html) = r.text().await
+    {
+        let parsed = parse_ddg_html(&html, limit);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    // Automatic zero-key fallback to Bing RSS when DDG returns HTTP 202 / empty HTML.
+    search_bing_rss(client, query, limit).await
+}
+
+/// Zero-key Bing RSS web search — fast, lightweight, structured XML.
+pub async fn search_bing_rss(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://www.bing.com/search?q={}&format=rss&count={}",
+        urlencoding_component(query),
+        limit.clamp(1, 25)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/rss+xml, application/xml, text/xml")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "bing_rss".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "bing_rss".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let xml = resp.text().await.map_err(|e| LssError::Upstream {
+        provider: "bing_rss".to_string(),
+        message: e.to_string(),
+    })?;
+    Ok(parse_bing_rss(&xml, limit))
+}
+
+pub fn parse_bing_rss(xml: &str, limit: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<item>") {
+        if hits.len() >= limit {
+            break;
+        }
+        let after = &rest[start + 6..];
+        let Some(end) = after.find("</item>") else {
+            break;
+        };
+        let block = &after[..end];
+        rest = &after[end + 7..];
+
+        let title = extract_rss_tag(block, "title").unwrap_or_default();
+        let link = extract_rss_tag(block, "link").unwrap_or_default();
+        let desc = extract_rss_tag(block, "description").unwrap_or_default();
+        let pub_date = extract_rss_tag(block, "pubDate");
+        if link.is_empty() || title.is_empty() {
+            continue;
+        }
+        hits.push(SearchHit {
+            title: sanitize_external_text(&strip_simple_html_tags(&title), 240),
+            url: link.trim().to_string(),
+            snippet: sanitize_external_text(&strip_simple_html_tags(&desc), 500),
+            source: "bing_rss".to_string(),
+            category: "web".to_string(),
+            published_at: pub_date,
+            author: None,
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta: BTreeMap::new(),
+        });
+    }
+    hits
+}
+
+fn extract_rss_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(
+        xml[start..end]
+            .replace("<![CDATA[", "")
+            .replace("]]>", "")
+            .trim()
+            .to_string(),
+    )
+}
+
+pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<SearchHit> {
+    let doc = Html::parse_document(html);
+    let result_sel = Selector::parse("div.result, div.results_links").unwrap();
+    let title_sel = Selector::parse("a.result__a").unwrap();
+    let snip_sel = Selector::parse("a.result__snippet, div.result__snippet").unwrap();
+
+    let mut hits = Vec::new();
+    for card in doc.select(&result_sel) {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(a) = card.select(&title_sel).next() else {
+            continue;
+        };
+        let raw_href = a.value().attr("href").unwrap_or("");
+        let Some(final_url) = unwrap_ddg_redirect(raw_href) else {
+            continue;
+        };
+        let title: String = a.text().collect::<Vec<_>>().join(" ");
+        let title = sanitize_external_text(title.trim(), 240);
+        if title.is_empty() {
+            continue;
+        }
+        let snippet = card
+            .select(&snip_sel)
+            .next()
+            .map(|el| el.text().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        hits.push(SearchHit {
+            title,
+            url: final_url,
+            snippet: sanitize_external_text(snippet.trim(), 500),
+            source: "ddg".to_string(),
+            category: "web".to_string(),
+            published_at: None,
+            author: None,
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta: BTreeMap::new(),
+        });
+    }
+    hits
+}
+
+pub fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
+    let normalized = if raw_href.starts_with("//") {
+        format!("https:{raw_href}")
+    } else if raw_href.starts_with('/') {
+        format!("https://duckduckgo.com{raw_href}")
+    } else {
+        raw_href.to_string()
+    };
+    let parsed = Url::parse(&normalized).ok()?;
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.contains("duckduckgo.com"))
+    {
+        for (k, v) in parsed.query_pairs() {
+            if k == "uddg" && (v.starts_with("http://") || v.starts_with("https://")) {
+                return Some(v.into_owned());
+            }
+        }
+        return None;
+    }
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
+}
+
+/// Optional Brave Search API connector (when LSS_BRAVE_API_KEY is configured).
+pub async fn search_brave(
+    client: &Client,
+    api_key: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count={}",
+        urlencoding_component(query),
+        limit.clamp(1, 20)
+    );
+    let resp = client
+        .get(&url)
+        .header("X-Subscription-Token", api_key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "brave".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "brave".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "brave".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(results) = val
+        .get("web")
+        .and_then(|w| w.get("results"))
+        .and_then(|r| r.as_array())
+    {
+        for item in results.iter().take(limit) {
+            let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(u);
+            let desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: u.to_string(),
+                snippet: sanitize_external_text(desc, 500),
+                source: "brave".to_string(),
+                category: "web".to_string(),
+                published_at: item.get("age").and_then(|v| v.as_str()).map(String::from),
+                author: None,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Direct Wikipedia JSON search (zero API key, instant, clean).
+pub async fn search_wikipedia(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&utf8=&format=json",
+        urlencoding_component(query),
+        limit.clamp(1, 20)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "wikipedia".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "wikipedia".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "wikipedia".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(|s| s.as_array())
+    {
+        for item in arr.iter().take(limit) {
+            let Some(title) = item.get("title").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let slug = title.replace(' ', "_");
+            let raw_snip = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+            let clean_snip = strip_simple_html_tags(raw_snip);
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: format!(
+                    "https://en.wikipedia.org/wiki/{}",
+                    urlencoding_component(&slug)
+                ),
+                snippet: sanitize_external_text(&clean_snip, 500),
+                source: "wikipedia".to_string(),
+                category: "encyclopedia".to_string(),
+                published_at: item
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                author: None,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Hacker News Algolia API — extraordinary source for niche technical hidden gems.
+pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://hn.algolia.com/api/v1/search?query={}&hitsPerPage={}",
+        urlencoding_component(query),
+        limit.clamp(1, 25)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "hn".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "hn".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "hn".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val.get("hits").and_then(|h| h.as_array()) {
+        for item in arr.iter().take(limit) {
+            let object_id = item.get("objectID").and_then(|v| v.as_str()).unwrap_or("");
+            let title = item
+                .get("title")
+                .or_else(|| item.get("story_title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if title.is_empty() {
+                continue;
+            }
+            let target_url = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://news.ycombinator.com/item?id={object_id}"));
+            let mut meta = BTreeMap::new();
+            if let Some(pts) = item.get("points").and_then(|v| v.as_u64()) {
+                meta.insert("points".to_string(), Value::from(pts));
+            }
+            if let Some(cmts) = item.get("num_comments").and_then(|v| v.as_u64()) {
+                meta.insert("comments".to_string(), Value::from(cmts));
+            }
+            if !object_id.is_empty() {
+                meta.insert(
+                    "discussion_url".to_string(),
+                    Value::from(format!("https://news.ycombinator.com/item?id={object_id}")),
+                );
+            }
+            let snippet = item
+                .get("story_text")
+                .or_else(|| item.get("comment_text"))
+                .and_then(|v| v.as_str())
+                .map(strip_simple_html_tags)
+                .unwrap_or_else(|| {
+                    format!(
+                        "HN discussion ({} points)",
+                        meta.get("points").and_then(|v| v.as_u64()).unwrap_or(0)
+                    )
+                });
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: target_url,
+                snippet: sanitize_external_text(&snippet, 500),
+                source: "hn".to_string(),
+                category: "community".to_string(),
+                published_at: item
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                author: item
+                    .get("author")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Reddit public JSON search — great for first-hand human reports and obscure finds.
+pub async fn search_reddit(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://www.reddit.com/search.json?q={}&limit={}&sort=relevance",
+        urlencoding_component(query),
+        limit.clamp(1, 25)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "local-studio-search/0.1 (research cli)")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "reddit".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "reddit".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "reddit".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(children) = val
+        .get("data")
+        .and_then(|d| d.get("children"))
+        .and_then(|c| c.as_array())
+    {
+        for child in children.iter().take(limit) {
+            let Some(data) = child.get("data") else {
+                continue;
+            };
+            let Some(title) = data.get("title").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let permalink = data.get("permalink").and_then(|v| v.as_str()).unwrap_or("");
+            let full_url = format!("https://www.reddit.com{permalink}");
+            let selftext = data.get("selftext").and_then(|v| v.as_str()).unwrap_or("");
+            let sub = data
+                .get("subreddit_name_prefixed")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut meta = BTreeMap::new();
+            if !sub.is_empty() {
+                meta.insert("subreddit".to_string(), Value::from(sub));
+            }
+            if let Some(ups) = data.get("score").and_then(|v| v.as_i64()) {
+                meta.insert("upvotes".to_string(), Value::from(ups));
+            }
+            let snippet = if selftext.trim().is_empty() {
+                format!("{sub} thread")
+            } else {
+                selftext.to_string()
+            };
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: full_url,
+                snippet: sanitize_external_text(&snippet, 500),
+                source: "reddit".to_string(),
+                category: "community".to_string(),
+                published_at: None,
+                author: data
+                    .get("author")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// GitHub public repository search (zero token required for moderate rates).
+pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://api.github.com/search/repositories?q={}&per_page={}",
+        urlencoding_component(query),
+        limit.clamp(1, 20)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "local-studio-search/0.1")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "github".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "github".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "github".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(items) = val.get("items").and_then(|i| i.as_array()) {
+        for item in items.iter().take(limit) {
+            let Some(html_url) = item.get("html_url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let full_name = item
+                .get("full_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(html_url);
+            let desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut meta = BTreeMap::new();
+            if let Some(stars) = item.get("stargazers_count").and_then(|v| v.as_u64()) {
+                meta.insert("stars".to_string(), Value::from(stars));
+            }
+            if let Some(lang) = item.get("language").and_then(|v| v.as_str()) {
+                meta.insert("language".to_string(), Value::from(lang));
+            }
+            hits.push(SearchHit {
+                title: sanitize_external_text(full_name, 200),
+                url: html_url.to_string(),
+                snippet: sanitize_external_text(desc, 500),
+                source: "github".to_string(),
+                category: "code".to_string(),
+                published_at: item
+                    .get("updated_at")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                author: item
+                    .get("owner")
+                    .and_then(|o| o.get("login"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+pub fn strip_simple_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut inside = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+}

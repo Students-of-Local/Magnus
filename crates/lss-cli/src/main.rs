@@ -1,0 +1,864 @@
+mod doctor;
+mod server;
+
+use clap::{Parser, Subcommand};
+use lss_core::config::Config;
+use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_url};
+use lss_core::debrid;
+use lss_core::error::{LssError, Result};
+use lss_core::http::build_client;
+use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
+use lss_core::media;
+use lss_core::proxy::ProxyPool;
+use lss_core::research::{ResearchOptions, deep_research};
+use lss_core::search::archives;
+use lss_core::search::{SearchOptions, meta_search};
+use lss_core::security::{UNTRUSTED_DATA_NOTICE, wrap_untrusted_content};
+use lss_core::x;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "lss",
+    version,
+    about = "Local Studio Search: ultralightweight Rust agent search, crawl, archive, X, media, debrid, and Liquid d1 multimodal decision engine"
+)]
+struct Cli {
+    /// Path to config.toml (defaults to ~/.config/local-studio-search/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, HN, GitHub, Amazon, X, and media
+    Search {
+        query: String,
+        /// Comma-separated sources or presets: web, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        #[arg(long, short, default_value = "web")]
+        sources: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+        #[arg(long)]
+        time_range: Option<String>,
+        #[arg(long)]
+        proxy: bool,
+        /// Rerank and triage results with local Liquid AI d1-Omni-2B (/v1/systemone)
+        #[arg(long)]
+        rerank: bool,
+        /// Boost primary sources, archives, papers, and non-SEO long-tail hidden gems
+        #[arg(long)]
+        hidden_gems: bool,
+    },
+
+    /// Multi-wave autonomous deep research (wide sweep + hidden-gem pivots + Liquid d1 triage + parallel crawl)
+    Research {
+        query: String,
+        #[arg(long, short, default_value = "gems")]
+        sources: String,
+        #[arg(long, short, default_value_t = 15)]
+        limit: usize,
+        #[arg(long, default_value_t = 4)]
+        crawl_top: usize,
+        /// Disable wave-2 automatic hidden-gem pivot queries
+        #[arg(long)]
+        no_auto: bool,
+        /// Disable Liquid d1 reranking even if llama-server is running
+        #[arg(long)]
+        no_rerank: bool,
+        #[arg(long)]
+        proxy: bool,
+        #[arg(long)]
+        browser: bool,
+    },
+
+    /// Firecrawl-class clean Markdown + structured metadata scraper (supports Amazon, Wayback recovery, Browserless/Local Studio Use)
+    Scrape {
+        url: String,
+        #[arg(long)]
+        browser: bool,
+        #[arg(long)]
+        no_archive: bool,
+        #[arg(long)]
+        proxy: bool,
+        #[arg(long, default_value_t = 32000)]
+        max_chars: usize,
+    },
+
+    /// Bounded concurrent site crawler
+    Crawl {
+        url: String,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, default_value_t = 15)]
+        max_pages: usize,
+        #[arg(long)]
+        include: Option<String>,
+        #[arg(long)]
+        exclude: Option<String>,
+        #[arg(long)]
+        proxy: bool,
+    },
+
+    /// Fast site URL discovery via sitemap.xml and root link graph
+    Map {
+        url: String,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+
+    /// X / Twitter scraping (Scweet-style GraphQL cookie+proxy pool, syndication, Nitter RSS, web fallback)
+    X {
+        #[command(subcommand)]
+        action: XAction,
+    },
+
+    /// Video and audio search, inspection, download, and ffmpeg clip extraction (yt-dlp)
+    Media {
+        #[command(subcommand)]
+        action: MediaAction,
+    },
+
+    /// Direct primary-archive search (WikiLeaks, Internet Archive, Wayback CDX, arXiv, DocumentCloud, CourtListener)
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveAction,
+    },
+
+    /// Liquid AI d1-Omni-2B / d1-2B single-forward-pass decision model over text, images, audio, or video (/v1/systemone)
+    Decide {
+        /// Text or JSON state (optional when passing --image or --file)
+        #[arg(long)]
+        state: Option<String>,
+        /// Image file paths to attach (jpg/png/webp)
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        /// Audio or video file paths to attach (wav/mp3/mp4/webm)
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Yes/no (noul) question formatted as name=instructions (repeatable)
+        #[arg(long = "noul")]
+        nouls: Vec<String>,
+        /// Full JSON questions object (overrides --noul for choice/score/spoken questions)
+        #[arg(long)]
+        questions_json: Option<String>,
+    },
+
+    /// Proxy pool & opt-in free proxy harvester/verifier
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyAction,
+    },
+
+    /// Optional BYOK Debrid link & magnet resolver (Real-Debrid, TorBox, AllDebrid, Premiumize)
+    Debrid {
+        #[command(subcommand)]
+        action: DebridAction,
+    },
+
+    /// Start lightweight local HTTP JSON server (loopback only by default)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+    },
+
+    /// Initialize default config.toml and print agent MCP setup commands
+    Setup {
+        /// Overwrite existing config.toml
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Check installed binaries, Liquid d1-Omni-2B server, proxies, debrid, and optional integrations
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum XAction {
+    Search {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Tweet {
+        /// Tweet URL or numeric ID
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MediaAction {
+    Search {
+        query: String,
+        #[arg(long, default_value = "ytsearch")]
+        platform: String,
+        #[arg(long, short, default_value_t = 8)]
+        limit: usize,
+    },
+    Info {
+        url: String,
+    },
+    Download {
+        url: String,
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        audio_only: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArchiveAction {
+    Wikileaks {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Wayback {
+        url: String,
+        #[arg(long, short, default_value_t = 15)]
+        limit: usize,
+    },
+    Ia {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Arxiv {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Docs {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Court {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProxyAction {
+    List,
+    Refresh {
+        #[arg(long, default_value_t = 120)]
+        max_candidates: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum DebridAction {
+    Providers,
+    Check {
+        hash_or_magnet: String,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    Resolve {
+        url_or_magnet: String,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    if let Err(err) = run(cli).await {
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "code": err.code(),
+                    "error": err.to_string()
+                })
+            );
+        } else {
+            eprintln!("error [{}]: {err}", err.code());
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
+    let _ = proxies.load_cache().await;
+
+    match cli.command {
+        Commands::Search {
+            query,
+            sources,
+            limit,
+            time_range,
+            proxy,
+            rerank,
+            hidden_gems,
+        } => {
+            let src_list: Vec<String> = sources
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let opts = SearchOptions {
+                sources: src_list,
+                limit,
+                time_range,
+                use_proxy: proxy,
+                rerank_with_liquid: rerank,
+                hidden_gems,
+            };
+            let res = meta_search(&query, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let mut body = String::new();
+                for (i, h) in res.hits.iter().enumerate() {
+                    body.push_str(&format!(
+                        "{}. [{}]({}) [{} | score {:.3}]\n   {}\n\n",
+                        i + 1,
+                        h.title,
+                        h.url,
+                        h.source,
+                        h.score,
+                        h.snippet
+                    ));
+                }
+                println!(
+                    "Found {} hits in {}ms (Liquid d1 rerank: {})\n\n{}",
+                    res.total_hits,
+                    res.elapsed_ms,
+                    res.reranked_with_liquid,
+                    wrap_untrusted_content("search_results", &body)
+                );
+            }
+        }
+
+        Commands::Research {
+            query,
+            sources,
+            limit,
+            crawl_top,
+            no_auto,
+            no_rerank,
+            proxy,
+            browser,
+        } => {
+            let src_list: Vec<String> = sources
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let opts = ResearchOptions {
+                sources: src_list,
+                limit,
+                crawl_top,
+                auto_research: !no_auto,
+                hidden_gems: true,
+                rerank_with_liquid: !no_rerank,
+                use_proxy: proxy,
+                use_browser: browser,
+                max_markdown_chars: 16_000,
+            };
+            let dossier = deep_research(&query, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
+            } else {
+                let mut body = format!(
+                    "# Research Dossier: {}\n\n## Ranked Sources ({})\n",
+                    dossier.query,
+                    dossier.hits.len()
+                );
+                for (i, h) in dossier.hits.iter().enumerate() {
+                    body.push_str(&format!(
+                        "{}. [{}]({}) ({})\n   {}\n",
+                        i + 1,
+                        h.title,
+                        h.url,
+                        h.source,
+                        h.snippet
+                    ));
+                }
+                body.push_str(&format!(
+                    "\n## Crawled Primary Extracts ({})\n",
+                    dossier.crawled_pages.len()
+                ));
+                for p in &dossier.crawled_pages {
+                    body.push_str(&format!(
+                        "\n### {} ({})\n{}\n",
+                        p.title,
+                        p.final_url,
+                        p.markdown.chars().take(2500).collect::<String>()
+                    ));
+                }
+                println!(
+                    "Research complete in {}ms (Liquid d1: {})\n\n{}",
+                    dossier.elapsed_ms,
+                    dossier.reranked_with_liquid,
+                    wrap_untrusted_content("research_dossier", &body)
+                );
+            }
+        }
+
+        Commands::Scrape {
+            url,
+            browser,
+            no_archive,
+            proxy,
+            max_chars,
+        } => {
+            let opts = ScrapeOptions {
+                use_browser: browser,
+                fallback_archive: !no_archive,
+                use_proxy: proxy,
+                max_markdown_chars: max_chars,
+            };
+            let res = scrape_url(&url, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let header = format!(
+                    "# {}\nURL: {}\nTier: {} | HTTP {} | {}ms\n",
+                    res.title, res.final_url, res.fetch_tier, res.status, res.elapsed_ms
+                );
+                let mut content = format!("{header}\n{}", res.markdown);
+                if let Some(prod) = &res.product {
+                    content.push_str(&format!(
+                        "\n\nProduct Metadata: {}",
+                        serde_json::to_string(prod).unwrap_or_default()
+                    ));
+                }
+                if !res.injection_warnings.is_empty() {
+                    eprintln!(
+                        "warning: prompt-injection signals detected: {:?}",
+                        res.injection_warnings
+                    );
+                }
+                println!("{}", wrap_untrusted_content(&res.final_url, &content));
+            }
+        }
+
+        Commands::Crawl {
+            url,
+            depth,
+            max_pages,
+            include,
+            exclude,
+            proxy,
+        } => {
+            let opts = CrawlOptions {
+                max_depth: depth,
+                max_pages,
+                include_prefix: include,
+                exclude_prefix: exclude,
+                scrape: ScrapeOptions {
+                    use_proxy: proxy,
+                    ..ScrapeOptions::default()
+                },
+                ..CrawlOptions::default()
+            };
+            let res = crawl_site(&url, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Crawled {} pages ({} failed) in {}ms\n{}",
+                    res.pages_crawled, res.pages_failed, res.elapsed_ms, UNTRUSTED_DATA_NOTICE
+                );
+                for p in &res.pages {
+                    println!("- {} ({} chars)", p.final_url, p.markdown.len());
+                }
+            }
+        }
+
+        Commands::Map { url, limit } => {
+            let res = map_site(&url, &cfg, limit).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Discovered {} URLs ({} from sitemap.xml) in {}ms:",
+                    res.total_urls, res.sitemap_urls_found, res.elapsed_ms
+                );
+                for u in &res.urls {
+                    println!("{u}");
+                }
+            }
+        }
+
+        Commands::X { action } => match action {
+            XAction::Search { query, limit } => {
+                let res = x::search_x(&query, limit, &cfg, Some(&proxies)).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    let mut body = String::new();
+                    for p in &res.posts {
+                        body.push_str(&format!(
+                            "@{} ({}) [likes:{} reposts:{}]\n{}\n\n",
+                            p.author_handle, p.url, p.likes, p.reposts, p.text
+                        ));
+                    }
+                    println!(
+                        "X search ({} posts via {} in {}ms)\n\n{}",
+                        res.posts.len(),
+                        res.mode,
+                        res.elapsed_ms,
+                        wrap_untrusted_content("x_posts", &body)
+                    );
+                }
+            }
+            XAction::Tweet { target } => {
+                let post = x::fetch_tweet_by_id(&target, &cfg).await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "safety_notice": UNTRUSTED_DATA_NOTICE,
+                            "post": post
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let body = format!("@{} ({})\n{}", post.author_handle, post.url, post.text);
+                    println!("{}", wrap_untrusted_content(&post.url, &body));
+                }
+            }
+        },
+
+        Commands::Media { action } => match action {
+            MediaAction::Search {
+                query,
+                platform,
+                limit,
+            } => {
+                let items =
+                    media::search_media_platform(&query, &platform, limit, &cfg.media).await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "safety_notice": UNTRUSTED_DATA_NOTICE,
+                            "items": items
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let mut body = String::new();
+                    for (i, m) in items.iter().enumerate() {
+                        body.push_str(&format!(
+                            "{}. {} ({}) [{}]\n",
+                            i + 1,
+                            m.title,
+                            m.url,
+                            m.extractor
+                        ));
+                    }
+                    println!("{}", wrap_untrusted_content("media_search", &body));
+                }
+            }
+            MediaAction::Info { url } => {
+                let item = media::inspect_media(&url, &cfg.media).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "safety_notice": UNTRUSTED_DATA_NOTICE,
+                        "item": item
+                    }))
+                    .unwrap()
+                );
+            }
+            MediaAction::Download {
+                url,
+                out_dir,
+                filename,
+                audio_only,
+            } => {
+                let saved = media::download_media(
+                    &url,
+                    &out_dir,
+                    filename.as_deref(),
+                    audio_only,
+                    &cfg.media,
+                )
+                .await?;
+                if cli.json {
+                    println!("{}", json!({ "ok": true, "path": saved }));
+                } else {
+                    println!("Saved media to {}", saved.display());
+                }
+            }
+        },
+
+        Commands::Archive { action } => {
+            let client = build_client(&cfg.network, None)?;
+            let hits = match action {
+                ArchiveAction::Wikileaks { query, limit } => {
+                    archives::search_wikileaks(&client, &query, limit).await?
+                }
+                ArchiveAction::Wayback { url, limit } => {
+                    archives::search_wayback_cdx(&client, &url, limit).await?
+                }
+                ArchiveAction::Ia { query, limit } => {
+                    archives::search_internet_archive(&client, &query, limit).await?
+                }
+                ArchiveAction::Arxiv { query, limit } => {
+                    archives::search_arxiv(&client, &query, limit).await?
+                }
+                ArchiveAction::Docs { query, limit } => {
+                    archives::search_documentcloud(&client, &query, limit).await?
+                }
+                ArchiveAction::Court { query, limit } => {
+                    archives::search_courtlistener(&client, &query, limit).await?
+                }
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "safety_notice": UNTRUSTED_DATA_NOTICE,
+                        "total_hits": hits.len(),
+                        "hits": hits
+                    }))
+                    .unwrap()
+                );
+            } else {
+                let mut body = String::new();
+                for (i, h) in hits.iter().enumerate() {
+                    body.push_str(&format!(
+                        "{}. [{}]({}) [{}]\n   {}\n\n",
+                        i + 1,
+                        h.title,
+                        h.url,
+                        h.source,
+                        h.snippet
+                    ));
+                }
+                println!("{}", wrap_untrusted_content("archive_results", &body));
+            }
+        }
+
+        Commands::Decide {
+            state,
+            images,
+            files,
+            nouls,
+            questions_json,
+        } => {
+            let mut img_uris = Vec::new();
+            for p in &images {
+                let (uri, _) =
+                    liquid::encode_media_file_data_uri(p, cfg.liquid.max_media_bytes).await?;
+                img_uris.push(uri);
+            }
+            let mut file_uris = Vec::new();
+            for p in &files {
+                let (uri, is_img) =
+                    liquid::encode_media_file_data_uri(p, cfg.liquid.max_media_bytes).await?;
+                if is_img {
+                    img_uris.push(uri);
+                } else {
+                    file_uris.push(uri);
+                }
+            }
+
+            let questions: BTreeMap<String, DecisionQuestion> = if let Some(raw_q) = questions_json
+            {
+                serde_json::from_str(&raw_q).map_err(|e| LssError::InvalidArgument {
+                    field: "questions_json".to_string(),
+                    message: e.to_string(),
+                })?
+            } else {
+                let mut map = BTreeMap::new();
+                for spec in nouls {
+                    let (name, instr) =
+                        spec.split_once('=')
+                            .ok_or_else(|| LssError::InvalidArgument {
+                                field: "noul".to_string(),
+                                message: format!("expected 'name=question text', got '{spec}'"),
+                            })?;
+                    map.insert(
+                        name.trim().to_string(),
+                        DecisionQuestion::noul(instr.trim()),
+                    );
+                }
+                if map.is_empty() {
+                    return Err(LssError::InvalidArgument {
+                        field: "questions".to_string(),
+                        message: "provide at least one --noul name=question or --questions-json"
+                            .to_string(),
+                    });
+                }
+                map
+            };
+
+            let state_val = match state {
+                Some(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
+                None => Value::Null,
+            };
+
+            let req = DecisionRequest {
+                state: state_val,
+                images: img_uris,
+                files: file_uris,
+                questions,
+            };
+            let res = liquid::decide(&req, &cfg.liquid).await?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+
+        Commands::Proxy { action } => match action {
+            ProxyAction::List => {
+                let list = proxies.list().await;
+                println!("{}", serde_json::to_string_pretty(&list).unwrap());
+            }
+            ProxyAction::Refresh { max_candidates } => {
+                let report = proxies.refresh_free_proxies(max_candidates).await?;
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            }
+        },
+
+        Commands::Debrid { action } => match action {
+            DebridAction::Providers => {
+                let configured = cfg.debrid.configured_providers();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "supported": ["real-debrid", "torbox", "alldebrid", "premiumize"],
+                        "configured": configured
+                    }))
+                    .unwrap()
+                );
+            }
+            DebridAction::Check {
+                hash_or_magnet,
+                provider,
+            } => {
+                let res = debrid::check_cached(
+                    &hash_or_magnet,
+                    provider.as_deref(),
+                    &cfg.debrid,
+                    &cfg.network,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
+            DebridAction::Resolve {
+                url_or_magnet,
+                provider,
+            } => {
+                let res = debrid::resolve_link(
+                    &url_or_magnet,
+                    provider.as_deref(),
+                    &cfg.debrid,
+                    &cfg.network,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
+        },
+
+        Commands::Serve { bind } => {
+            server::run_server(bind, cfg).await?;
+        }
+
+        Commands::Setup { force } => {
+            let path = Config::default_config_path().ok_or_else(|| {
+                LssError::Config("could not determine HOME/XDG_CONFIG_HOME".into())
+            })?;
+            let wrote = if !path.exists() || force {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| LssError::Io {
+                            path: parent.display().to_string(),
+                            message: e.to_string(),
+                        })?;
+                }
+                tokio::fs::write(&path, Config::sample_toml())
+                    .await
+                    .map_err(|e| LssError::Io {
+                        path: path.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                true
+            } else {
+                false
+            };
+
+            let bin_path = std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "lss".to_string());
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "config_path": path,
+                        "config_written": wrote,
+                        "lss_binary": bin_path,
+                        "liquid_command": "llama-server -hf LiquidAI/d1-Omni-2B-GGUF:Q8_0 -b 8192 -ub 8192",
+                        "mcp_command": "local-studio-search-mcp"
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "Config: {} ({})",
+                    path.display(),
+                    if wrote {
+                        "written"
+                    } else {
+                        "already exists; pass --force to overwrite"
+                    }
+                );
+                println!("Binary: {bin_path}");
+                println!("\nStart local Liquid d1-Omni-2B multimodal decision server (optional):");
+                println!("  llama-server -hf LiquidAI/d1-Omni-2B-GGUF:Q8_0 -b 8192 -ub 8192");
+                println!("\nAdd MCP server to Claude Code / Codex / Antigravity:");
+                println!(
+                    "  claude mcp add --scope user local-studio-search -- local-studio-search-mcp"
+                );
+            }
+        }
+
+        Commands::Doctor => {
+            let report = doctor::run_doctor(&cfg).await;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("Local Studio Search v{}", report.version);
+                for c in &report.checks {
+                    let badge = if c.ok { "OK  " } else { "INFO" };
+                    println!("[{badge}] {:20} {}", c.name, c.detail);
+                    if let Some(h) = &c.hint {
+                        println!("       -> {h}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

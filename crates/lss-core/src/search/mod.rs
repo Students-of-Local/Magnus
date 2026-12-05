@@ -1,0 +1,525 @@
+pub mod amazon;
+pub mod archives;
+pub mod searxng;
+pub mod web;
+
+use futures::future::join_all;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
+use url::Url;
+
+use crate::config::Config;
+use crate::error::Result;
+use crate::http::build_client;
+use crate::liquid;
+use crate::media;
+use crate::proxy::ProxyPool;
+use crate::security::UNTRUSTED_DATA_NOTICE;
+use crate::types::{SearchHit, SearchResponse, SourceDiagnostic};
+use crate::x;
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub sources: Vec<String>,
+    pub limit: usize,
+    pub time_range: Option<String>,
+    pub use_proxy: bool,
+    pub rerank_with_liquid: bool,
+    pub hidden_gems: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            sources: vec![
+                "ddg".to_string(),
+                "wikipedia".to_string(),
+                "hn".to_string(),
+                "archive".to_string(),
+            ],
+            limit: 12,
+            time_range: None,
+            use_proxy: false,
+            rerank_with_liquid: false,
+            hidden_gems: false,
+        }
+    }
+}
+
+/// Expand convenient source presets (`all`, `web`, `archives`, `gems`, `media`, `commerce`).
+pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        match item.trim().to_ascii_lowercase().as_str() {
+            "all" => {
+                out.extend(
+                    [
+                        "ddg",
+                        "wikipedia",
+                        "hn",
+                        "reddit",
+                        "github",
+                        "archive",
+                        "wikileaks",
+                        "arxiv",
+                        "documentcloud",
+                        "amazon",
+                        "x",
+                        "media",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                if !cfg.search.searxng_urls.is_empty() {
+                    out.push("searxng".to_string());
+                }
+                if cfg.search.brave_api_key.is_some() {
+                    out.push("brave".to_string());
+                }
+            }
+            "web" => {
+                out.extend(["ddg", "wikipedia", "hn"].into_iter().map(String::from));
+                if !cfg.search.searxng_urls.is_empty() {
+                    out.push("searxng".to_string());
+                }
+                if cfg.search.brave_api_key.is_some() {
+                    out.push("brave".to_string());
+                }
+            }
+            "archives" | "leaks" => {
+                out.extend(
+                    [
+                        "wikileaks",
+                        "archive",
+                        "documentcloud",
+                        "courtlistener",
+                        "arxiv",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
+            "gems" | "hidden-gems" => {
+                out.extend(
+                    [
+                        "hn",
+                        "reddit",
+                        "github",
+                        "arxiv",
+                        "archive",
+                        "wikileaks",
+                        "documentcloud",
+                        "ddg",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
+            "commerce" | "shopping" => {
+                out.push("amazon".to_string());
+                out.push("ddg".to_string());
+            }
+            other if !other.is_empty() => out.push(other.to_string()),
+            _ => {}
+        }
+    }
+    // Preserve order, deduplicate.
+    let mut dedup = Vec::new();
+    for s in out {
+        if !dedup.contains(&s) {
+            dedup.push(s);
+        }
+    }
+    dedup
+}
+
+/// Parallel multi-engine search with Reciprocal Rank Fusion, hidden-gem scoring, and optional Liquid d1 reranking.
+pub async fn meta_search(
+    query: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &SearchOptions,
+) -> Result<SearchResponse> {
+    let started = Instant::now();
+    let sources = expand_sources(&opts.sources, cfg);
+    let per_source = opts.limit.clamp(1, 30);
+
+    let chosen_proxy = if opts.use_proxy {
+        match proxy_pool {
+            Some(pool) => pool.pick(None).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+
+    let futures = sources.iter().map(|src| {
+        let src_name = src.clone();
+        let q = query.to_string();
+        let c = client.clone();
+        let cfg_clone = cfg.clone();
+        let tr = opts.time_range.clone();
+        let pool_clone = proxy_pool.cloned();
+        async move {
+            let t0 = Instant::now();
+            let res: Result<Vec<SearchHit>> = match src_name.as_str() {
+                "ddg" => web::search_ddg(&c, &q, per_source).await,
+                "bing" => web::search_bing_rss(&c, &q, per_source).await,
+                "searxng" => {
+                    searxng::search_searxng(
+                        &c,
+                        &cfg_clone.search.searxng_urls,
+                        &q,
+                        per_source,
+                        None,
+                        tr.as_deref(),
+                    )
+                    .await
+                }
+                "brave" => {
+                    if let Some(key) = cfg_clone.search.brave_api_key.as_deref() {
+                        web::search_brave(&c, key, &q, per_source).await
+                    } else {
+                        Err(crate::error::LssError::MissingCredential {
+                            provider: "brave".to_string(),
+                            env_var: "LSS_BRAVE_API_KEY".to_string(),
+                        })
+                    }
+                }
+                "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
+                "hn" => web::search_hn(&c, &q, per_source).await,
+                "reddit" => web::search_reddit(&c, &q, per_source).await,
+                "github" => web::search_github(&c, &q, per_source).await,
+                "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
+                "archive" => archives::search_internet_archive(&c, &q, per_source).await,
+                "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
+                "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
+                "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
+                "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
+                "amazon" => amazon::search_amazon(&c, &q, per_source, "www.amazon.com").await,
+                "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
+                    .await
+                    .map(|x_res| {
+                        x_res
+                            .posts
+                            .into_iter()
+                            .map(|p| {
+                                let mut meta = BTreeMap::new();
+                                meta.insert("likes".to_string(), serde_json::Value::from(p.likes));
+                                meta.insert(
+                                    "reposts".to_string(),
+                                    serde_json::Value::from(p.reposts),
+                                );
+                                if !p.media_urls.is_empty() {
+                                    meta.insert(
+                                        "media_urls".to_string(),
+                                        serde_json::Value::from(p.media_urls),
+                                    );
+                                }
+                                SearchHit {
+                                    title: format!("@{} on X", p.author_handle),
+                                    url: p.url,
+                                    snippet: p.text,
+                                    source: format!("x_{}", p.mode),
+                                    category: "social".to_string(),
+                                    published_at: p.created_at,
+                                    author: Some(p.author_handle),
+                                    score: 0.0,
+                                    decisions: BTreeMap::new(),
+                                    meta,
+                                }
+                            })
+                            .collect()
+                    }),
+                "media" | "video" => media::search_media(&q, per_source.min(8), &cfg_clone.media)
+                    .await
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|m| {
+                                let mut meta = BTreeMap::new();
+                                if let Some(d) = m.duration_secs {
+                                    meta.insert(
+                                        "duration_secs".to_string(),
+                                        serde_json::Value::from(d),
+                                    );
+                                }
+                                if let Some(v) = m.view_count {
+                                    meta.insert(
+                                        "view_count".to_string(),
+                                        serde_json::Value::from(v),
+                                    );
+                                }
+                                if let Some(t) = m.thumbnail {
+                                    meta.insert(
+                                        "thumbnail".to_string(),
+                                        serde_json::Value::from(t),
+                                    );
+                                }
+                                SearchHit {
+                                    title: m.title,
+                                    url: m.url,
+                                    snippet: m
+                                        .description
+                                        .unwrap_or_else(|| format!("Media via {}", m.extractor)),
+                                    source: format!("media_{}", m.extractor),
+                                    category: "media".to_string(),
+                                    published_at: m.upload_date,
+                                    author: m.uploader,
+                                    score: 0.0,
+                                    decisions: BTreeMap::new(),
+                                    meta,
+                                }
+                            })
+                            .collect()
+                    }),
+                other => Err(crate::error::LssError::InvalidArgument {
+                    field: "sources".to_string(),
+                    message: format!("unrecognized search source '{other}'"),
+                }),
+            };
+
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            match res {
+                Ok(hits) => (
+                    hits.clone(),
+                    SourceDiagnostic {
+                        source: src_name,
+                        ok: true,
+                        elapsed_ms,
+                        hit_count: hits.len(),
+                        error: None,
+                    },
+                ),
+                Err(e) => (
+                    Vec::new(),
+                    SourceDiagnostic {
+                        source: src_name,
+                        ok: false,
+                        elapsed_ms,
+                        hit_count: 0,
+                        error: Some(e.to_string()),
+                    },
+                ),
+            }
+        }
+    });
+
+    let settled = join_all(futures).await;
+    let mut ranked_lists = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (hits, diag) in settled {
+        if !hits.is_empty() {
+            ranked_lists.push(hits);
+        }
+        diagnostics.push(diag);
+    }
+
+    let mut fused = fuse_rrf(ranked_lists, opts.hidden_gems);
+    let mut reranked_with_liquid = false;
+
+    if opts.rerank_with_liquid && !fused.is_empty() {
+        let top_n = fused.len().min(15);
+        if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
+            .await
+            .is_ok()
+        {
+            reranked_with_liquid = true;
+            fused.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    fused.truncate(opts.limit.max(1));
+
+    Ok(SearchResponse {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        query: query.to_string(),
+        total_hits: fused.len(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        reranked_with_liquid,
+        hits: fused,
+        diagnostics,
+    })
+}
+
+/// Reciprocal Rank Fusion (RRF) with canonical URL dedup, SEO-slop dampening, and hidden-gem boosting.
+pub fn fuse_rrf(lists: Vec<Vec<SearchHit>>, hidden_gems: bool) -> Vec<SearchHit> {
+    const K: f64 = 60.0;
+    let mut by_key: HashMap<String, SearchHit> = HashMap::new();
+    let mut domain_counts: HashMap<String, usize> = HashMap::new();
+
+    for list in lists {
+        for (rank, mut hit) in list.into_iter().enumerate() {
+            let key = canonical_url_key(&hit.url);
+            let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
+
+            if hidden_gems {
+                rrf_delta *= hidden_gem_multiplier(&hit);
+            }
+
+            if let Some(existing) = by_key.get_mut(&key) {
+                existing.score += rrf_delta;
+                if existing.snippet.len() < hit.snippet.len() {
+                    existing.snippet = hit.snippet;
+                }
+                if !existing.source.contains(&hit.source) {
+                    existing.source = format!("{}+{}", existing.source, hit.source);
+                }
+            } else {
+                hit.score = rrf_delta;
+                by_key.insert(key, hit);
+            }
+        }
+    }
+
+    let mut merged: Vec<SearchHit> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Apply mild domain-diversity dampening when hidden_gems is active so one SEO domain cannot dominate.
+    if hidden_gems {
+        for hit in &mut merged {
+            if let Ok(u) = Url::parse(&hit.url)
+                && let Some(host) = u.host_str()
+            {
+                let count = domain_counts.entry(host.to_ascii_lowercase()).or_insert(0);
+                *count += 1;
+                if *count > 2 {
+                    hit.score *= 0.72;
+                }
+            }
+        }
+        merged.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    merged
+}
+
+fn hidden_gem_multiplier(hit: &SearchHit) -> f64 {
+    let url_low = hit.url.to_ascii_lowercase();
+    let title_low = hit.title.to_ascii_lowercase();
+
+    // Boost primary sources, archives, academic papers, repos, leaks, legal filings, PDFs.
+    let mut mult = match hit.category.as_str() {
+        "leaks_archive" | "primary_document" | "legal_primary" | "paper" | "code" => 1.35,
+        "community" => 1.20,
+        c if c.starts_with("archive") => 1.25,
+        _ => 1.0,
+    };
+
+    if url_low.ends_with(".pdf") || url_low.contains("arxiv.org") || url_low.contains("wikileaks") {
+        mult *= 1.15;
+    }
+
+    // Dampen generic SEO listicle / content-farm signals.
+    for seo_marker in [
+        "top 10 best",
+        "10 best ",
+        "15 best ",
+        "ultimate guide to",
+        "everything you need to know about",
+    ] {
+        if title_low.contains(seo_marker) {
+            mult *= 0.65;
+            break;
+        }
+    }
+    mult
+}
+
+pub fn canonical_url_key(raw: &str) -> String {
+    let Ok(mut u) = Url::parse(raw) else {
+        return raw.trim().to_ascii_lowercase();
+    };
+    u.set_fragment(None);
+    // Drop common tracking parameters.
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !kl.starts_with("utm_") && kl != "fbclid" && kl != "gclid" && kl != "ref"
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+        u.set_query(Some(&ser.finish()));
+    }
+    let s = u.to_string();
+    s.trim_end_matches('/').to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_hit(title: &str, url: &str, source: &str, category: &str) -> SearchHit {
+        SearchHit {
+            title: title.into(),
+            url: url.into(),
+            snippet: "snippet".into(),
+            source: source.into(),
+            category: category.into(),
+            published_at: None,
+            author: None,
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn rrf_fuses_duplicates_and_boosts_consensus() {
+        let l1 = vec![
+            mk_hit("A", "https://example.com/a?utm_source=x", "ddg", "web"),
+            mk_hit("B", "https://example.com/b", "ddg", "web"),
+        ];
+        let l2 = vec![
+            mk_hit("B", "https://example.com/b/", "hn", "community"),
+            mk_hit("C", "https://example.com/c", "hn", "community"),
+        ];
+        let fused = fuse_rrf(vec![l1, l2], false);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].url, "https://example.com/b");
+        assert!(fused[0].source.contains("ddg"));
+        assert!(fused[0].source.contains("hn"));
+    }
+
+    #[test]
+    fn hidden_gems_boosts_primary_over_seo_listicle() {
+        let l1 = vec![
+            mk_hit(
+                "Top 10 Best Rust Scrapers",
+                "https://blogfarm.example/seo",
+                "ddg",
+                "web",
+            ),
+            mk_hit(
+                "Primary Paper PDF",
+                "https://arxiv.org/pdf/2501.00001.pdf",
+                "arxiv",
+                "paper",
+            ),
+        ];
+        let fused = fuse_rrf(vec![l1], true);
+        assert_eq!(fused[0].title, "Primary Paper PDF");
+    }
+}

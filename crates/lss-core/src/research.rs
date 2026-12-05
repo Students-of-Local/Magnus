@@ -1,0 +1,183 @@
+use futures::stream::{self, StreamExt};
+use std::time::Instant;
+
+use crate::config::Config;
+use crate::crawl::{ScrapeOptions, scrape_url};
+use crate::error::Result;
+use crate::liquid;
+use crate::proxy::ProxyPool;
+use crate::search::{SearchOptions, fuse_rrf, meta_search};
+use crate::security::UNTRUSTED_DATA_NOTICE;
+use crate::types::{ResearchDossier, SearchHit};
+
+#[derive(Debug, Clone)]
+pub struct ResearchOptions {
+    pub sources: Vec<String>,
+    pub limit: usize,
+    pub crawl_top: usize,
+    pub auto_research: bool,
+    pub hidden_gems: bool,
+    pub rerank_with_liquid: bool,
+    pub use_proxy: bool,
+    pub use_browser: bool,
+    pub max_markdown_chars: usize,
+}
+
+impl Default for ResearchOptions {
+    fn default() -> Self {
+        Self {
+            sources: vec!["gems".to_string()],
+            limit: 15,
+            crawl_top: 4,
+            auto_research: true,
+            hidden_gems: true,
+            rerank_with_liquid: true,
+            use_proxy: false,
+            use_browser: false,
+            max_markdown_chars: 16_000,
+        }
+    }
+}
+
+/// Multi-wave autonomous research engine:
+/// Wave 1: Cross-surface parallel search (web, community, archives, leaks, code, papers).
+/// Wave 2 (Auto-Research / Hidden-Gem Pivot): Generates orthogonal follow-up queries targeting
+/// primary PDFs, archived sources, repositories, and non-SEO long-tail discussions.
+/// Wave 3: Optional Liquid d1-Omni-2B single-pass triage + bounded parallel scrape of top hits.
+pub async fn deep_research(
+    query: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &ResearchOptions,
+) -> Result<ResearchDossier> {
+    let started = Instant::now();
+
+    let wave1_opts = SearchOptions {
+        sources: opts.sources.clone(),
+        limit: opts.limit.max(10),
+        time_range: None,
+        use_proxy: opts.use_proxy,
+        rerank_with_liquid: false,
+        hidden_gems: opts.hidden_gems,
+    };
+
+    let wave1 = meta_search(query, cfg, proxy_pool, &wave1_opts).await?;
+    let mut all_lists: Vec<Vec<SearchHit>> = vec![wave1.hits];
+    let mut diagnostics = wave1.diagnostics;
+    let mut sources_queried: Vec<String> = diagnostics.iter().map(|d| d.source.clone()).collect();
+
+    // Wave 2: Auto-research hidden-gem pivots when enabled or when Wave 1 returned few hits.
+    if opts.auto_research || opts.hidden_gems || all_lists[0].len() < 5 {
+        let pivots = generate_hidden_gem_pivots(query);
+        let pivot_results = stream::iter(pivots)
+            .map(|(pivot_q, pivot_sources)| {
+                let cfg_c = cfg.clone();
+                let pool_c = proxy_pool.cloned();
+                let use_proxy = opts.use_proxy;
+                let hidden = opts.hidden_gems;
+                async move {
+                    let s_opts = SearchOptions {
+                        sources: pivot_sources,
+                        limit: 6,
+                        time_range: None,
+                        use_proxy,
+                        rerank_with_liquid: false,
+                        hidden_gems: hidden,
+                    };
+                    meta_search(&pivot_q, &cfg_c, pool_c.as_ref(), &s_opts).await
+                }
+            })
+            .buffer_unordered(3)
+            .collect::<Vec<_>>()
+            .await;
+
+        for res in pivot_results.into_iter().flatten() {
+            if !res.hits.is_empty() {
+                all_lists.push(res.hits);
+            }
+            for d in res.diagnostics {
+                if !sources_queried.contains(&d.source) {
+                    sources_queried.push(d.source.clone());
+                }
+                diagnostics.push(d);
+            }
+        }
+    }
+
+    let mut fused = fuse_rrf(all_lists, opts.hidden_gems);
+    let mut reranked_with_liquid = false;
+
+    if opts.rerank_with_liquid && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {
+        let top_n = fused.len().min(16);
+        if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
+            .await
+            .is_ok()
+        {
+            reranked_with_liquid = true;
+            fused.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    fused.truncate(opts.limit.max(1));
+
+    // Wave 3: Parallel crawl of top N highest-signal hits into injection-sanitized Markdown.
+    let to_crawl: Vec<String> = fused
+        .iter()
+        .take(opts.crawl_top.min(10))
+        .map(|h| h.url.clone())
+        .collect();
+
+    let scrape_opts = ScrapeOptions {
+        use_browser: opts.use_browser,
+        fallback_archive: true,
+        use_proxy: opts.use_proxy,
+        max_markdown_chars: opts.max_markdown_chars,
+    };
+
+    let crawled_pages = stream::iter(to_crawl)
+        .map(|u| {
+            let cfg_c = cfg;
+            let s_opts = scrape_opts.clone();
+            async move { scrape_url(&u, cfg_c, proxy_pool, &s_opts).await.ok() }
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+    Ok(ResearchDossier {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        query: query.to_string(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        sources_queried,
+        reranked_with_liquid,
+        hits: fused,
+        crawled_pages,
+        diagnostics,
+    })
+}
+
+/// Generate orthogonal follow-up queries to unearth primary sources, papers, repos, leaks, and niche discussions.
+pub fn generate_hidden_gem_pivots(query: &str) -> Vec<(String, Vec<String>)> {
+    let trimmed = query.trim();
+    vec![
+        (
+            format!("{trimmed} filetype:pdf OR site:arxiv.org OR site:archive.org"),
+            vec!["ddg".to_string()],
+        ),
+        (
+            trimmed.to_string(),
+            vec!["wikileaks".to_string(), "documentcloud".to_string()],
+        ),
+        (
+            trimmed.to_string(),
+            vec!["hn".to_string(), "github".to_string(), "arxiv".to_string()],
+        ),
+    ]
+}

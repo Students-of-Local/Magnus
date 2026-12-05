@@ -1,0 +1,221 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Normalized search hit returned by every search engine and archive connector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+    pub source: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Reciprocal Rank Fusion or Liquid d1 calibrated relevance score.
+    pub score: f64,
+    /// Optional Liquid d1 decision signals (relevance, primary_source, spam, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decisions: BTreeMap<String, serde_json::Value>,
+    /// Extra source-specific metadata (archive links, magnet hashes, upvotes, duration).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceDiagnostic {
+    pub source: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub hit_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub safety_notice: String,
+    pub query: String,
+    pub total_hits: usize,
+    pub elapsed_ms: u64,
+    pub reranked_with_liquid: bool,
+    pub hits: Vec<SearchHit>,
+    pub diagnostics: Vec<SourceDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaEmbed {
+    pub kind: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_count: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub availability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bullets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrapeResult {
+    pub safety_notice: String,
+    pub url: String,
+    pub final_url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub markdown: String,
+    pub links: Vec<String>,
+    pub media: Vec<MediaEmbed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_ld: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product: Option<ProductMetadata>,
+    pub fetch_tier: String,
+    pub used_browser_fallback: bool,
+    pub used_archive_fallback: bool,
+    pub js_heavy_detected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injection_warnings: Vec<String>,
+    pub elapsed_ms: u64,
+    /// Explicit prompt-injection boundary tag for agents consuming untrusted web data.
+    pub untrusted_source: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlResponse {
+    pub safety_notice: String,
+    pub start_url: String,
+    pub pages_crawled: usize,
+    pub pages_failed: usize,
+    pub elapsed_ms: u64,
+    pub pages: Vec<ScrapeResult>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapResponse {
+    pub start_url: String,
+    pub total_urls: usize,
+    pub sitemap_urls_found: usize,
+    pub elapsed_ms: u64,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XPost {
+    pub id: String,
+    pub url: String,
+    pub author_handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub likes: u64,
+    #[serde(default)]
+    pub reposts: u64,
+    #[serde(default)]
+    pub replies: u64,
+    #[serde(default)]
+    pub views: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_urls: Vec<String>,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XSearchResponse {
+    pub safety_notice: String,
+    pub query: String,
+    pub mode: String,
+    pub elapsed_ms: u64,
+    pub posts: Vec<XPost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub extractor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_streams: Vec<MediaStream>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_langs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaStream {
+    pub format_id: String,
+    pub ext: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcodec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acodec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesize: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebridResolution {
+    pub provider: String,
+    pub input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesize: Option<u64>,
+    pub status: String,
+    pub download_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResearchDossier {
+    pub safety_notice: String,
+    pub query: String,
+    pub elapsed_ms: u64,
+    pub sources_queried: Vec<String>,
+    pub reranked_with_liquid: bool,
+    pub hits: Vec<SearchHit>,
+    pub crawled_pages: Vec<ScrapeResult>,
+    pub diagnostics: Vec<SourceDiagnostic>,
+}

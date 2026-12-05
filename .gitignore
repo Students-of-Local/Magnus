@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+/packages/mcp/node_modules
+/packages/mcp/dist
+.env
+.env.*
+*.log
+.DS_Store
+config.local.toml

@@ -1,0 +1,525 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::error::{LssError, Result};
+use crate::security::redact_url_credentials;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub search: SearchConfig,
+    #[serde(default)]
+    pub browser: BrowserConfig,
+    #[serde(default)]
+    pub liquid: LiquidConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub x: XConfig,
+    #[serde(default)]
+    pub debrid: DebridConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("network", &self.network)
+            .field("search_searxng_count", &self.search.searxng_urls.len())
+            .field("has_brave_key", &self.search.brave_api_key.is_some())
+            .field("browserless_url", &self.browser.browserless_url)
+            .field("liquid_url", &self.liquid.base_url)
+            .field("liquid_model", &self.liquid.model)
+            .field("proxy_count", &self.proxy.static_proxies.len())
+            .field("proxy_free_enabled", &self.proxy.enable_free_proxies)
+            .field("x_accounts_count", &self.x.accounts.len())
+            .field("debrid_configured", &self.debrid.configured_providers())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_user_agent")]
+    pub user_agent: String,
+    #[serde(default = "default_max_redirects")]
+    pub max_redirects: usize,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub allow_private_urls: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: default_timeout_secs(),
+            user_agent: default_user_agent(),
+            max_redirects: default_max_redirects(),
+            max_body_bytes: default_max_body_bytes(),
+            allow_private_urls: false,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SearchConfig {
+    #[serde(default)]
+    pub searxng_urls: Vec<String>,
+    #[serde(default)]
+    pub brave_api_key: Option<String>,
+    #[serde(default = "default_search_limit")]
+    pub default_limit: usize,
+    #[serde(default = "default_sources")]
+    pub default_sources: Vec<String>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            searxng_urls: Vec::new(),
+            brave_api_key: None,
+            default_limit: default_search_limit(),
+            default_sources: default_sources(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct BrowserConfig {
+    /// Browserless HTTP/CDP base URL (for example http://127.0.0.1:3000)
+    #[serde(default)]
+    pub browserless_url: Option<String>,
+    #[serde(default)]
+    pub browserless_token: Option<String>,
+    /// Optional local-studio-browser CLI path for Local Studio Use escalation
+    #[serde(default)]
+    pub local_studio_browser_bin: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LiquidConfig {
+    /// Local llama-server or Liquid API base URL (default: http://127.0.0.1:8080)
+    #[serde(default = "default_liquid_url")]
+    pub base_url: String,
+    #[serde(default = "default_liquid_model")]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_liquid_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Maximum media payload bytes sent to /v1/systemone
+    #[serde(default = "default_max_media_bytes")]
+    pub max_media_bytes: usize,
+}
+
+impl Default for LiquidConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_liquid_url(),
+            model: default_liquid_model(),
+            api_key: None,
+            timeout_secs: default_liquid_timeout_secs(),
+            max_media_bytes: default_max_media_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub static_proxies: Vec<String>,
+    #[serde(default)]
+    pub enable_free_proxies: bool,
+    #[serde(default = "default_free_proxy_sources")]
+    pub free_proxy_sources: Vec<String>,
+    #[serde(default = "default_proxy_check_url")]
+    pub check_url: String,
+    #[serde(default = "default_proxy_check_timeout_ms")]
+    pub check_timeout_ms: u64,
+    #[serde(default = "default_proxy_check_concurrency")]
+    pub check_concurrency: usize,
+    #[serde(default)]
+    pub cache_path: Option<PathBuf>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            static_proxies: Vec::new(),
+            enable_free_proxies: false,
+            free_proxy_sources: default_free_proxy_sources(),
+            check_url: default_proxy_check_url(),
+            check_timeout_ms: default_proxy_check_timeout_ms(),
+            check_concurrency: default_proxy_check_concurrency(),
+            cache_path: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct XAccount {
+    pub label: String,
+    pub auth_token: String,
+    pub ct0: String,
+    #[serde(default)]
+    pub proxy: Option<String>,
+}
+
+impl fmt::Debug for XAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XAccount")
+            .field("label", &self.label)
+            .field("auth_token", &"<REDACTED>")
+            .field("ct0", &"<REDACTED>")
+            .field("proxy", &self.proxy.as_deref().map(redact_url_credentials))
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct XConfig {
+    #[serde(default)]
+    pub accounts: Vec<XAccount>,
+    #[serde(default = "default_nitter_instances")]
+    pub nitter_instances: Vec<String>,
+    #[serde(default = "default_x_bearer_token")]
+    pub public_bearer_token: String,
+}
+
+impl Default for XConfig {
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            nitter_instances: default_nitter_instances(),
+            public_bearer_token: default_x_bearer_token(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct DebridConfig {
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    #[serde(default)]
+    pub real_debrid_key: Option<String>,
+    #[serde(default)]
+    pub torbox_key: Option<String>,
+    #[serde(default)]
+    pub alldebrid_key: Option<String>,
+    #[serde(default)]
+    pub premiumize_key: Option<String>,
+}
+
+impl DebridConfig {
+    pub fn configured_providers(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self
+            .real_debrid_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            out.push("real-debrid");
+        }
+        if self.torbox_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.push("torbox");
+        }
+        if self.alldebrid_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.push("alldebrid");
+        }
+        if self
+            .premiumize_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            out.push("premiumize");
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaConfig {
+    #[serde(default = "default_ytdlp_bin")]
+    pub ytdlp_bin: String,
+    #[serde(default = "default_ffmpeg_bin")]
+    pub ffmpeg_bin: String,
+    #[serde(default = "default_media_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            ytdlp_bin: default_ytdlp_bin(),
+            ffmpeg_bin: default_ffmpeg_bin(),
+            timeout_secs: default_media_timeout_secs(),
+        }
+    }
+}
+
+fn default_timeout_secs() -> u64 {
+    20
+}
+fn default_user_agent() -> String {
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string()
+}
+fn default_max_redirects() -> usize {
+    6
+}
+fn default_max_body_bytes() -> usize {
+    4 * 1024 * 1024
+}
+fn default_search_limit() -> usize {
+    10
+}
+fn default_sources() -> Vec<String> {
+    vec![
+        "ddg".to_string(),
+        "wikipedia".to_string(),
+        "hn".to_string(),
+        "archive".to_string(),
+    ]
+}
+fn default_liquid_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+fn default_liquid_model() -> String {
+    "LiquidAI/d1-Omni-2B-GGUF:Q8_0".to_string()
+}
+fn default_liquid_timeout_secs() -> u64 {
+    45
+}
+fn default_max_media_bytes() -> usize {
+    12 * 1024 * 1024
+}
+fn default_free_proxy_sources() -> Vec<String> {
+    vec![
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=elite,anonymous".to_string(),
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt".to_string(),
+        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt".to_string(),
+    ]
+}
+fn default_proxy_check_url() -> String {
+    "https://httpbin.org/ip".to_string()
+}
+fn default_proxy_check_timeout_ms() -> u64 {
+    4000
+}
+fn default_proxy_check_concurrency() -> usize {
+    24
+}
+fn default_nitter_instances() -> Vec<String> {
+    vec![
+        "https://xcancel.com".to_string(),
+        "https://nitter.poast.org".to_string(),
+    ]
+}
+fn default_x_bearer_token() -> String {
+    // Public web client bearer token embedded in x.com's frontend bundle (not a user secret).
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA".to_string()
+}
+fn default_ytdlp_bin() -> String {
+    "yt-dlp".to_string()
+}
+fn default_ffmpeg_bin() -> String {
+    "ffmpeg".to_string()
+}
+fn default_media_timeout_secs() -> u64 {
+    60
+}
+
+impl Config {
+    pub fn default_config_path() -> Option<PathBuf> {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|dir| dir.join("local-studio-search").join("config.toml"))
+    }
+
+    pub fn default_cache_dir() -> PathBuf {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("local-studio-search")
+    }
+
+    /// Load configuration from explicit path, LSS_CONFIG, default XDG path, then overlay env vars.
+    pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
+        let mut cfg = Self::default();
+
+        let path_to_read = explicit_path
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LSS_CONFIG").map(PathBuf::from))
+            .or_else(Self::default_config_path);
+
+        if let Some(path) = path_to_read
+            && path.exists()
+        {
+            let content = std::fs::read_to_string(&path).map_err(|e| LssError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            cfg = toml::from_str(&content).map_err(|e| {
+                LssError::Config(format!("failed to parse {}: {e}", path.display()))
+            })?;
+        }
+
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("LSS_ALLOW_PRIVATE_URLS") {
+            self.network.allow_private_urls = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+        }
+        if let Ok(v) = std::env::var("LSS_SEARXNG_URLS") {
+            let urls: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !urls.is_empty() {
+                self.search.searxng_urls = urls;
+            }
+        }
+        if let Ok(v) = std::env::var("LSS_BRAVE_API_KEY")
+            && !v.is_empty()
+        {
+            self.search.brave_api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_BROWSERLESS_URL")
+            && !v.is_empty()
+        {
+            self.browser.browserless_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_BROWSERLESS_TOKEN")
+            && !v.is_empty()
+        {
+            self.browser.browserless_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_LIQUID_URL")
+            && !v.is_empty()
+        {
+            self.liquid.base_url = v;
+        }
+        if let Ok(v) = std::env::var("LSS_LIQUID_MODEL")
+            && !v.is_empty()
+        {
+            self.liquid.model = v;
+        }
+        if let Ok(v) = std::env::var("LSS_LIQUID_API_KEY")
+            && !v.is_empty()
+        {
+            self.liquid.api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_PROXIES") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                self.proxy.static_proxies.extend(list);
+            }
+        }
+        if let Ok(v) = std::env::var("LSS_FREE_PROXIES") {
+            self.proxy.enable_free_proxies = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+        }
+        if let Ok(v) = std::env::var("LSS_REAL_DEBRID_KEY")
+            && !v.is_empty()
+        {
+            self.debrid.real_debrid_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_TORBOX_KEY")
+            && !v.is_empty()
+        {
+            self.debrid.torbox_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_ALLDEBRID_KEY")
+            && !v.is_empty()
+        {
+            self.debrid.alldebrid_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_PREMIUMIZE_KEY")
+            && !v.is_empty()
+        {
+            self.debrid.premiumize_key = Some(v);
+        }
+        // Optional X accounts formatted as JSON array in LSS_X_ACCOUNTS
+        if let Ok(v) = std::env::var("LSS_X_ACCOUNTS")
+            && !v.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Vec<XAccount>>(&v)
+        {
+            self.x.accounts.extend(parsed);
+        }
+    }
+
+    pub fn sample_toml() -> &'static str {
+        r#"# Local Studio Search configuration (~/.config/local-studio-search/config.toml)
+# Works out of the box with zero keys. Uncomment any section to unlock extra backends.
+
+[network]
+timeout_secs = 20
+max_body_bytes = 4194304
+allow_private_urls = false
+
+[search]
+default_limit = 10
+# Self-hosted or trusted SearXNG instances (JSON API enabled)
+searxng_urls = []
+# Optional Brave Search API key (or set LSS_BRAVE_API_KEY)
+# brave_api_key = ""
+
+[liquid]
+# Local llama-server running LiquidAI/d1-Omni-2B-GGUF:Q8_0
+# Start with: llama-server -hf LiquidAI/d1-Omni-2B-GGUF:Q8_0 -b 8192 -ub 8192
+base_url = "http://127.0.0.1:8080"
+model = "LiquidAI/d1-Omni-2B-GGUF:Q8_0"
+
+[browser]
+# Optional Browserless CDP endpoint for JS-heavy pages
+# browserless_url = "http://127.0.0.1:3000"
+# browserless_token = ""
+# Optional Local Studio Use CLI binary
+# local_studio_browser_bin = "local-studio-browser"
+
+[proxy]
+enable_free_proxies = false
+static_proxies = []
+check_timeout_ms = 4000
+check_concurrency = 24
+
+[x]
+nitter_instances = ["https://xcancel.com", "https://nitter.poast.org"]
+# Optional Scweet-style authenticated accounts (use dedicated accounts, never personal credentials)
+# [[x.accounts]]
+# label = "acct-1"
+# auth_token = ""
+# ct0 = ""
+# proxy = "http://user:pass@proxy.example.com:8080"
+
+[debrid]
+# Bring your own API key (or set LSS_REAL_DEBRID_KEY / LSS_TORBOX_KEY / LSS_ALLDEBRID_KEY / LSS_PREMIUMIZE_KEY)
+# default_provider = "real-debrid"
+# real_debrid_key = ""
+# torbox_key = ""
+# alldebrid_key = ""
+# premiumize_key = ""
+
+[media]
+ytdlp_bin = "yt-dlp"
+ffmpeg_bin = "ffmpeg"
+timeout_secs = 60
+"#
+    }
+}
