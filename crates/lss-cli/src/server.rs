@@ -1,16 +1,21 @@
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
 use lss_core::config::Config;
 use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_url};
 use lss_core::debrid;
 use lss_core::error::LssError;
+use lss_core::extract::{ExtractOptions, extract_structured};
 use lss_core::liquid::{self, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
 use lss_core::research::{ResearchOptions, deep_research};
 use lss_core::search::{SearchOptions, meta_search};
+use lss_core::security::constant_time_eq;
 use lss_core::x;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,19 +26,39 @@ use std::sync::Arc;
 struct AppState {
     cfg: Arc<Config>,
     proxies: ProxyPool,
+    auth_token: Option<Arc<String>>,
 }
 
 pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Result<()> {
+    let auth_token = std::env::var("LSS_SERVER_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(Arc::new);
+
+    let allow_unauth_lan = std::env::var("LSS_ALLOW_UNAUTHENTICATED_LAN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    if !bind.ip().is_loopback() && auth_token.is_none() && !allow_unauth_lan {
+        return Err(LssError::Config(format!(
+            "refusing to bind unauthenticated server on non-loopback address {bind}: set LSS_SERVER_TOKEN (recommended) or bind to 127.0.0.1"
+        )));
+    }
+
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
     let _ = proxies.load_cache().await;
     let state = AppState {
         cfg: Arc::new(cfg),
         proxies,
+        auth_token,
     };
 
-    let app = Router::new()
-        .route("/health", get(health))
+    let api_routes = Router::new()
         .route("/v1/search", post(api_search))
+        .route("/v1/answer", post(api_answer))
+        .route("/v1/similar", post(api_similar))
+        .route("/v1/extract", post(api_extract))
         .route("/v1/research", post(api_research))
         .route("/v1/scrape", post(api_scrape))
         .route("/v1/crawl", post(api_crawl))
@@ -45,6 +70,16 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/ingest", post(api_ingest))
         .route("/v1/scan", post(api_scan))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .merge(api_routes)
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -63,6 +98,48 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
             provider: "server".to_string(),
             message: e.to_string(),
         })
+}
+
+async fn require_bearer_auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(expected) = st.auth_token.as_deref() {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim);
+        let authorized =
+            provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "missing or invalid Authorization: Bearer token",
+                    "code": "unauthorized"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 async fn health() -> Json<Value> {
@@ -108,6 +185,14 @@ struct SearchBody {
     private_mode: bool,
     #[serde(default)]
     use_tor: bool,
+    #[serde(default)]
+    include_domains: Vec<String>,
+    #[serde(default)]
+    exclude_domains: Vec<String>,
+    #[serde(default)]
+    filetype: Option<String>,
+    #[serde(default)]
+    with_highlights: bool,
 }
 
 fn default_limit() -> usize {
@@ -136,8 +221,139 @@ async fn api_search(
         no_cache: body.no_cache,
         private_mode: body.private_mode,
         use_tor: body.use_tor,
+        include_domains: body.include_domains,
+        exclude_domains: body.exclude_domains,
+        filetype: body.filetype,
+        with_highlights: body.with_highlights,
     };
     meta_search(&body.query, &st.cfg, Some(&st.proxies), &opts)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    query: String,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default = "default_max_sources")]
+    max_sources: usize,
+    #[serde(default = "default_max_passages")]
+    max_passages: usize,
+    #[serde(default)]
+    include_domains: Vec<String>,
+    #[serde(default)]
+    exclude_domains: Vec<String>,
+    #[serde(default)]
+    use_proxy: bool,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+}
+fn default_max_sources() -> usize {
+    5
+}
+fn default_max_passages() -> usize {
+    6
+}
+
+async fn api_answer(
+    State(st): State<AppState>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let opts = AnswerOptions {
+        sources: if body.sources.is_empty() {
+            vec!["gems".to_string()]
+        } else {
+            body.sources
+        },
+        max_sources: body.max_sources,
+        max_passages: body.max_passages,
+        include_domains: body.include_domains,
+        exclude_domains: body.exclude_domains,
+        use_proxy: body.use_proxy,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
+        hidden_gems: true,
+    };
+    answer_query(&body.query, &st.cfg, Some(&st.proxies), &opts)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct SimilarBody {
+    url: String,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    include_same_domain: bool,
+    #[serde(default)]
+    use_proxy: bool,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+}
+
+async fn api_similar(
+    State(st): State<AppState>,
+    Json(body): Json<SimilarBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let opts = SimilarOptions {
+        sources: if body.sources.is_empty() {
+            vec!["gems".to_string()]
+        } else {
+            body.sources
+        },
+        limit: body.limit,
+        include_same_domain: body.include_same_domain,
+        use_proxy: body.use_proxy,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
+    };
+    find_similar(&body.url, &st.cfg, Some(&st.proxies), &opts)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct ExtractBody {
+    url: String,
+    #[serde(default)]
+    fields: Vec<String>,
+    #[serde(default)]
+    use_browser: bool,
+    #[serde(default)]
+    use_proxy: bool,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+}
+
+async fn api_extract(
+    State(st): State<AppState>,
+    Json(body): Json<ExtractBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let opts = ExtractOptions {
+        fields: if body.fields.is_empty() {
+            ExtractOptions::default().fields
+        } else {
+            body.fields
+        },
+        use_browser: body.use_browser,
+        use_proxy: body.use_proxy,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
+    };
+    extract_structured(&body.url, &st.cfg, Some(&st.proxies), &opts)
         .await
         .map(|r| Json(json!(r)))
         .map_err(err_resp)

@@ -2,6 +2,8 @@ mod doctor;
 mod server;
 
 use clap::{Parser, Subcommand};
+use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
+use lss_core::cache;
 use lss_core::config::Config;
 use lss_core::crawl::{
     CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_batch, scrape_url,
@@ -9,6 +11,7 @@ use lss_core::crawl::{
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
 use lss_core::error::{LssError, Result};
+use lss_core::extract::{ExtractOptions, extract_structured};
 use lss_core::http::{build_client_with_privacy, resolve_transport};
 use lss_core::ingest::{self, IngestOptions};
 use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
@@ -78,6 +81,61 @@ enum Commands {
         /// Bypass local disk+memory response cache
         #[arg(long)]
         no_cache: bool,
+        /// Restrict results to comma-separated domains (Exa-style includeDomains; also supports site: in query)
+        #[arg(long)]
+        include_domains: Option<String>,
+        /// Exclude comma-separated domains (Exa-style excludeDomains; also supports -site: in query)
+        #[arg(long)]
+        exclude_domains: Option<String>,
+        /// Filter results by file extension (e.g. pdf, epub; also supports filetype: in query)
+        #[arg(long)]
+        filetype: Option<String>,
+        /// Fetch top hits in parallel and attach query-focused BM25 passage highlights
+        #[arg(long)]
+        highlights: bool,
+    },
+
+    /// Grounded citation-backed evidence brief (Exa /answer equivalent, 100% local, zero hallucination)
+    Answer {
+        query: String,
+        #[arg(long, short, default_value = "gems")]
+        sources: String,
+        #[arg(long, default_value_t = 5)]
+        max_sources: usize,
+        #[arg(long, default_value_t = 6)]
+        max_passages: usize,
+        #[arg(long)]
+        include_domains: Option<String>,
+        #[arg(long)]
+        exclude_domains: Option<String>,
+        #[arg(long)]
+        proxy: bool,
+    },
+
+    /// Discover pages conceptually similar to a seed URL (Exa /findSimilar equivalent, 100% local)
+    Similar {
+        url: String,
+        #[arg(long, short, default_value = "gems")]
+        sources: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+        /// Allow results from the same domain as the seed URL
+        #[arg(long)]
+        include_same_domain: bool,
+        #[arg(long)]
+        proxy: bool,
+    },
+
+    /// Firecrawl /extract equivalent: zero-LLM deterministic structured JSON extraction from any URL
+    Extract {
+        url: String,
+        /// Comma-separated field names (e.g. title,author,date,price,license,summary,"rate limits")
+        #[arg(long, short, default_value = "title,summary,author,date")]
+        fields: String,
+        #[arg(long)]
+        browser: bool,
+        #[arg(long)]
+        proxy: bool,
     },
 
     /// Multi-wave autonomous deep research (wide sweep + hidden-gem pivots + Liquid d1 triage + parallel crawl)
@@ -249,21 +307,36 @@ enum Commands {
         no_hash: bool,
     },
 
-    /// Start lightweight local HTTP JSON server (loopback only by default)
+    /// Manage local response cache (e.g. `lss cache clear` for zero-trace cleanup)
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+
+    /// Start lightweight local HTTP JSON server (loopback only by default; requires LSS_SERVER_TOKEN for LAN bind)
     Serve {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
     },
 
-    /// Initialize default config.toml and print agent MCP setup commands
+    /// Initialize 0600 config.toml and print one-command agent MCP setup snippets
     Setup {
         /// Overwrite existing config.toml
         #[arg(long)]
         force: bool,
+        /// Print ready-to-paste generic MCP JSON (`mcpServers`) configuration block
+        #[arg(long)]
+        mcp: bool,
     },
 
     /// Check installed binaries, Liquid d1-Omni-2B server, proxies, debrid, and optional integrations
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Purge all in-memory and on-disk cached responses
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -358,8 +431,11 @@ enum ArchiveAction {
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
     },
-    Annas {
+    /// Search user-configured OPDS/OpenSearch/HTML catalog URLs (`--url` or `LSS_CATALOG_URLS`)
+    Catalog {
         query: String,
+        #[arg(long)]
+        url: Vec<String>,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
     },
@@ -461,6 +537,10 @@ async fn run(cli: Cli) -> Result<()> {
             hidden_gems,
             timeout_ms,
             no_cache,
+            include_domains,
+            exclude_domains,
+            filetype,
+            highlights,
         } => {
             let src_list: Vec<String> = sources
                 .split(',')
@@ -468,6 +548,8 @@ async fn run(cli: Cli) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect();
+            let inc_doms = parse_csv_opt(include_domains);
+            let exc_doms = parse_csv_opt(exclude_domains);
             let opts = SearchOptions {
                 sources: src_list,
                 limit,
@@ -479,6 +561,10 @@ async fn run(cli: Cli) -> Result<()> {
                 no_cache: no_cache || global_private || global_tor,
                 private_mode: global_private,
                 use_tor: global_tor,
+                include_domains: inc_doms,
+                exclude_domains: exc_doms,
+                filetype,
+                with_highlights: highlights,
             };
             let res = meta_search(&query, &cfg, Some(&proxies), &opts).await?;
             if cli.json {
@@ -502,6 +588,109 @@ async fn run(cli: Cli) -> Result<()> {
                     res.elapsed_ms,
                     res.reranked_with_liquid,
                     wrap_untrusted_content("search_results", &body)
+                );
+            }
+        }
+
+        Commands::Answer {
+            query,
+            sources,
+            max_sources,
+            max_passages,
+            include_domains,
+            exclude_domains,
+            proxy,
+        } => {
+            let opts = AnswerOptions {
+                sources: parse_csv(&sources),
+                max_sources,
+                max_passages,
+                include_domains: parse_csv_opt(include_domains),
+                exclude_domains: parse_csv_opt(exclude_domains),
+                use_proxy: proxy,
+                private_mode: global_private,
+                use_tor: global_tor,
+                hidden_gems: true,
+            };
+            let brief = answer_query(&query, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&brief).unwrap());
+            } else {
+                println!(
+                    "Grounded brief ready in {}ms ({} citations from {} pages)\n\n{}",
+                    brief.elapsed_ms,
+                    brief.citations.len(),
+                    brief.pages_fetched,
+                    wrap_untrusted_content("answer_brief", &brief.summary_markdown)
+                );
+            }
+        }
+
+        Commands::Similar {
+            url,
+            sources,
+            limit,
+            include_same_domain,
+            proxy,
+        } => {
+            let opts = SimilarOptions {
+                sources: parse_csv(&sources),
+                limit,
+                include_same_domain,
+                use_proxy: proxy,
+                private_mode: global_private,
+                use_tor: global_tor,
+            };
+            let res = find_similar(&url, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let mut body = format!("Derived query: {}\n\n", res.derived_query);
+                for (i, h) in res.hits.iter().enumerate() {
+                    body.push_str(&format!(
+                        "{}. [{}]({}) [{} | score {:.3}]\n   {}\n\n",
+                        i + 1,
+                        h.title,
+                        h.url,
+                        h.source,
+                        h.score,
+                        h.snippet
+                    ));
+                }
+                println!(
+                    "Found {} similar pages in {}ms\n\n{}",
+                    res.hits.len(),
+                    res.elapsed_ms,
+                    wrap_untrusted_content("similar_pages", &body)
+                );
+            }
+        }
+
+        Commands::Extract {
+            url,
+            fields,
+            browser,
+            proxy,
+        } => {
+            let opts = ExtractOptions {
+                fields: parse_csv(&fields),
+                use_browser: browser,
+                use_proxy: proxy,
+                private_mode: global_private,
+                use_tor: global_tor,
+            };
+            let res = extract_structured(&url, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Extracted {} fields in {}ms\n\n{}",
+                    res.data.len(),
+                    res.elapsed_ms,
+                    wrap_untrusted_content(
+                        &res.final_url,
+                        &serde_json::to_string_pretty(&res.data).unwrap_or_default()
+                    )
                 );
             }
         }
@@ -977,14 +1166,13 @@ async fn run(cli: Cli) -> Result<()> {
                 ArchiveAction::Doab { query, limit } => {
                     knowledge::search_doab(&client, &query, limit).await?
                 }
-                ArchiveAction::Annas { query, limit } => {
-                    knowledge::search_annas_archive(
-                        &client,
-                        &cfg.search.annas_archive_mirrors,
-                        &query,
-                        limit,
-                    )
-                    .await?
+                ArchiveAction::Catalog { query, url, limit } => {
+                    let targets = if url.is_empty() {
+                        cfg.search.custom_catalog_urls.clone()
+                    } else {
+                        url
+                    };
+                    knowledge::search_custom_catalogs(&client, &targets, &query, limit).await?
                 }
                 ArchiveAction::Wayback { url, limit } => {
                     archives::search_wayback_cdx(&client, &url, limit).await?
@@ -1317,11 +1505,30 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
 
+        Commands::Cache { action } => match action {
+            CacheAction::Clear => {
+                let (files, bytes) = cache::clear_cache();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "removed_files": files,
+                            "removed_bytes": bytes
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!("Cleared cache: removed {files} file(s) ({bytes} bytes).");
+                }
+            }
+        },
+
         Commands::Serve { bind } => {
             server::run_server(bind, cfg).await?;
         }
 
-        Commands::Setup { force } => {
+        Commands::Setup { force, mcp } => {
             let path = Config::default_config_path().ok_or_else(|| {
                 LssError::Config("could not determine HOME/XDG_CONFIG_HOME".into())
             })?;
@@ -1333,6 +1540,14 @@ async fn run(cli: Cli) -> Result<()> {
                             path: parent.display().to_string(),
                             message: e.to_string(),
                         })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
                 }
                 tokio::fs::write(&path, Config::sample_toml())
                     .await
@@ -1340,6 +1555,11 @@ async fn run(cli: Cli) -> Result<()> {
                         path: path.display().to_string(),
                         message: e.to_string(),
                     })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
                 true
             } else {
                 false
@@ -1349,6 +1569,16 @@ async fn run(cli: Cli) -> Result<()> {
                 .ok()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "lss".to_string());
+            let mcp_snippet = json!({
+                "mcpServers": {
+                    "local-studio-search": {
+                        "command": "local-studio-search-mcp",
+                        "env": {
+                            "LSS_BIN": bin_path
+                        }
+                    }
+                }
+            });
 
             if cli.json {
                 println!(
@@ -1358,16 +1588,19 @@ async fn run(cli: Cli) -> Result<()> {
                         "config_written": wrote,
                         "lss_binary": bin_path,
                         "liquid_command": "llama-server -hf LiquidAI/d1-Omni-2B-GGUF:Q8_0 -b 8192 -ub 8192",
-                        "mcp_command": "local-studio-search-mcp"
+                        "mcp_command": "local-studio-search-mcp",
+                        "mcp_json": mcp_snippet
                     }))
                     .unwrap()
                 );
+            } else if mcp {
+                println!("{}", serde_json::to_string_pretty(&mcp_snippet).unwrap());
             } else {
                 println!(
                     "Config: {} ({})",
                     path.display(),
                     if wrote {
-                        "written"
+                        "written with 0600 permissions"
                     } else {
                         "already exists; pass --force to overwrite"
                     }
@@ -1375,10 +1608,12 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Binary: {bin_path}");
                 println!("\nStart local Liquid d1-Omni-2B multimodal decision server (optional):");
                 println!("  llama-server -hf LiquidAI/d1-Omni-2B-GGUF:Q8_0 -b 8192 -ub 8192");
-                println!("\nAdd MCP server to Claude Code / Codex / Antigravity:");
+                println!("\nAdd MCP server to Claude Code / Codex / Cursor / Antigravity:");
                 println!(
                     "  claude mcp add --scope user local-studio-search -- local-studio-search-mcp"
                 );
+                println!("\nOr print raw MCP JSON config:");
+                println!("  lss setup --mcp");
             }
         }
 
@@ -1400,4 +1635,16 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn parse_csv_opt(raw: Option<String>) -> Vec<String> {
+    raw.map(|s| parse_csv(&s)).unwrap_or_default()
 }

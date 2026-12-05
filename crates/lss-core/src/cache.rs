@@ -66,8 +66,58 @@ pub fn cache_key(namespace: &str, parts: &[&str]) -> String {
     format!("{namespace}-{h1:016x}{h2:016x}")
 }
 
+fn env_cache_disabled() -> bool {
+    std::env::var("LSS_NO_CACHE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+#[cfg(unix)]
+fn restrict_dir_perms(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_perms(_path: &std::path::Path) {}
+
+#[cfg(unix)]
+fn restrict_file_perms(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_perms(_path: &std::path::Path) {}
+
+/// Purge all in-memory and on-disk cached responses (privacy / zero-trace cleanup).
+pub fn clear_cache() -> (usize, u64) {
+    if let Ok(mut guard) = mem_cache().lock() {
+        guard.clear();
+    }
+    let dir = cache_dir();
+    let mut removed_files = 0usize;
+    let mut removed_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Ok(meta) = e.metadata()
+                && meta.is_file()
+                && std::fs::remove_file(&p).is_ok()
+            {
+                removed_files += 1;
+                removed_bytes = removed_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (removed_files, removed_bytes)
+}
+
 /// Read from in-memory cache first, then bounded on-disk cache if fresh.
 pub fn get_cached<T: DeserializeOwned + Serialize>(key: &str) -> Option<T> {
+    if env_cache_disabled() {
+        return None;
+    }
     let now = now_unix();
 
     // 1. Sub-millisecond in-memory hit (hot for `lss serve` and multi-wave research).
@@ -111,9 +161,9 @@ pub fn get_cached<T: DeserializeOwned + Serialize>(key: &str) -> Option<T> {
     Some(env.payload)
 }
 
-/// Write to in-memory cache and atomically persist to bounded disk cache.
+/// Write to in-memory cache and atomically persist to bounded disk cache (`0o600` owner-only on Unix).
 pub fn put_cached<T: Serialize>(key: &str, payload: &T, ttl_secs: u64) {
-    if ttl_secs == 0 {
+    if ttl_secs == 0 || env_cache_disabled() {
         return;
     }
     let expires = now_unix().saturating_add(ttl_secs);
@@ -138,6 +188,7 @@ pub fn put_cached<T: Serialize>(key: &str, payload: &T, ttl_secs: u64) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    restrict_dir_perms(&dir);
     let env = CacheEnvelope {
         expires_at_unix: expires,
         payload,
@@ -153,6 +204,7 @@ pub fn put_cached<T: Serialize>(key: &str, payload: &T, ttl_secs: u64) {
     let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
     let dest = dir.join(format!("{key}.json"));
     if std::fs::write(&tmp, &serialized).is_ok() {
+        restrict_file_perms(&tmp);
         let _ = std::fs::rename(&tmp, &dest);
     }
     enforce_disk_bounds(&dir);

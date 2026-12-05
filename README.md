@@ -2,26 +2,35 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 8.7 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 8.7 MB (`lto = "fat"`), starts in milliseconds with zero runtime dependencies (no Docker, Redis, or Python stack), and needs zero API keys out of the box.
 
-## Quick start
+## Why use `lss` over Exa, Firecrawl, or SearXNG?
+
+| Capability | Exa | Firecrawl | SearXNG | Local Studio Search (`lss`) |
+| --- | --- | --- | --- | --- |
+| Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single Rust binary (8.7 MB) |
+| Search + operators + domain filters | Yes | Limited | Yes | 28 sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
+| Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
+| Clean Markdown + `llms.txt` map + `/extract` | Basic | Paid/Docker | No | Readability pruning, `/llms.txt`+`robots.txt` map, zero-LLM `lss extract` |
+| Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest` (64 ms EPUB, 78 ms PDF, `tesseract` OCR) |
+| Security & zero-leak privacy | Cloud logged | Cloud logged | Self-hosted | Socket-time SSRF + DNS-rebinding guard, `--private`/`--tor`, SIMD AV + prompt-injection scanner |
+
+## Quick start (60 seconds for agents)
 
 ```bash
 git clone https://github.com/Students-of-Local/local-studio-search
 cd local-studio-search
 
-# Build the Rust binary
+# 1. Build the single Rust binary and TypeScript MCP server
 cargo build --release --bin lss
-
-# Build the TypeScript MCP server and SDK
 (cd packages/mcp && npm install && npm run build)
 
-# Optional: write starter ~/.config/local-studio-search/config.toml and check local tools
-./target/release/lss setup
+# 2. Write 0600 starter config and print ready-to-paste MCP config
+./target/release/lss setup --mcp
 ./target/release/lss doctor
 ```
 
-Register the stdio MCP server in Claude Code, Codex, or Antigravity:
+Register the 15-tool stdio MCP server in Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 claude mcp add --scope user local-studio-search -- node /path/to/local-studio-search/packages/mcp/dist/cli.js
@@ -38,28 +47,38 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 
 ### 1. Parallel multi-source search and auto-research
 
-`lss search` fans out in parallel across configured engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), bounded disk+memory TTL caching (`--no-cache` to bypass), Reciprocal Rank Fusion plus lexical query-token coverage scoring, canonical URL deduplication, and `--hidden-gems` (primary-source boosting and SEO listicle dampening).
+`lss search` fans out in parallel across configured engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), an adaptive per-engine circuit breaker, bounded owner-only (`0600`) disk+memory TTL caching (`--no-cache`, `LSS_NO_CACHE=1`, or `lss cache clear`), Reciprocal Rank Fusion plus lexical query-token coverage scoring, query operator support (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`), live BM25 passage `--highlights`, and `--hidden-gems`.
+
+`lss answer` runs an Exa `/answer` equivalent 100% locally: parallel search + parallel top-source fetch + corpus-wide Okapi BM25 evidence extraction with `[1]..[N]` exact quotes and SIMD prompt-injection screening. `lss similar` discovers conceptually similar pages while excluding the seed domain by default.
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries (PDFs, arXiv, WikiLeaks, DocumentCloud, Hacker News, GitHub), optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
 ```bash
+# Grounded citation-backed brief (Exa /answer equivalent, $0 local)
+lss answer "transformer attention scaling laws" --sources arxiv,hn,wikipedia --json
+
+# Find similar pages to any seed URL (Exa /findSimilar equivalent, $0 local)
+lss similar "https://arxiv.org/abs/1706.03762" --json
+
+# Search with operators, domain filters, and live BM25 passage highlights
+lss search "rust async site:github.com -site:medium.com" --sources gems --highlights --json
+
 # Deep multi-wave research dossier (JSON)
 lss research "LFM3 d1-Omni-2B architecture" --crawl-top 4 --json
-
-# Targeted source mix or presets: web, archives, gems, commerce, all
-lss search "tokio runtime scheduling" --sources ddg,hn,arxiv,github --hidden-gems --json
-lss search "anker usb-c cable" --sources amazon --json
-lss archive wikileaks "cablegate" --json
-lss archive wayback "https://example.com" --json
 ```
 
-Supported sources (28 total): `ddg` (with automatic zero-key `bing_rss` fallback), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `annas` (Anna's Archive configurable mirrors), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+Supported sources (28 total): `ddg` (with automatic zero-key `bing_rss` fallback), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
 
 Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
 
-### 2. Firecrawl-style scraping, crawling, unstructured ingestion, and escalation
+### 2. Firecrawl-class scraping, structured extraction, crawling, and unstructured ingestion
 
-`lss scrape`, `lss crawl`, `lss map`, and `lss ingest` convert HTML, PDFs (text-layer via Poppler/Rust + scanned image-only PDFs via `pdftoppm` + `tesseract` OCR), standalone document images (PNG/JPG/WEBP OCR), EPUBs, DOCX/PPTX/ODT office documents, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities (URLs, DOIs, arXiv IDs, ISBNs, emails, dates, dollar amounts), structured Amazon/JSON-LD product fields, and BM25 query-ranked token-budgeted agent chunks.
+`lss scrape`, `lss extract`, `lss crawl`, `lss map`, and `lss ingest` convert HTML (with Readability prose-density scoring and cookie/newsletter/sidebar pruning), PDFs (Poppler/Rust text layer plus `pdftoppm` + `tesseract` OCR for scanned pages), standalone document images (PNG/JPG/WEBP OCR), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities, structured Amazon/JSON-LD fields, typed JSON schemas (`lss extract`), and BM25 query-ranked token-budgeted agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
+
+```bash
+# Zero-LLM Firecrawl /extract equivalent with per-field provenance
+lss extract "https://arxiv.org/abs/1706.03762" --fields "title,author,date,summary" --json
+```
 
 - Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy. Remote PDFs, EPUBs, DOCX, CSVs, and RSS feeds automatically route through the unstructured ingestion engine (`rust_ingest_*`).
 - Tier 2: Optional Browserless CDP (`LSS_BROWSERLESS_URL`) or Local Studio Use (`local-studio-browser`) escalation for JS-only SPAs.
@@ -100,8 +119,8 @@ lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.
 - **Video, livestreams, transcripts, and audio (`lss media search|info|transcript|download`):** Wraps `yt-dlp` and `ffmpeg` across 1,000+ platforms with direct search for YouTube, SoundCloud, Rumble, Twitch, Odysee, and podcasts; extracts chapters, subtitles, tags, clean deduplicated text transcripts (`lss media transcript`), and keyframes/audio slices for `d1-Omni-2B`, with `--tor` and `--proxy` support.
-- **Libraries, research papers, open textbooks, EPUBs, and audiobooks (`lss archive ...`):** Direct commands for Library of Congress (`loc`), OpenAlex (`openalex`), Europe PMC (`pmc`), arXiv (`arxiv`), Project Gutenberg EPUBs (`gutenberg`), LibriVox audiobooks (`librivox`), Open Library (`openlibrary`), DOAB open textbooks (`doab`), Anna's Archive (`annas`), WikiLeaks (`wikileaks`), Internet Archive (`ia`), Wayback CDX (`wayback`), DocumentCloud (`docs`), and CourtListener (`court`).
-- **Privacy-first downloads (`lss download`):** Routes downloads through configured BYOK Debrid first (`real-debrid`, `torbox`, `alldebrid`, `premiumize`), otherwise Tor SOCKS5h (`socks5h://127.0.0.1:9050` or `9150`, preventing DNS leaks), otherwise a verified proxy from the proxy pool (`lss proxy refresh`). Fails closed instead of exposing your direct IP unless `--direct` is passed explicitly. Check Tor reachability anytime with `lss proxy tor --verify` or `lss doctor`.
+- **Libraries, research papers, open textbooks, EPUBs, and audiobooks (`lss archive ...`):** Direct commands for Library of Congress (`loc`), OpenAlex (`openalex`), Europe PMC (`pmc`), arXiv (`arxiv`), Project Gutenberg EPUBs (`gutenberg`), LibriVox audiobooks (`librivox`), Open Library (`openlibrary`), DOAB open textbooks (`doab`), custom OPDS/OpenSearch/HTML catalogs (`catalog --url ...` / `LSS_CATALOG_URLS`), WikiLeaks (`wikileaks`), Internet Archive (`ia`), Wayback CDX (`wayback`), DocumentCloud (`docs`), and CourtListener (`court`).
+- **Privacy-first downloads (`lss download`):** Routes authorized downloads through configured BYOK cloud download APIs (`real-debrid`, `torbox`, `alldebrid`, `premiumize`), otherwise Tor SOCKS5h (`socks5h://127.0.0.1:9050` or `9150`, preventing DNS leaks), otherwise a verified proxy from the proxy pool (`lss proxy refresh`). Fails closed instead of exposing your direct IP unless `--direct` is passed explicitly. Users are responsible for complying with applicable law and site terms for any configured endpoints. Check Tor reachability anytime with `lss proxy tor --verify` or `lss doctor`.
 
 ## Private search, Tor, and ultrafast Rust malware + prompt-injection scanner
 
@@ -128,7 +147,9 @@ Start the loopback HTTP API (`127.0.0.1:8787` by default):
 lss serve --bind 127.0.0.1:8787
 ```
 
-The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 12 stdio MCP tools: `search`, `research`, `scrape`, `crawl`, `ingest`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
+The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 15 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
+
+When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is required (fail-closed, constant-time Bearer token auth, 2 MB body cap, strict no-store/nosniff/no-referrer headers).
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 

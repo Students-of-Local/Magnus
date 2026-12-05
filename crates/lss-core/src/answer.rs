@@ -1,0 +1,570 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use url::Url;
+
+use crate::config::Config;
+use crate::crawl::{ScrapeOptions, scrape_batch, scrape_url};
+use crate::error::Result;
+use crate::proxy::ProxyPool;
+use crate::scanner::scan_bytes_with_options;
+use crate::search::{SearchOptions, meta_search};
+use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
+use crate::types::SearchHit;
+
+/// A single citation-backed evidence passage extracted verbatim from a fetched source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitedPassage {
+    pub citation_id: usize,
+    pub title: String,
+    pub url: String,
+    pub source: String,
+    pub bm25_score: f64,
+    pub passage: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injection_warnings: Vec<String>,
+}
+
+/// Grounded, citation-backed answer pack modeled after Exa `/answer` — 100% local, zero paid LLM API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerBrief {
+    pub safety_notice: String,
+    pub query: String,
+    pub summary_markdown: String,
+    pub citations: Vec<CitedPassage>,
+    pub sources_searched: usize,
+    pub pages_fetched: usize,
+    pub private_mode: bool,
+    pub transport: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnswerOptions {
+    pub sources: Vec<String>,
+    pub max_sources: usize,
+    pub max_passages: usize,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub use_proxy: bool,
+    pub private_mode: bool,
+    pub use_tor: bool,
+    pub hidden_gems: bool,
+}
+
+impl Default for AnswerOptions {
+    fn default() -> Self {
+        Self {
+            sources: vec!["gems".to_string()],
+            max_sources: 5,
+            max_passages: 6,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
+            use_proxy: false,
+            private_mode: false,
+            use_tor: false,
+            hidden_gems: true,
+        }
+    }
+}
+
+/// Exa `/answer` equivalent running 100% locally in Rust:
+/// 1. Parallel multi-engine search with operator & domain filtering.
+/// 2. Parallel scrape/auto-ingest of top unique sources.
+/// 3. Corpus-wide Okapi BM25 passage extraction + SIMD prompt-injection screening.
+/// 4. Grounded inline `[1]..[N]` evidence synthesis with zero hallucination.
+pub async fn answer_query(
+    query: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &AnswerOptions,
+) -> Result<AnswerBrief> {
+    let started = Instant::now();
+    let search_opts = SearchOptions {
+        sources: opts.sources.clone(),
+        limit: opts.max_sources.clamp(2, 12) * 2,
+        include_domains: opts.include_domains.clone(),
+        exclude_domains: opts.exclude_domains.clone(),
+        use_proxy: opts.use_proxy,
+        private_mode: opts.private_mode,
+        use_tor: opts.use_tor,
+        hidden_gems: opts.hidden_gems,
+        ..Default::default()
+    };
+    let search = meta_search(query, cfg, proxy_pool, &search_opts).await?;
+
+    let mut urls = Vec::new();
+    let mut meta_by_url: HashMap<String, &SearchHit> = HashMap::new();
+    for hit in &search.hits {
+        if urls.len() >= opts.max_sources.clamp(1, 10) {
+            break;
+        }
+        if !meta_by_url.contains_key(&hit.url) {
+            meta_by_url.insert(hit.url.clone(), hit);
+            urls.push(hit.url.clone());
+        }
+    }
+
+    let scrape_opts = ScrapeOptions {
+        use_proxy: opts.use_proxy,
+        private_mode: opts.private_mode,
+        use_tor: opts.use_tor,
+        fallback_archive: true,
+        max_markdown_chars: 20_000,
+        ..Default::default()
+    };
+    let fetched = scrape_batch(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
+
+    struct CandidatePassage {
+        title: String,
+        url: String,
+        source: String,
+        text: String,
+        warnings: Vec<String>,
+    }
+
+    let mut pool = Vec::new();
+    let mut pages_fetched = 0usize;
+
+    for (idx, res) in fetched.into_iter().enumerate() {
+        let Some(orig_url) = urls.get(idx) else {
+            continue;
+        };
+        let hit_source = meta_by_url
+            .get(orig_url)
+            .map(|h| h.source.clone())
+            .unwrap_or_else(|| "web".to_string());
+
+        if let Ok(page) = res {
+            pages_fetched += 1;
+            let paragraphs = split_evidence_passages(&page.markdown);
+            for p in paragraphs {
+                pool.push(CandidatePassage {
+                    title: page.title.clone(),
+                    url: page.final_url.clone(),
+                    source: hit_source.clone(),
+                    text: p,
+                    warnings: page.injection_warnings.clone(),
+                });
+            }
+        } else if let Some(hit) = meta_by_url.get(orig_url)
+            && !hit.snippet.trim().is_empty()
+        {
+            pool.push(CandidatePassage {
+                title: hit.title.clone(),
+                url: hit.url.clone(),
+                source: hit.source.clone(),
+                text: hit.snippet.clone(),
+                warnings: Vec::new(),
+            });
+        }
+    }
+
+    // Score every candidate passage against the query with Okapi BM25.
+    let q_terms = tokenize_terms(query);
+    let scored_indices = rank_passages_bm25(
+        &q_terms,
+        &pool.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+    );
+
+    let mut citations = Vec::new();
+    let mut per_url_count: HashMap<String, usize> = HashMap::new();
+    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+
+    for (idx, score) in scored_indices {
+        if citations.len() >= opts.max_passages.clamp(1, 16) {
+            break;
+        }
+        let cand = &pool[idx];
+        let count = per_url_count.entry(cand.url.clone()).or_insert(0);
+        if *count >= 2 {
+            continue;
+        }
+        let fp: String = cand
+            .text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(80)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !seen_fingerprints.insert(fp) {
+            continue;
+        }
+
+        // Fast SIMD prompt-injection check on every selected passage.
+        let mut warnings = cand.warnings.clone();
+        let scan = scan_bytes_with_options(cand.text.as_bytes(), "passage.txt", None, false);
+        for f in scan.findings {
+            let label = format!("{}: {}", f.rule, f.detail);
+            if !warnings.contains(&label) {
+                warnings.push(label);
+            }
+        }
+
+        *count += 1;
+        citations.push(CitedPassage {
+            citation_id: citations.len() + 1,
+            title: sanitize_external_text(&cand.title, 200),
+            url: cand.url.clone(),
+            source: cand.source.clone(),
+            bm25_score: (score * 1000.0).round() / 1000.0,
+            passage: sanitize_external_text(&cand.text, 700),
+            injection_warnings: warnings,
+        });
+    }
+
+    let mut md = format!("# Grounded Evidence Brief: {query}\n\n");
+    if citations.is_empty() {
+        md.push_str("No verifiable evidence passages were extracted for this query.\n");
+    } else {
+        md.push_str("## Key Cited Findings\n\n");
+        for c in &citations {
+            md.push_str(&format!(
+                "- **[{}]** ({}): {}\n",
+                c.citation_id, c.title, c.passage
+            ));
+        }
+        md.push_str("\n## Sources\n\n");
+        for c in &citations {
+            md.push_str(&format!("[{}] {} — {}\n", c.citation_id, c.title, c.url));
+        }
+    }
+
+    Ok(AnswerBrief {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        query: query.to_string(),
+        summary_markdown: md,
+        citations,
+        sources_searched: search.diagnostics.len(),
+        pages_fetched,
+        private_mode: search.private_mode,
+        transport: search.transport,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimilarResponse {
+    pub safety_notice: String,
+    pub seed_url: String,
+    pub seed_title: String,
+    pub derived_query: String,
+    pub private_mode: bool,
+    pub transport: String,
+    pub elapsed_ms: u64,
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SimilarOptions {
+    pub sources: Vec<String>,
+    pub limit: usize,
+    pub include_same_domain: bool,
+    pub use_proxy: bool,
+    pub private_mode: bool,
+    pub use_tor: bool,
+}
+
+impl Default for SimilarOptions {
+    fn default() -> Self {
+        Self {
+            sources: vec!["gems".to_string()],
+            limit: 12,
+            include_same_domain: false,
+            use_proxy: false,
+            private_mode: false,
+            use_tor: false,
+        }
+    }
+}
+
+/// Exa `/findSimilar` equivalent running 100% locally:
+/// Scrapes the seed URL, builds a distinctive high-signal concept query from title + body terms,
+/// excludes the seed's own domain (by default), and ranks similar pages across multi-engine search.
+pub async fn find_similar(
+    seed_url: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &SimilarOptions,
+) -> Result<SimilarResponse> {
+    let started = Instant::now();
+    let page = scrape_url(
+        seed_url,
+        cfg,
+        proxy_pool,
+        &ScrapeOptions {
+            use_proxy: opts.use_proxy,
+            private_mode: opts.private_mode,
+            use_tor: opts.use_tor,
+            max_markdown_chars: 16_000,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let derived_query = build_similarity_query(&page.title, &page.markdown);
+    let mut exclude_domains = Vec::new();
+    if !opts.include_same_domain
+        && let Ok(parsed) = Url::parse(&page.final_url)
+        && let Some(host) = parsed.host_str()
+    {
+        exclude_domains.push(host.to_ascii_lowercase());
+    }
+
+    let search = meta_search(
+        &derived_query,
+        cfg,
+        proxy_pool,
+        &SearchOptions {
+            sources: opts.sources.clone(),
+            limit: opts.limit.clamp(1, 25),
+            exclude_domains,
+            hidden_gems: true,
+            use_proxy: opts.use_proxy,
+            private_mode: opts.private_mode,
+            use_tor: opts.use_tor,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Re-score candidate hits by Jaccard/overlap against the seed page's top vocabulary.
+    let seed_vocab: HashSet<String> = tokenize_terms(&format!("{} {}", page.title, page.markdown))
+        .into_iter()
+        .collect();
+    let mut hits: Vec<SearchHit> = search
+        .hits
+        .into_iter()
+        .filter(|h| h.url != page.final_url && h.url != seed_url)
+        .map(|mut h| {
+            let cand_terms = tokenize_terms(&format!("{} {}", h.title, h.snippet));
+            let overlap = cand_terms
+                .iter()
+                .filter(|t| seed_vocab.contains(*t))
+                .count();
+            let sim = if cand_terms.is_empty() {
+                0.0
+            } else {
+                (overlap as f64) / (cand_terms.len() as f64).sqrt()
+            };
+            h.score = (h.score * (1.0 + sim * 0.6) * 10_000.0).round() / 10_000.0;
+            h
+        })
+        .collect();
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(opts.limit.clamp(1, 25));
+
+    Ok(SimilarResponse {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        seed_url: page.final_url,
+        seed_title: page.title,
+        derived_query,
+        private_mode: search.private_mode,
+        transport: search.transport,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        hits,
+    })
+}
+
+/// Extract top BM25 query-focused highlight passages from arbitrary Markdown/text (Exa `highlights` equivalent).
+pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usize) -> Vec<String> {
+    let passages = split_evidence_passages(markdown);
+    if passages.is_empty() {
+        return Vec::new();
+    }
+    let refs: Vec<&str> = passages.iter().map(String::as_str).collect();
+    let q_terms = tokenize_terms(query);
+    let ranked = rank_passages_bm25(&q_terms, &refs);
+    ranked
+        .into_iter()
+        .take(max_highlights.clamp(1, 5))
+        .map(|(idx, _)| sanitize_external_text(&passages[idx], 420))
+        .collect()
+}
+
+fn split_evidence_passages(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for block in markdown.split("\n\n") {
+        let cleaned = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("!["))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.len() < 45 {
+            continue;
+        }
+        if cleaned.len() <= 550 {
+            out.push(cleaned);
+        } else {
+            // Slice long paragraphs cleanly on sentence boundaries.
+            let mut cur = String::new();
+            for sentence in cleaned.split_inclusive(['.', '!', '?']) {
+                if cur.len() + sentence.len() > 500 && cur.len() >= 80 {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                cur.push_str(sentence);
+                cur.push(' ');
+            }
+            if cur.trim().len() >= 45 {
+                out.push(cur.trim().to_string());
+            }
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    out
+}
+
+fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)> {
+    if docs.is_empty() {
+        return Vec::new();
+    }
+    let tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize_terms(d)).collect();
+    let n = docs.len() as f64;
+    let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
+
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for terms in &tokenized {
+        let uniq: HashSet<&str> = terms.iter().map(String::as_str).collect();
+        for t in uniq {
+            *df.entry(t).or_insert(0) += 1;
+        }
+    }
+
+    let k1 = 1.5;
+    let b = 0.75;
+    let mut scored: Vec<(usize, f64)> = tokenized
+        .iter()
+        .enumerate()
+        .map(|(idx, terms)| {
+            let dl = terms.len() as f64;
+            let mut tf_map: HashMap<&str, usize> = HashMap::new();
+            for t in terms {
+                *tf_map.entry(t.as_str()).or_insert(0) += 1;
+            }
+            let mut score = 0.0;
+            for qt in query_terms {
+                let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
+                if tf > 0.0 {
+                    let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
+                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                        .ln()
+                        .max(0.1);
+                    score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)));
+                }
+            }
+            (idx, score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+}
+
+fn build_similarity_query(title: &str, markdown: &str) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for t in tokenize_terms(title) {
+        *counts.entry(t).or_insert(0) += 5;
+    }
+    for t in tokenize_terms(markdown).into_iter().take(400) {
+        if t.len() >= 4 {
+            *counts.entry(t).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .take(7)
+        .map(|(w, _)| w)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tokenize_terms(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !is_stopword(t))
+        .map(String::from)
+        .collect()
+}
+
+fn is_stopword(t: &str) -> bool {
+    matches!(
+        t,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "have"
+            | "are"
+            | "was"
+            | "were"
+            | "been"
+            | "will"
+            | "your"
+            | "about"
+            | "into"
+            | "more"
+            | "than"
+            | "also"
+            | "can"
+            | "not"
+            | "but"
+            | "all"
+            | "any"
+            | "has"
+            | "had"
+            | "their"
+            | "there"
+            | "which"
+            | "when"
+            | "what"
+            | "where"
+            | "how"
+            | "why"
+            | "who"
+            | "http"
+            | "https"
+            | "www"
+            | "com"
+            | "org"
+            | "html"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bm25_highlights_surface_exact_relevant_passage() {
+        let md = "Welcome to our company homepage with navigation links and general boilerplate.\n\n\
+            Rust zero-copy SIMD Aho-Corasick scanning reaches over 6 GB/s throughput when chunked across CPU cores with 128-byte overlap windows.\n\n\
+            Contact us for enterprise pricing or follow our social accounts for weekly newsletters.";
+        let hl = extract_bm25_highlights("SIMD Aho-Corasick throughput", md, 1);
+        assert_eq!(hl.len(), 1);
+        assert!(hl[0].contains("Aho-Corasick"));
+    }
+
+    #[test]
+    fn similarity_query_extracts_top_concepts() {
+        let q = build_similarity_query(
+            "Tokio Async Runtime Internals",
+            "Tokio schedules async Rust futures using work-stealing queues and epoll reactors for Tokio tasks.",
+        );
+        assert!(q.contains("tokio"));
+        assert!(q.contains("async"));
+    }
+}

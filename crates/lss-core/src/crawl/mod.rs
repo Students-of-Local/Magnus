@@ -173,9 +173,15 @@ pub async fn scrape_url(
             }
             // Try Wayback Machine snapshot recovery if enabled and direct fetch failed.
             if opts.fallback_archive
-                && let Ok(Some(archived)) =
-                    try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started)
-                        .await
+                && let Ok(Some(archived)) = try_wayback_recovery(
+                    validated.as_str(),
+                    &client,
+                    &transport,
+                    cfg,
+                    opts.max_markdown_chars,
+                    started,
+                )
+                .await
             {
                 return Ok(archived);
             }
@@ -266,9 +272,15 @@ pub async fn scrape_url(
     // Either recover an archived public snapshot (if enabled) or fail closed with ChallengeBlocked.
     if let Some(challenge_kind) = extracted.challenge_detected.as_deref() {
         if opts.fallback_archive
-            && let Ok(Some(archived)) =
-                try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started)
-                    .await
+            && let Ok(Some(archived)) = try_wayback_recovery(
+                validated.as_str(),
+                &client,
+                &transport,
+                cfg,
+                opts.max_markdown_chars,
+                started,
+            )
+            .await
         {
             return Ok(archived);
         }
@@ -303,8 +315,15 @@ pub async fn scrape_url(
         || fetched.status == 410
         || fetched.status == 503)
         && opts.fallback_archive
-        && let Ok(Some(archived)) =
-            try_wayback_recovery(validated.as_str(), cfg, opts.max_markdown_chars, started).await
+        && let Ok(Some(archived)) = try_wayback_recovery(
+            validated.as_str(),
+            &client,
+            &transport,
+            cfg,
+            opts.max_markdown_chars,
+            started,
+        )
+        .await
     {
         return Ok(archived);
     }
@@ -376,17 +395,21 @@ fn build_scrape_result(
 }
 
 /// Recover previously unreachable, deleted, or blocked pages via Internet Archive Wayback Machine CDX.
+/// Routes through the active privacy transport (`client`) and never queries Wayback for `.onion` or private hosts.
 async fn try_wayback_recovery(
     target_url: &str,
+    client: &reqwest::Client,
+    transport: &crate::http::ResolvedTransport,
     cfg: &Config,
     max_chars: usize,
     started: Instant,
 ) -> Result<Option<ScrapeResult>> {
-    // Do not query Wayback for private/local test hosts.
-    if validate_remote_url(target_url, false).await.is_err() {
+    // Do not query Wayback for private/local test hosts or .onion hidden services.
+    if target_url.to_ascii_lowercase().contains(".onion")
+        || validate_remote_url(target_url, false).await.is_err()
+    {
         return Ok(None);
     }
-    let client = build_client(&cfg.network, None)?;
     let cdx = format!(
         "https://web.archive.org/cdx/search/cdx?url={}&output=json&limit=1&filter=statuscode:200&fastLatest=true",
         urlencoding_component(target_url)
@@ -412,7 +435,15 @@ async fn try_wayback_recovery(
     }
 
     let snapshot_url = format!("https://web.archive.org/web/{timestamp}id_/{original}");
-    let fetched = fetch_bounded(&client, &snapshot_url, &cfg.network, None).await?;
+    let fetched = fetch_bounded_with_transport(
+        client,
+        &snapshot_url,
+        &cfg.network,
+        None,
+        transport.via_tor,
+        transport.private_mode,
+    )
+    .await?;
     if fetched.status >= 400 {
         return Ok(None);
     }
@@ -545,7 +576,8 @@ pub async fn crawl_site(
     })
 }
 
-/// Fast Firecrawl-style site URL mapper using `sitemap.xml` + root page link discovery.
+/// Fast Firecrawl-style site URL mapper probing `/sitemap.xml`, `/robots.txt` Sitemaps,
+/// `/llms.txt` (AI agent index), and root page links concurrently.
 pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<MapResponse> {
     let started = Instant::now();
     let root = validate_remote_url(start_url, cfg.network.allow_private_urls).await?;
@@ -555,9 +587,59 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
     let mut seen = HashSet::new();
     let mut sitemap_urls_found = 0usize;
 
-    // 1. Check /sitemap.xml
-    if let Ok(sitemap_url) = root.join("/sitemap.xml")
-        && let Ok(fetched) = fetch_bounded(&client, sitemap_url.as_str(), &cfg.network, None).await
+    // 1. Concurrently probe /sitemap.xml, /robots.txt (for Sitemap: directives), and /llms.txt.
+    let sitemap_target = root.join("/sitemap.xml").ok();
+    let robots_target = root.join("/robots.txt").ok();
+    let llms_target = root.join("/llms.txt").ok();
+
+    let (sm_res, robots_res, llms_res) = tokio::join!(
+        async {
+            if let Some(u) = sitemap_target {
+                fetch_bounded(&client, u.as_str(), &cfg.network, None)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(u) = robots_target {
+                fetch_bounded(&client, u.as_str(), &cfg.network, None)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(u) = llms_target {
+                fetch_bounded(&client, u.as_str(), &cfg.network, None)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        },
+    );
+
+    // Extract URLs from /llms.txt first (highest-signal agent-curated doc URLs).
+    if let Some(fetched) = llms_res
+        && fetched.status < 400
+    {
+        let body = String::from_utf8_lossy(&fetched.bytes);
+        for u in extract_markdown_urls(&body) {
+            if seen.insert(u.clone()) {
+                urls.push(u);
+                if urls.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Extract URLs from /sitemap.xml.
+    if urls.len() < limit
+        && let Some(fetched) = sm_res
         && fetched.status < 400
     {
         let body = String::from_utf8_lossy(&fetched.bytes);
@@ -568,6 +650,39 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
                 if urls.len() >= limit {
                     break;
                 }
+            }
+        }
+    }
+
+    // Follow any extra `Sitemap:` entries declared in /robots.txt if we still need URLs.
+    if urls.len() < limit
+        && let Some(fetched) = robots_res
+        && fetched.status < 400
+    {
+        let body = String::from_utf8_lossy(&fetched.bytes);
+        for line in body.lines().take(60) {
+            let trimmed = line.trim();
+            if let Some(sm_url) = trimmed
+                .strip_prefix("Sitemap:")
+                .or_else(|| trimmed.strip_prefix("sitemap:"))
+                .map(str::trim)
+                && !sm_url.ends_with("/sitemap.xml")
+                && let Ok(sm_fetch) = fetch_bounded(&client, sm_url, &cfg.network, None).await
+                && sm_fetch.status < 400
+            {
+                let sm_body = String::from_utf8_lossy(&sm_fetch.bytes);
+                for loc in extract_sitemap_locs(&sm_body) {
+                    if seen.insert(loc.clone()) {
+                        urls.push(loc);
+                        sitemap_urls_found += 1;
+                        if urls.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if urls.len() >= limit {
+                break;
             }
         }
     }
@@ -597,6 +712,23 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
         elapsed_ms: started.elapsed().as_millis() as u64,
         urls,
     })
+}
+
+fn extract_markdown_urls(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = md;
+    while let Some(idx) = rest.find("http") {
+        let cand = &rest[idx..];
+        let end = cand
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(cand.len());
+        let u = cand[..end].trim_end_matches(['.', ',', ';']);
+        if u.starts_with("http://") || u.starts_with("https://") {
+            out.push(u.to_string());
+        }
+        rest = &cand[end.max(4)..];
+    }
+    out
 }
 
 fn extract_sitemap_locs(xml: &str) -> Vec<String> {

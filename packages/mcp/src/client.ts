@@ -173,9 +173,14 @@ export class LssClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      const token = this.env?.LSS_SERVER_TOKEN ?? process.env.LSS_SERVER_TOKEN;
+      if (token && token.trim().length > 0) {
+        headers.authorization = `Bearer ${token.trim()}`;
+      }
       const resp = await fetch(`${this.serverUrl}${endpoint}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -204,6 +209,10 @@ export class LssClient {
     noCache?: boolean;
     privateMode?: boolean;
     tor?: boolean;
+    includeDomains?: string[];
+    excludeDomains?: string[];
+    filetype?: string;
+    withHighlights?: boolean;
   }): Promise<SearchResponse> {
     if (this.serverUrl) {
       return this.postHttp<SearchResponse>("/v1/search", {
@@ -218,6 +227,10 @@ export class LssClient {
         no_cache: params.noCache ?? false,
         private_mode: params.privateMode ?? false,
         use_tor: params.tor ?? false,
+        include_domains: params.includeDomains ?? [],
+        exclude_domains: params.excludeDomains ?? [],
+        filetype: params.filetype,
+        with_highlights: params.withHighlights ?? false,
       });
     }
     const args: string[] = [];
@@ -231,7 +244,106 @@ export class LssClient {
     if (params.hiddenGems) args.push("--hidden-gems");
     if (params.timeoutMs) args.push("--timeout-ms", String(params.timeoutMs));
     if (params.noCache) args.push("--no-cache");
+    if (params.includeDomains?.length) args.push("--include-domains", params.includeDomains.join(","));
+    if (params.excludeDomains?.length) args.push("--exclude-domains", params.excludeDomains.join(","));
+    if (params.filetype) args.push("--filetype", params.filetype);
+    if (params.withHighlights) args.push("--highlights");
     return this.execJson<SearchResponse>(args);
+  }
+
+  async answer(params: {
+    query: string;
+    sources?: string[];
+    maxSources?: number;
+    maxPassages?: number;
+    includeDomains?: string[];
+    excludeDomains?: string[];
+    useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (this.serverUrl) {
+      return this.postHttp<Record<string, unknown>>("/v1/answer", {
+        query: params.query,
+        sources: params.sources ?? ["gems"],
+        max_sources: params.maxSources ?? 5,
+        max_passages: params.maxPassages ?? 6,
+        include_domains: params.includeDomains ?? [],
+        exclude_domains: params.excludeDomains ?? [],
+        use_proxy: params.useProxy ?? false,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
+      });
+    }
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("answer", params.query);
+    if (params.sources?.length) args.push("--sources", params.sources.join(","));
+    if (params.maxSources) args.push("--max-sources", String(params.maxSources));
+    if (params.maxPassages) args.push("--max-passages", String(params.maxPassages));
+    if (params.includeDomains?.length) args.push("--include-domains", params.includeDomains.join(","));
+    if (params.excludeDomains?.length) args.push("--exclude-domains", params.excludeDomains.join(","));
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
+  async similar(params: {
+    url: string;
+    sources?: string[];
+    limit?: number;
+    includeSameDomain?: boolean;
+    useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (this.serverUrl) {
+      return this.postHttp<Record<string, unknown>>("/v1/similar", {
+        url: params.url,
+        sources: params.sources ?? ["gems"],
+        limit: params.limit ?? 12,
+        include_same_domain: params.includeSameDomain ?? false,
+        use_proxy: params.useProxy ?? false,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
+      });
+    }
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("similar", params.url, "--limit", String(params.limit ?? 12));
+    if (params.sources?.length) args.push("--sources", params.sources.join(","));
+    if (params.includeSameDomain) args.push("--include-same-domain");
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
+  async extract(params: {
+    url: string;
+    fields?: string[];
+    useBrowser?: boolean;
+    useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (this.serverUrl) {
+      return this.postHttp<Record<string, unknown>>("/v1/extract", {
+        url: params.url,
+        fields: params.fields ?? ["title", "summary", "author", "date"],
+        use_browser: params.useBrowser ?? false,
+        use_proxy: params.useProxy ?? false,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
+      });
+    }
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("extract", params.url);
+    if (params.fields?.length) args.push("--fields", params.fields.join(","));
+    if (params.useBrowser) args.push("--browser");
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<Record<string, unknown>>(args);
   }
 
   async research(params: {

@@ -68,6 +68,7 @@ pub async fn deep_research(
         no_cache: opts.private_mode || opts.use_tor,
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
+        ..Default::default()
     };
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
@@ -96,6 +97,7 @@ pub async fn deep_research(
                         no_cache: private_mode || use_tor,
                         private_mode,
                         use_tor,
+                        ..Default::default()
                     };
                     meta_search(&pivot_q, &cfg_c, pool_c.as_ref(), &s_opts).await
                 }

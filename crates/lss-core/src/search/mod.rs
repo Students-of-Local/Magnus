@@ -1,6 +1,7 @@
 pub mod amazon;
 pub mod archives;
 pub mod knowledge;
+pub mod operators;
 pub mod searxng;
 pub mod web;
 
@@ -36,6 +37,14 @@ pub struct SearchOptions {
     pub private_mode: bool,
     /// Require Tor SOCKS5h routing (implies private_mode).
     pub use_tor: bool,
+    /// Optional domain allowlist (Exa-style `includeDomains`, merged with `site:` operators).
+    pub include_domains: Vec<String>,
+    /// Optional domain blocklist (Exa-style `excludeDomains`, merged with `-site:` operators).
+    pub exclude_domains: Vec<String>,
+    /// Optional filetype filter (merged with `filetype:` / `ext:` operators).
+    pub filetype: Option<String>,
+    /// Fetch top hits in parallel and attach query-focused BM25 passage highlights (`hit.meta["highlights"]`).
+    pub with_highlights: bool,
 }
 
 impl Default for SearchOptions {
@@ -56,6 +65,10 @@ impl Default for SearchOptions {
             no_cache: false,
             private_mode: false,
             use_tor: false,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
+            filetype: None,
+            with_highlights: false,
         }
     }
 }
@@ -138,17 +151,13 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
             }
             "books" | "epubs" | "audiobooks" | "textbooks" => {
                 out.extend(
-                    [
-                        "gutenberg",
-                        "openlibrary",
-                        "doab",
-                        "librivox",
-                        "archive",
-                        "annas",
-                    ]
-                    .into_iter()
-                    .map(String::from),
+                    ["gutenberg", "openlibrary", "doab", "librivox", "archive"]
+                        .into_iter()
+                        .map(String::from),
                 );
+                if !cfg.search.custom_catalog_urls.is_empty() {
+                    out.push("catalog".to_string());
+                }
             }
             "papers" | "academic" => {
                 out.extend(
@@ -210,8 +219,18 @@ pub async fn meta_search(
     opts: &SearchOptions,
 ) -> Result<SearchResponse> {
     let started = Instant::now();
+    let parsed_q = operators::ParsedQuery::parse(
+        query,
+        &opts.include_domains,
+        &opts.exclude_domains,
+        opts.filetype.as_deref(),
+    );
     let sources = expand_sources(&opts.sources, cfg);
-    let per_source = opts.limit.clamp(1, 30);
+    let per_source = if parsed_q.has_filters() {
+        (opts.limit * 2).clamp(6, 30)
+    } else {
+        opts.limit.clamp(1, 30)
+    };
     let src_timeout = Duration::from_millis(opts.source_timeout_ms.clamp(400, 30_000));
 
     let transport = resolve_transport(
@@ -232,8 +251,12 @@ pub async fn meta_search(
             &sources.join(","),
             &opts.limit.to_string(),
             opts.time_range.as_deref().unwrap_or(""),
+            &parsed_q.include_domains.join(","),
+            &parsed_q.exclude_domains.join(","),
+            parsed_q.filetype.as_deref().unwrap_or(""),
             if opts.hidden_gems { "1" } else { "0" },
             if opts.rerank_with_liquid { "1" } else { "0" },
+            if opts.with_highlights { "1" } else { "0" },
         ],
     );
     if !effective_no_cache && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id) {
@@ -250,12 +273,33 @@ pub async fn meta_search(
 
     let futures = sources.iter().map(|src| {
         let src_name = src.clone();
-        let q = query.to_string();
+        // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
+        let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
+        let q = if use_raw_ops {
+            query.to_string()
+        } else {
+            parsed_q.clean_query.clone()
+        };
         let c = client.clone();
         let cfg_clone = cfg.clone();
         let tr = opts.time_range.clone();
         let pool_clone = proxy_pool.cloned();
         async move {
+            if operators::is_engine_suspended(&src_name) {
+                return (
+                    Vec::new(),
+                    SourceDiagnostic {
+                        source: src_name,
+                        ok: false,
+                        elapsed_ms: 0,
+                        hit_count: 0,
+                        error: Some(
+                            "circuit_open: suspended briefly after consecutive failures"
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
             let t0 = Instant::now();
             let fut = async {
                 match src_name.as_str() {
@@ -326,10 +370,10 @@ pub async fn meta_search(
                     }
                     "openlibrary" => knowledge::search_openlibrary(&c, &q, per_source).await,
                     "doab" | "open_textbooks" => knowledge::search_doab(&c, &q, per_source).await,
-                    "annas" | "annas_archive" => {
-                        knowledge::search_annas_archive(
+                    "catalog" | "opds" => {
+                        knowledge::search_custom_catalogs(
                             &c,
-                            &cfg_clone.search.annas_archive_mirrors,
+                            &cfg_clone.search.custom_catalog_urls,
                             &q,
                             per_source,
                         )
@@ -438,26 +482,32 @@ pub async fn meta_search(
 
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             match res {
-                Ok(hits) => (
-                    hits.clone(),
-                    SourceDiagnostic {
-                        source: src_name,
-                        ok: true,
-                        elapsed_ms,
-                        hit_count: hits.len(),
-                        error: None,
-                    },
-                ),
-                Err(e) => (
-                    Vec::new(),
-                    SourceDiagnostic {
-                        source: src_name,
-                        ok: false,
-                        elapsed_ms,
-                        hit_count: 0,
-                        error: Some(e.to_string()),
-                    },
-                ),
+                Ok(hits) => {
+                    operators::record_engine_outcome(&src_name, true);
+                    (
+                        hits.clone(),
+                        SourceDiagnostic {
+                            source: src_name,
+                            ok: true,
+                            elapsed_ms,
+                            hit_count: hits.len(),
+                            error: None,
+                        },
+                    )
+                }
+                Err(e) => {
+                    operators::record_engine_outcome(&src_name, false);
+                    (
+                        Vec::new(),
+                        SourceDiagnostic {
+                            source: src_name,
+                            ok: false,
+                            elapsed_ms,
+                            hit_count: 0,
+                            error: Some(e.to_string()),
+                        },
+                    )
+                }
             }
         }
     });
@@ -502,14 +552,39 @@ pub async fn meta_search(
         }
     }
 
-    let mut fused = fuse_rrf_for_query(query, ranked_lists, opts.hidden_gems);
+    let mut fused = fuse_rrf_for_query(&parsed_q.clean_query, ranked_lists, opts.hidden_gems);
+    if parsed_q.has_filters() {
+        fused.retain(|hit| parsed_q.matches_hit(hit));
+    }
+
+    // Fast SIMD prompt-injection screening on search titles & snippets (<0.2ms total).
+    for hit in &mut fused {
+        let combined = format!("{}\n{}", hit.title, hit.snippet);
+        let scan =
+            crate::scanner::scan_bytes_with_options(combined.as_bytes(), "hit.txt", None, false);
+        if !scan.findings.is_empty() {
+            let flags: Vec<String> = scan
+                .findings
+                .iter()
+                .map(|f| format!("{}: {}", f.rule, f.detail))
+                .collect();
+            hit.meta
+                .insert("injection_warnings".to_string(), serde_json::json!(flags));
+        }
+    }
+
     let mut reranked_with_liquid = false;
 
     if opts.rerank_with_liquid && !fused.is_empty() {
         let top_n = fused.len().min(15);
-        if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
-            .await
-            .is_ok()
+        if liquid::rerank_hits_with_d1(
+            &parsed_q.clean_query,
+            &mut fused[..top_n],
+            &cfg.liquid,
+            opts.hidden_gems,
+        )
+        .await
+        .is_ok()
         {
             reranked_with_liquid = true;
             fused.sort_by(|a, b| {
@@ -521,6 +596,34 @@ pub async fn meta_search(
     }
 
     fused.truncate(opts.limit.max(1));
+
+    // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
+    if opts.with_highlights && !fused.is_empty() {
+        let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
+        let scrape_opts = crate::crawl::ScrapeOptions {
+            use_proxy: opts.use_proxy,
+            private_mode: opts.private_mode,
+            use_tor: opts.use_tor,
+            max_markdown_chars: 14_000,
+            ..Default::default()
+        };
+        let pages = crate::crawl::scrape_batch(&top_urls, 4, cfg, proxy_pool, &scrape_opts).await;
+        for (idx, page_res) in pages.into_iter().enumerate() {
+            if let Ok(page) = page_res
+                && let Some(hit) = fused.get_mut(idx)
+            {
+                let hl = crate::answer::extract_bm25_highlights(
+                    &parsed_q.clean_query,
+                    &page.markdown,
+                    3,
+                );
+                if !hl.is_empty() {
+                    hit.meta
+                        .insert("highlights".to_string(), serde_json::json!(hl));
+                }
+            }
+        }
+    }
 
     let response = SearchResponse {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),

@@ -6,7 +6,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 12-tool MCP server for Local Studio Search.
+ * Lean, composable 15-tool MCP server for Local Studio Search.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
@@ -20,14 +20,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "search",
-    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, Anna's Archive), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports hidden-gem boosting and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Search query string"),
       sources: z
         .array(z.string())
         .optional()
         .describe(
-          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, annas, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -53,11 +53,91 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .boolean()
         .optional()
         .describe("Route search over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, implies privateMode)"),
+      includeDomains: z
+        .array(z.string())
+        .optional()
+        .describe("Restrict hits to these domains (Exa-style includeDomains; also supports site: in query)"),
+      excludeDomains: z
+        .array(z.string())
+        .optional()
+        .describe("Exclude hits from these domains (Exa-style excludeDomains; also supports -site: in query)"),
+      filetype: z
+        .string()
+        .optional()
+        .describe("Filter hits by file extension such as pdf or epub (also supports filetype: in query)"),
+      withHighlights: z
+        .boolean()
+        .optional()
+        .describe("Fetch top hits concurrently and attach query-focused BM25 passage highlights"),
     },
     async (args) => {
       const res = await client.search(args);
       return {
         content: [{ type: "text", text: wrapUntrustedPayload(`search:${args.query}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "answer",
+    "Exa /answer equivalent running 100% locally: parallel search + concurrent scrape/ingest + corpus-wide Okapi BM25 evidence extraction + SIMD prompt-injection screening, returning a grounded citation-backed brief with [1]..[N] verbatim quotes.",
+    {
+      query: z.string().min(1).describe("Question or research query"),
+      sources: z.array(z.string()).optional().describe("Source preset or engines (default: ['gems'])"),
+      maxSources: z.number().int().min(1).max(10).optional().describe("Max pages to fetch (default 5)"),
+      maxPassages: z.number().int().min(1).max(16).optional().describe("Max cited passages (default 6)"),
+      includeDomains: z.array(z.string()).optional(),
+      excludeDomains: z.array(z.string()).optional(),
+      useProxy: z.boolean().optional(),
+      privateMode: z.boolean().optional(),
+      tor: z.boolean().optional(),
+    },
+    async (args) => {
+      const res = await client.answer(args);
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`answer:${args.query}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "similar",
+    "Exa /findSimilar equivalent running 100% locally: scrapes a seed URL, derives a concept signature, excludes the seed domain by default, and discovers similar pages across multi-engine search.",
+    {
+      url: z.string().url().describe("Seed HTTP/HTTPS URL"),
+      sources: z.array(z.string()).optional().describe("Source preset or engines (default: ['gems'])"),
+      limit: z.number().int().min(1).max(25).optional().describe("Max similar hits (default 12)"),
+      includeSameDomain: z.boolean().optional().describe("Allow hits on the same domain as the seed URL"),
+      useProxy: z.boolean().optional(),
+      privateMode: z.boolean().optional(),
+      tor: z.boolean().optional(),
+    },
+    async (args) => {
+      const res = await client.similar(args);
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`similar:${args.url}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "extract",
+    "Firecrawl /extract equivalent with zero paid LLM calls: deterministic 5-layer structured JSON field extraction (JSON-LD, product/page metadata, Markdown spec tables, typed regex entities, and BM25 passage matching) with per-field provenance.",
+    {
+      url: z.string().url().describe("Target HTTP/HTTPS URL"),
+      fields: z
+        .array(z.string())
+        .optional()
+        .describe("Requested fields (e.g. ['title', 'author', 'price', 'license', 'emails', 'rate limits'])"),
+      useBrowser: z.boolean().optional(),
+      useProxy: z.boolean().optional(),
+      privateMode: z.boolean().optional(),
+      tor: z.boolean().optional(),
+    },
+    async (args) => {
+      const res = await client.extract(args);
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`extract:${args.url}`, res) }],
       };
     },
   );

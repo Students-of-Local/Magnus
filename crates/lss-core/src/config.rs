@@ -83,8 +83,8 @@ pub struct SearchConfig {
     pub exa_api_key: Option<String>,
     #[serde(default)]
     pub tavily_api_key: Option<String>,
-    #[serde(default = "default_annas_archive_mirrors")]
-    pub annas_archive_mirrors: Vec<String>,
+    #[serde(default)]
+    pub custom_catalog_urls: Vec<String>,
     #[serde(default = "default_search_limit")]
     pub default_limit: usize,
     #[serde(default = "default_sources")]
@@ -98,7 +98,7 @@ impl Default for SearchConfig {
             brave_api_key: None,
             exa_api_key: None,
             tavily_api_key: None,
-            annas_archive_mirrors: default_annas_archive_mirrors(),
+            custom_catalog_urls: Vec::new(),
             default_limit: default_search_limit(),
             default_sources: default_sources(),
         }
@@ -316,13 +316,6 @@ fn default_liquid_timeout_secs() -> u64 {
 fn default_max_media_bytes() -> usize {
     12 * 1024 * 1024
 }
-fn default_annas_archive_mirrors() -> Vec<String> {
-    vec![
-        "https://annas-archive.li".to_string(),
-        "https://annas-archive.se".to_string(),
-        "https://annas-archive.org".to_string(),
-    ]
-}
 fn default_tor_socks_url() -> String {
     "socks5h://127.0.0.1:9050".to_string()
 }
@@ -477,7 +470,7 @@ impl Config {
         {
             self.proxy.tor_socks_url = v;
         }
-        if let Ok(v) = std::env::var("LSS_ANNAS_MIRRORS") {
+        if let Ok(v) = std::env::var("LSS_CATALOG_URLS") {
             let list: Vec<String> = v
                 .split(',')
                 .map(str::trim)
@@ -485,7 +478,7 @@ impl Config {
                 .map(String::from)
                 .collect();
             if !list.is_empty() {
-                self.search.annas_archive_mirrors = list;
+                self.search.custom_catalog_urls = list;
             }
         }
         if let Ok(v) = std::env::var("LSS_FREE_PROXIES") {

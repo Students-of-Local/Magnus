@@ -1,7 +1,10 @@
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{Client, Proxy, redirect};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::config::{Config, NetworkConfig};
@@ -9,8 +12,60 @@ use crate::download::detect_local_tor;
 use crate::error::{LssError, Result};
 use crate::proxy::ProxyPool;
 use crate::security::{
-    redact_url_credentials, strip_tracking_params, validate_remote_url_with_transport,
+    is_private_or_reserved_ip, redact_url_credentials, strip_tracking_params,
+    validate_remote_url_with_transport, validate_url_syntax,
 };
+
+/// Uniform privacy-neutral browser User-Agent used in `--private` / `--tor` mode
+/// so callers do not leak host OS or custom tool fingerprints.
+const PRIVATE_MODE_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+/// Socket-time DNS resolver enforcing SSRF and `.onion` DNS-leak boundaries on every connect
+/// and every redirect hop, eliminating DNS-rebinding TOCTOU windows while preserving HTTP/2 pooling.
+struct SafePublicResolver;
+
+impl Resolve for SafePublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lower = host.to_ascii_lowercase();
+            if lower.ends_with(".onion") {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "blocked local DNS lookup for .onion host; use --tor (socks5h://)",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut safe: Vec<SocketAddr> = Vec::new();
+            for addr in iter {
+                if is_private_or_reserved_ip(addr.ip()) {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF blocked at connect time: '{host}' resolved to private/reserved IP {}",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe.push(addr);
+            }
+            if safe.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("DNS lookup returned zero public addresses for '{host}'"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Addrs = Box::new(safe.into_iter());
+            Ok(addrs)
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedTransport {
@@ -113,13 +168,16 @@ pub fn build_client_with_privacy(
     proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Client> {
+    let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
     let pool_key = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
+        net.allow_private_urls,
         net.user_agent,
         proxy_url.unwrap_or(""),
-        if private_mode { "priv" } else { "std" }
+        if private_mode { "priv" } else { "std" },
+        if via_tor { "tor" } else { "notor" }
     );
     if let Ok(guard) = client_pool().lock()
         && let Some(existing) = guard.get(&pool_key)
@@ -137,10 +195,30 @@ pub fn build_client_with_privacy(
     if private_mode {
         headers.insert("dnt", HeaderValue::from_static("1"));
         headers.insert("sec-gpc", HeaderValue::from_static("1"));
-    }
-    if let Ok(ua) = HeaderValue::from_str(&net.user_agent) {
+        headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
+        headers.insert(USER_AGENT, HeaderValue::from_static(PRIVATE_MODE_UA));
+    } else if let Ok(ua) = HeaderValue::from_str(&net.user_agent) {
         headers.insert(USER_AGENT, ua);
     }
+
+    let max_redirects = net.max_redirects;
+    let allow_private = net.allow_private_urls;
+    let redirect_policy = redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("too many redirects");
+        }
+        let next_url = attempt.url().as_str();
+        if let Err(err) = validate_url_syntax(next_url, allow_private) {
+            return attempt.error(format!("redirect blocked: {err}"));
+        }
+        if let Some(host) = attempt.url().host_str()
+            && host.to_ascii_lowercase().ends_with(".onion")
+            && !via_tor
+        {
+            return attempt.error("redirect to .onion blocked without --tor (socks5h://)");
+        }
+        attempt.follow()
+    });
 
     let mut builder = Client::builder()
         .default_headers(headers)
@@ -149,10 +227,15 @@ pub fn build_client_with_privacy(
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
-        .redirect(redirect::Policy::limited(net.max_redirects))
+        .redirect(redirect_policy)
         .gzip(true)
         .brotli(true)
         .deflate(true);
+
+    // Attach connect-time SSRF/DNS-rebinding guard for all non-private clients.
+    if !allow_private {
+        builder = builder.dns_resolver(Arc::new(SafePublicResolver));
+    }
 
     if let Some(raw_proxy) = proxy_url {
         let proxy = Proxy::all(raw_proxy).map_err(|e| {
@@ -214,9 +297,14 @@ pub async fn fetch_bounded_with_transport(
     let mut req = client.get(target.clone());
     if let Some(mut h) = extra_headers {
         if private_mode {
+            // Strip fingerprint-bearing client hints & cross-site referers in private mode.
             h.remove("referer");
+            h.remove("sec-ch-ua");
+            h.remove("sec-ch-ua-mobile");
+            h.remove("sec-ch-ua-platform");
             h.insert("dnt", HeaderValue::from_static("1"));
             h.insert("sec-gpc", HeaderValue::from_static("1"));
+            h.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
         }
         req = req.headers(h);
     }

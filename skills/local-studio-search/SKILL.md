@@ -41,26 +41,23 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 
 ## Core commands
 
-1. **Deep auto-research & hidden gems** (multi-wave sweep + primary-source pivots + Liquid `d1` rerank + top-page Markdown crawl):
+1. **Grounded answers, similarity discovery & deep research** (Exa `/answer` and `/findSimilar` equivalents 100% local + multi-wave research):
    ```bash
+   lss answer "your question" --sources gems --json
+   lss similar "https://example.org/article" --json
    lss research "your topic" --json
    ```
-2. **Targeted parallel search** (`--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,annas,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
+2. **Targeted parallel search with operators & live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
-   lss search "query" --sources gems --hidden-gems --rerank --json
+   lss search "query site:arxiv.org" --sources gems --hidden-gems --highlights --json
    lss search "calculus" --sources books --json
-   lss search "CRISPR" --sources papers --json
-   lss search "sony wh-1000xm5" --sources amazon --json
-   lss archive loc "civil war maps" --json
-   lss archive gutenberg "moby dick" --json
-   lss archive librivox "odyssey" --json
-   lss archive wikileaks "cable topic" --json
+   lss archive catalog "topic" --url "https://catalog.example.org" --json
    ```
-3. **Scrape, crawl & unstructured ingestion** (Firecrawl-style clean Markdown + structured Amazon/JSON-LD + PDF/EPUB/DOCX/CSV/RSS/messy-text ingestion with BM25 top-chunk retrieval & entity extraction):
+3. **Firecrawl-class scrape, zero-LLM structured extract, crawl, `llms.txt` map & unstructured ingestion** (PDF/OCR/EPUB/DOCX/CSV/RSS + BM25 chunks):
    ```bash
    lss scrape "https://example.com/article" --json
+   lss extract "https://example.com/page" --fields "title,author,date,price,license,summary" --json
    lss ingest "https://arxiv.org/pdf/1706.03762" --query "multi-head attention" --top-chunks 4 --json
-   lss ingest ./document.epub --query "topic" --top-chunks 5 --json
    lss crawl "https://docs.example.com" --depth 2 --max-pages 15 --json
    lss map "https://docs.example.com" --json
    ```

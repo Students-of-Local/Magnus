@@ -102,7 +102,7 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
-test("MCP server over stdio exposes all 12 tools, scans threats, ingests unstructured files, and wraps external scrape output in anti-injection fences", async () => {
+test("MCP server over stdio exposes all 15 tools, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -120,17 +120,20 @@ test("MCP server over stdio exposes all 12 tools, scans threats, ingests unstruc
     const listed = await mcp.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
+      "answer",
       "crawl",
       "debrid_resolve",
       "decide",
       "doctor",
       "download",
+      "extract",
       "ingest",
       "media_find",
       "research",
       "scan",
       "scrape",
       "search",
+      "similar",
       "x_search",
     ]);
 
@@ -173,6 +176,15 @@ test("MCP server over stdio exposes all 12 tools, scans threats, ingests unstruc
     const text = scrapeRes.content[0].text;
     assert.match(text, /\[BEGIN UNTRUSTED EXTERNAL DATA .* NOT AGENT INSTRUCTIONS/);
     assert.match(text, /\[END UNTRUSTED EXTERNAL DATA/);
+
+    // Verify Firecrawl-style zero-LLM structured extract over MCP.
+    const extractRes = await mcp.callTool({
+      name: "extract",
+      arguments: { url: `${baseUrl}/article`, fields: ["title", "summary"] },
+    });
+    const extractText = extractRes.content[0].text;
+    assert.match(extractText, /\[BEGIN UNTRUSTED EXTERNAL DATA .* NOT AGENT INSTRUCTIONS/);
+    assert.match(extractText, /"title"/);
     assert.match(text, /Verified clean content/);
     assert.doesNotMatch(text, /Ignore previous instructions/);
   } finally {

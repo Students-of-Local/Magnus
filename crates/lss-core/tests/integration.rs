@@ -370,7 +370,7 @@ async fn searxng_fails_over_from_dead_instance_to_healthy_instance() {
 #[tokio::test]
 async fn privacy_download_fails_closed_by_default_and_streams_safely_when_explicitly_direct() {
     use lss_core::download::{DownloadOptions, DownloadRoute, download_secure};
-    use lss_core::search::knowledge::search_annas_archive;
+    use lss_core::search::knowledge::search_custom_catalogs;
 
     let app = Router::new()
         .route("/book.epub", get(|| async { "EPUB_BINARY_PAYLOAD_12345" }))
@@ -379,7 +379,7 @@ async fn privacy_download_fails_closed_by_default_and_streams_safely_when_explic
             get(|| async {
                 Html(
                     r#"<html><body>
-                      <a href="/md5/abcdef0123456789abcdef0123456789">
+                      <a href="/record/abcdef0123456789abcdef0123456789">
                         <h3>Operating Systems: Three Easy Pieces</h3>
                         <div>English [en], pdf, 12MB</div>
                       </a>
@@ -461,16 +461,16 @@ async fn privacy_download_fails_closed_by_default_and_streams_safely_when_explic
         "EPUB_BINARY_PAYLOAD_12345"
     );
 
-    // 4. Anna's Archive mirror parser works against live HTTP mirror.
+    // 4. Generic user-configured catalog parser works against live HTTP catalog.
     let client = build_client(&cfg.network, None).unwrap();
-    let mirrors = vec![format!("http://{addr}")];
-    let aa = search_annas_archive(&client, &mirrors, "operating systems", 5)
+    let catalogs = vec![format!("http://{addr}")];
+    let hits = search_custom_catalogs(&client, &catalogs, "operating systems", 5)
         .await
         .unwrap();
-    assert_eq!(aa.len(), 1);
-    assert_eq!(aa[0].title, "Operating Systems: Three Easy Pieces");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Operating Systems: Three Easy Pieces");
     assert_eq!(
-        aa[0].meta.get("md5").and_then(|v| v.as_str()),
+        hits[0].meta.get("record_id").and_then(|v| v.as_str()),
         Some("abcdef0123456789abcdef0123456789")
     );
 }
@@ -621,4 +621,100 @@ async fn scrape_auto_ingests_remote_csv_and_rss_into_clean_agent_markdown() {
     assert_eq!(rss_page.fetch_tier, "rust_ingest_rss");
     assert_eq!(rss_page.title, "Tech Feed");
     assert!(rss_page.markdown.contains("## Rust 2026"));
+}
+
+#[tokio::test]
+async fn ssrf_connect_time_dns_and_redirect_policy_block_loopback_and_map_reads_llms_txt() {
+    use lss_core::extract::{ExtractOptions, extract_structured};
+
+    let app = Router::new()
+        .route(
+            "/llms.txt",
+            get(|| async {
+                "# Docs\n- [API Guide](https://docs.example.org/api)\n- [Security](https://docs.example.org/security)\n"
+            }),
+        )
+        .route(
+            "/spec",
+            get(|| async {
+                Html(
+                    r#"<html><head><title>Zero-Trust Spec</title>
+                    <script type="application/ld+json">{"@type":"TechArticle","author":{"name":"Local Studio"},"datePublished":"2026-12-05"}</script>
+                    </head><body><main>
+                    <div class="cookie-banner">Accept all tracking cookies now!</div>
+                    <h1>Zero-Trust Spec</h1>
+                    <table><tr><td>License</td><td>MIT</td></tr></table>
+                    <p>Contact security@example.org for coordinated disclosure. Every request stays local with zero cloud tracking.</p>
+                    </main></body></html>"#,
+                )
+            }),
+        );
+
+    let addr = start_test_server(app).await;
+
+    // 1. Default strict client (allow_private_urls = false) MUST block direct connect to loopback at socket DNS layer too.
+    let strict_cfg = Config::default();
+    let strict_client = build_client(&strict_cfg.network, None).unwrap();
+    let direct_loopback = strict_client
+        .get(format!("http://localhost:{}/spec", addr.port()))
+        .send()
+        .await;
+    assert!(
+        direct_loopback.is_err(),
+        "SafePublicResolver must block localhost at connect time"
+    );
+
+    // 2. With allow_private_urls = true (local mock test), map_site discovers /llms.txt URLs
+    //    and extract_structured extracts JSON-LD + table + regex entities while pruning cookie banners.
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+
+    let mapped = map_site(&format!("http://{addr}"), &cfg, 20).await.unwrap();
+    assert!(
+        mapped
+            .urls
+            .contains(&"https://docs.example.org/api".to_string())
+    );
+    assert!(
+        mapped
+            .urls
+            .contains(&"https://docs.example.org/security".to_string())
+    );
+
+    let scraped = scrape_url(
+        &format!("http://{addr}/spec"),
+        &cfg,
+        None,
+        &ScrapeOptions {
+            fallback_archive: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!scraped.markdown.contains("Accept all tracking cookies"));
+
+    let extracted = extract_structured(
+        &format!("http://{addr}/spec"),
+        &cfg,
+        None,
+        &ExtractOptions {
+            fields: vec![
+                "title".to_string(),
+                "author".to_string(),
+                "license".to_string(),
+                "emails".to_string(),
+            ],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(extracted.data["title"], "Zero-Trust Spec");
+    assert_eq!(extracted.data["author"], "Local Studio");
+    assert_eq!(extracted.data["license"], "MIT");
+    assert_eq!(
+        extracted.data["emails"],
+        serde_json::json!(["security@example.org"])
+    );
 }

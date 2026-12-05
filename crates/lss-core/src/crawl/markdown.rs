@@ -45,6 +45,15 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
 
     let cleaned_ws = collapse_blank_lines(&raw_md);
     let mut injection_warnings = detect_prompt_injection_signals(&cleaned_ws);
+    // Also run the ultrafast SIMD Aho-Corasick prompt-injection scanner for expanded coverage.
+    let simd_scan =
+        crate::scanner::scan_bytes_with_options(cleaned_ws.as_bytes(), "page.md", None, false);
+    for finding in simd_scan.findings {
+        let label = format!("{}: {}", finding.rule, finding.detail);
+        if !injection_warnings.contains(&label) {
+            injection_warnings.push(label);
+        }
+    }
     if html_contains_hidden_injection_trap(&doc) {
         injection_warnings.push(
             "hidden_dom_stripped: removed hidden HTML elements (display:none/opacity:0/hidden) before extraction"
@@ -415,17 +424,92 @@ pub fn extract_asin_from_url(raw: &str) -> Option<String> {
 }
 
 fn find_main_container(doc: &Html) -> Option<ElementRef<'_>> {
-    for selector_str in ["main", "article", "#dp-container", "#content", "body"] {
-        if let Ok(sel) = Selector::parse(selector_str)
-            && let Some(el) = doc.select(&sel).next()
-        {
-            // Only pick main/article if it actually holds meaningful text.
-            if selector_str == "body" || collect_inline_text(el).len() >= 120 {
-                return Some(el);
+    // Score semantic main/article containers by prose density (Readability-style)
+    // so link-heavy sidebars or thin wrappers never beat the real article body.
+    let mut best: Option<(f64, ElementRef<'_>)> = None;
+    for selector_str in [
+        "article",
+        "main",
+        "[role='main']",
+        "#dp-container",
+        "#content",
+        ".post-content",
+        ".article-body",
+        ".entry-content",
+    ] {
+        if let Ok(sel) = Selector::parse(selector_str) {
+            for el in doc.select(&sel).take(4) {
+                let prose_len = collect_inline_text(el).len();
+                if prose_len < 120 {
+                    continue;
+                }
+                let link_len: usize = Selector::parse("a")
+                    .ok()
+                    .map(|a_sel| {
+                        el.select(&a_sel)
+                            .map(|a| collect_inline_text(a).len())
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                let link_density = (link_len as f64) / (prose_len.max(1) as f64);
+                let score = (prose_len as f64) * (1.0 - (link_density * 0.75).min(0.85));
+                if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                    best = Some((score, el));
+                }
             }
         }
     }
-    None
+    if let Some((_, el)) = best {
+        return Some(el);
+    }
+    Selector::parse("body")
+        .ok()
+        .and_then(|sel| doc.select(&sel).next())
+}
+
+/// Prune non-content boilerplate blocks (cookie banners, newsletter modals, share bars, sidebars)
+/// so scraped Markdown stays dense and clean for agent context windows.
+fn is_boilerplate_element(el: ElementRef<'_>) -> bool {
+    let tag = el.value().name();
+    if matches!(tag, "main" | "article" | "body" | "html") {
+        return false;
+    }
+    if let Some(role) = el.value().attr("role")
+        && matches!(
+            role.to_ascii_lowercase().as_str(),
+            "navigation" | "banner" | "complementary" | "contentinfo" | "search"
+        )
+    {
+        return true;
+    }
+    let mut id_class = String::new();
+    if let Some(id) = el.value().attr("id") {
+        id_class.push_str(id);
+        id_class.push(' ');
+    }
+    if let Some(cls) = el.value().attr("class") {
+        id_class.push_str(cls);
+    }
+    if id_class.is_empty() {
+        return false;
+    }
+    let lower = id_class.to_ascii_lowercase();
+    const NOISE_MARKERS: &[&str] = &[
+        "cookie-banner",
+        "cookie-consent",
+        "cookie-notice",
+        "gdpr-banner",
+        "newsletter-signup",
+        "subscribe-banner",
+        "share-buttons",
+        "social-share",
+        "breadcrumb",
+        "related-posts",
+        "ad-container",
+        "advertisement",
+        "promo-banner",
+    ];
+    NOISE_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn should_skip_tag(tag: &str) -> bool {
@@ -489,7 +573,7 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
         return;
     }
     let tag = el.value().name();
-    if should_skip_tag(tag) || is_hidden_element(el) {
+    if should_skip_tag(tag) || is_hidden_element(el) || is_boilerplate_element(el) {
         return;
     }
 
@@ -513,6 +597,20 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
                 out.push_str("\n\n```\n");
                 out.push_str(trimmed);
                 out.push_str("\n```\n\n");
+            }
+            return;
+        }
+        "tr" => {
+            let cells: Vec<String> = el
+                .children()
+                .filter_map(ElementRef::wrap)
+                .filter(|c| matches!(c.value().name(), "td" | "th"))
+                .map(|c| collect_inline_text(c).replace('|', "\\|"))
+                .collect();
+            if !cells.is_empty() && cells.iter().any(|c| !c.is_empty()) {
+                out.push_str("\n| ");
+                out.push_str(&cells.join(" | "));
+                out.push_str(" |");
             }
             return;
         }
@@ -556,7 +654,7 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
             out.push_str("\n\n---\n\n");
             return;
         }
-        "p" | "section" | "article" | "div" | "tr" => {
+        "p" | "section" | "article" | "div" => {
             out.push('\n');
         }
         _ => {}

@@ -798,90 +798,216 @@ pub async fn search_doab(client: &Client, query: &str, limit: usize) -> Result<V
     search_openalex(client, query, limit, true).await
 }
 
-/// Anna's Archive catalog metadata search across configured mirrors (never bypasses CAPTCHAs).
-/// Falls back to Open Library + Internet Archive texts if mirrors are unreachable or challenge-gated.
-pub async fn search_annas_archive(
+/// Generic user-configured catalog connector (OPDS/Atom XML, OpenSearch JSON, or HTML record catalogs).
+/// Ships with zero hardcoded third-party catalog domains; users supply their own endpoints via
+/// `LSS_CATALOG_URLS` or `[search].custom_catalog_urls`. Never bypasses anti-bot challenges.
+/// Falls back cleanly to Open Library when no custom catalog URL is configured or reachable.
+pub async fn search_custom_catalogs(
     client: &Client,
-    mirrors: &[String],
+    catalog_urls: &[String],
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    for base in mirrors {
-        let url = format!(
-            "{}/search?q={}",
-            base.trim_end_matches('/'),
-            urlencoding_component(query)
-        );
-        let Ok(resp) = client.get(&url).send().await else {
+    for raw_base in catalog_urls {
+        let base = raw_base.trim().trim_end_matches('/');
+        if base.is_empty() {
+            continue;
+        }
+        let encoded = urlencoding_component(query);
+        let url = if base.contains("{query}") {
+            base.replace("{query}", &encoded)
+        } else if base.contains('?') {
+            format!("{base}&q={encoded}")
+        } else {
+            format!("{base}/search?q={encoded}")
+        };
+        let Ok(resp) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_millis(2800))
+            .send()
+            .await
+        else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(html) = resp.text().await else {
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Ok(body) = resp.text().await else {
             continue;
         };
-        let lower = html.to_ascii_lowercase();
+        let lower = body.to_ascii_lowercase();
         if lower.contains("cf-turnstile")
             || lower.contains("just a moment")
             || lower.contains("ddos-guard")
         {
             continue;
         }
-        let parsed = parse_annas_archive_html(&html, base, limit);
+        let parsed = parse_custom_catalog_response(&body, &ct, base, limit);
         if !parsed.is_empty() {
             return Ok(parsed);
         }
     }
 
-    // Clean open-catalog fallback if Anna's Archive mirrors are unreachable or behind a browser challenge.
+    // Clean open-catalog fallback if no custom catalog URL is configured or reachable.
     let mut fallback = search_openlibrary(client, query, limit)
         .await
         .unwrap_or_default();
     for h in &mut fallback {
         h.meta.insert(
             "fallback_reason".to_string(),
-            Value::from("annas_archive mirrors unavailable or challenge-gated; returned Open Library catalog"),
+            Value::from("no custom catalog configured or reachable; returned Open Library catalog"),
         );
     }
     Ok(fallback)
 }
 
-pub fn parse_annas_archive_html(html: &str, base: &str, limit: usize) -> Vec<SearchHit> {
-    let doc = Html::parse_document(html);
-    let link_sel = Selector::parse("a[href^='/md5/']").unwrap();
-    let title_sel = Selector::parse("h3").unwrap();
+/// Parse OPDS/Atom XML, OpenSearch/catalog JSON, or generic HTML search-result record cards.
+pub fn parse_custom_catalog_response(
+    body: &str,
+    content_type: &str,
+    base: &str,
+    limit: usize,
+) -> Vec<SearchHit> {
+    let trimmed = body.trim_start();
+    // 1. JSON catalog endpoints
+    if (content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        let arr = val
+            .as_array()
+            .or_else(|| val.get("results").and_then(|v| v.as_array()))
+            .or_else(|| val.get("items").and_then(|v| v.as_array()))
+            .or_else(|| val.get("docs").and_then(|v| v.as_array()));
+        if let Some(items) = arr {
+            let mut hits = Vec::new();
+            for item in items.iter().take(limit) {
+                let Some(title) = item.get("title").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let raw_url = item
+                    .get("url")
+                    .or_else(|| item.get("link"))
+                    .or_else(|| item.get("href"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(base);
+                let full_url = resolve_catalog_url(base, raw_url);
+                let desc = item
+                    .get("description")
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("snippet"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                hits.push(SearchHit {
+                    title: sanitize_external_text(title, 240),
+                    url: full_url,
+                    snippet: sanitize_external_text(desc, 400),
+                    source: "catalog".to_string(),
+                    category: "catalog".to_string(),
+                    published_at: None,
+                    author: item
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    score: 0.0,
+                    decisions: BTreeMap::new(),
+                    meta: BTreeMap::new(),
+                });
+            }
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+    }
 
+    // 2. OPDS / Atom XML feeds (`<entry>...</entry>`)
+    if content_type.contains("xml") || content_type.contains("atom") || trimmed.contains("<entry") {
+        let mut hits = Vec::new();
+        for chunk in trimmed.split("<entry").skip(1) {
+            if hits.len() >= limit {
+                break;
+            }
+            let title = extract_xml_tag(chunk, "title").unwrap_or_default();
+            let href = extract_attr_value(chunk, "href")
+                .or_else(|| extract_xml_tag(chunk, "id"))
+                .unwrap_or_default();
+            if title.is_empty() || href.is_empty() {
+                continue;
+            }
+            let summary = extract_xml_tag(chunk, "summary")
+                .or_else(|| extract_xml_tag(chunk, "content"))
+                .unwrap_or_default();
+            hits.push(SearchHit {
+                title: sanitize_external_text(&title, 240),
+                url: resolve_catalog_url(base, &href),
+                snippet: sanitize_external_text(&summary, 400),
+                source: "catalog".to_string(),
+                category: "catalog".to_string(),
+                published_at: extract_xml_tag(chunk, "updated"),
+                author: extract_xml_tag(chunk, "name"),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+
+    // 3. Generic HTML catalog cards (supports common record-link structures across OPAC/library/archive sites).
+    let doc = Html::parse_document(body);
+    let link_sel = Selector::parse("a[href]").unwrap();
+    let heading_sel = Selector::parse("h1, h2, h3, h4").unwrap();
     let mut hits = Vec::new();
-    let mut seen_md5 = std::collections::HashSet::new();
+    let mut seen_urls = std::collections::HashSet::new();
 
     for a in doc.select(&link_sel) {
         if hits.len() >= limit {
             break;
         }
-        let href = a.value().attr("href").unwrap_or("");
-        let md5 = href
-            .trim_start_matches("/md5/")
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
-        if md5.len() != 32 || !seen_md5.insert(md5.to_string()) {
+        let href = a.value().attr("href").unwrap_or("").trim();
+        if href.is_empty()
+            || href.starts_with('#')
+            || href.starts_with("javascript:")
+            || href.starts_with("mailto:")
+        {
             continue;
         }
-        let title = a
-            .select(&title_sel)
+        let is_record_path = href.contains("/item/")
+            || href.contains("/book/")
+            || href.contains("/ebooks/")
+            || href.contains("/record/")
+            || href.contains("/works/")
+            || href.contains("/details/")
+            || href.contains("/md5/")
+            || a.select(&heading_sel).next().is_some();
+        if !is_record_path {
+            continue;
+        }
+        let full_url = resolve_catalog_url(base, href);
+        if !seen_urls.insert(full_url.clone()) {
+            continue;
+        }
+        let title_raw = a
+            .select(&heading_sel)
             .next()
             .map(|h| h.text().collect::<Vec<_>>().join(" "))
             .unwrap_or_else(|| a.text().collect::<Vec<_>>().join(" "));
         let title = sanitize_external_text(
-            title
+            title_raw
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .trim(),
             240,
         );
-        if title.is_empty() {
+        if title.len() < 3 {
             continue;
         }
         let raw_text = a.text().collect::<Vec<_>>().join(" ");
@@ -894,13 +1020,20 @@ pub fn parse_annas_archive_html(html: &str, base: &str, limit: usize) -> Vec<Sea
             400,
         );
         let mut meta = BTreeMap::new();
-        meta.insert("md5".to_string(), Value::from(md5));
+        if let Some(record_id) = href
+            .split('/')
+            .rev()
+            .find(|seg| !seg.is_empty())
+            .map(|s| s.split(['?', '#']).next().unwrap_or(s))
+        {
+            meta.insert("record_id".to_string(), Value::from(record_id));
+        }
         hits.push(SearchHit {
             title,
-            url: format!("{}/md5/{md5}", base.trim_end_matches('/')),
+            url: full_url,
             snippet,
-            source: "annas_archive".to_string(),
-            category: "book_archive".to_string(),
+            source: "catalog".to_string(),
+            category: "catalog".to_string(),
             published_at: None,
             author: None,
             score: 0.0,
@@ -909,6 +1042,50 @@ pub fn parse_annas_archive_html(html: &str, base: &str, limit: usize) -> Vec<Sea
         });
     }
     hits
+}
+
+fn resolve_catalog_url(base: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    if let Ok(b) = url::Url::parse(base)
+        && let Ok(joined) = b.join(href)
+    {
+        return joined.to_string();
+    }
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        href.trim_start_matches('/')
+    )
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let after = &xml[start + open.len()..];
+    let gt = after.find('>')?;
+    let inner = &after[gt + 1..];
+    let end = inner.find(&close)?;
+    let clean = inner[..end]
+        .trim()
+        .trim_start_matches("<![CDATA[")
+        .trim_end_matches("]]>")
+        .trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn extract_attr_value(xml: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = xml.find(&needle)?;
+    let rest = &xml[start + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 fn first_string(v: Option<&Value>) -> Option<String> {
@@ -944,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_gutenberg_and_annas_archive_records() {
+    fn parses_gutenberg_and_custom_catalog_records() {
         let gut = json!({
             "results": [{
                 "id": 1342,
@@ -964,20 +1141,31 @@ mod tests {
             Some("https://www.gutenberg.org/ebooks/1342.epub3.images")
         );
 
-        let aa_html = r#"
+        let html = r#"
         <html><body>
-          <a href="/md5/0123456789abcdef0123456789abcdef">
+          <a href="/record/0123456789abcdef0123456789abcdef">
             <h3>Linear Algebra Done Right</h3>
             <div>English [en], pdf, 4.2MB</div>
           </a>
         </body></html>
         "#;
-        let aa_hits = parse_annas_archive_html(aa_html, "https://annas-archive.li", 5);
-        assert_eq!(aa_hits.len(), 1);
-        assert_eq!(aa_hits[0].title, "Linear Algebra Done Right");
+        let hits =
+            parse_custom_catalog_response(html, "text/html", "https://catalog.example.org", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Linear Algebra Done Right");
         assert_eq!(
-            aa_hits[0].meta.get("md5").and_then(|v| v.as_str()),
+            hits[0].meta.get("record_id").and_then(|v| v.as_str()),
             Some("0123456789abcdef0123456789abcdef")
         );
+
+        let opds = r#"<feed><entry><title>Open Textbook</title><link href="/ebooks/42.epub"/><summary>Public domain math</summary></entry></feed>"#;
+        let opds_hits = parse_custom_catalog_response(
+            opds,
+            "application/atom+xml",
+            "https://opds.example.org",
+            5,
+        );
+        assert_eq!(opds_hits.len(), 1);
+        assert_eq!(opds_hits[0].url, "https://opds.example.org/ebooks/42.epub");
     }
 }
