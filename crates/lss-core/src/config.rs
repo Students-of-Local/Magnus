@@ -54,6 +54,10 @@ pub struct NetworkConfig {
     pub max_body_bytes: usize,
     #[serde(default)]
     pub allow_private_urls: bool,
+    /// When true, all search/scrape/crawl/archive/X/media requests enforce Tor or verified proxy,
+    /// strip tracking params, send DNT/Sec-GPC, and never write queries/pages to disk cache.
+    #[serde(default)]
+    pub private_mode: bool,
 }
 
 impl Default for NetworkConfig {
@@ -64,6 +68,7 @@ impl Default for NetworkConfig {
             max_redirects: default_max_redirects(),
             max_body_bytes: default_max_body_bytes(),
             allow_private_urls: false,
+            private_mode: false,
         }
     }
 }
@@ -395,6 +400,9 @@ impl Config {
     pub fn apply_env_overrides(&mut self) {
         if let Ok(v) = std::env::var("LSS_ALLOW_PRIVATE_URLS") {
             self.network.allow_private_urls = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+        }
+        if let Ok(v) = std::env::var("LSS_PRIVATE_MODE") {
+            self.network.private_mode = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
         }
         if let Ok(v) = std::env::var("LSS_SEARXNG_URLS") {
             let urls: Vec<String> = v

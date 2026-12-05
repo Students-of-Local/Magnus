@@ -45,6 +45,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .optional()
         .describe("Per-source timeout budget in ms (default 3000)"),
       noCache: z.boolean().optional().describe("Bypass local disk+memory response cache"),
+      privateMode: z
+        .boolean()
+        .optional()
+        .describe("Fail-closed privacy mode: requires Tor or verified proxy, disables disk cache, strips tracking params, sends DNT/Sec-GPC"),
+      tor: z
+        .boolean()
+        .optional()
+        .describe("Route search over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, implies privateMode)"),
     },
     async (args) => {
       const res = await client.search(args);
@@ -83,6 +91,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       useBrowser: z.boolean().optional().describe("Force Browserless CDP or Local Studio Use escalation"),
       fallbackArchive: z.boolean().optional().describe("Recover unreachable/403/404 pages via Wayback Machine (default true)"),
       useProxy: z.boolean().optional().describe("Fetch via proxy pool"),
+      privateMode: z
+        .boolean()
+        .optional()
+        .describe("Fail-closed privacy mode: requires Tor or verified proxy, strips tracking params, sends DNT/Sec-GPC"),
+      tor: z
+        .boolean()
+        .optional()
+        .describe("Route scrape over Tor SOCKS5h (supports .onion safely without DNS leaks)"),
       maxChars: z.number().int().min(500).max(120000).optional().describe("Max Markdown characters (default 32000)"),
     },
     async (args) => {
@@ -236,6 +252,22 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       const res = await client.debridResolve(args.input, args.provider);
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "scan",
+    "Ultrafast Rust ClamAV-compatible scanner (SIMD Aho-Corasick + hardware SHA-256 + magic-byte masquerade + ZIP-bomb + entropy + prompt-injection detection) over local files, directories, or raw text.",
+    {
+      path: z.string().optional().describe("Local file or directory path to scan"),
+      text: z.string().optional().describe("Raw text payload to scan for malware/droppers/prompt injection"),
+      sigs: z.string().optional().describe("Optional ClamAV .hsb or .ndb signature database file path"),
+    },
+    async (args) => {
+      const report = await client.scan(args);
+      return {
+        content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
       };
     },
   );

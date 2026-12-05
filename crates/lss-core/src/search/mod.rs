@@ -12,7 +12,7 @@ use url::Url;
 use crate::cache;
 use crate::config::Config;
 use crate::error::Result;
-use crate::http::build_client;
+use crate::http::{build_client_with_privacy, resolve_transport};
 use crate::liquid;
 use crate::media;
 use crate::proxy::ProxyPool;
@@ -32,6 +32,10 @@ pub struct SearchOptions {
     pub source_timeout_ms: u64,
     /// Skip bounded local disk+memory response cache.
     pub no_cache: bool,
+    /// Fail-closed privacy mode: requires Tor or verified proxy, disables disk cache, strips trackers, sends DNT/Sec-GPC.
+    pub private_mode: bool,
+    /// Require Tor SOCKS5h routing (implies private_mode).
+    pub use_tor: bool,
 }
 
 impl Default for SearchOptions {
@@ -50,6 +54,8 @@ impl Default for SearchOptions {
             hidden_gems: false,
             source_timeout_ms: 3_000,
             no_cache: false,
+            private_mode: false,
+            use_tor: false,
         }
     }
 }
@@ -194,6 +200,17 @@ pub async fn meta_search(
     let per_source = opts.limit.clamp(1, 30);
     let src_timeout = Duration::from_millis(opts.source_timeout_ms.clamp(400, 30_000));
 
+    let transport = resolve_transport(
+        opts.private_mode,
+        opts.use_tor,
+        opts.use_proxy,
+        None,
+        cfg,
+        proxy_pool,
+    )
+    .await?;
+    let effective_no_cache = opts.no_cache || transport.private_mode;
+
     let cache_id = cache::cache_key(
         "search",
         &[
@@ -205,24 +222,17 @@ pub async fn meta_search(
             if opts.rerank_with_liquid { "1" } else { "0" },
         ],
     );
-    if !opts.no_cache
-        && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id)
-    {
+    if !effective_no_cache && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id) {
         hit.cached = true;
         hit.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(hit);
     }
 
-    let chosen_proxy = if opts.use_proxy {
-        match proxy_pool {
-            Some(pool) => pool.pick(None).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+    let client = build_client_with_privacy(
+        &cfg.network,
+        transport.proxy_url.as_deref(),
+        transport.private_mode,
+    )?;
 
     let futures = sources.iter().map(|src| {
         let src_name = src.clone();
@@ -453,12 +463,14 @@ pub async fn meta_search(
         total_hits: fused.len(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         cached: false,
+        private_mode: transport.private_mode,
+        transport: transport.label,
         reranked_with_liquid,
         hits: fused,
         diagnostics,
     };
 
-    if !opts.no_cache && !response.hits.is_empty() {
+    if !effective_no_cache && !response.hits.is_empty() {
         cache::put_cached(&cache_id, &response, 900);
     }
 

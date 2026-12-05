@@ -1016,12 +1016,14 @@ dependencies = [
 name = "lss-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "chrono",
  "futures",
  "regex",
  "reqwest",
+ "ring",
  "scraper",
  "serde",
  "serde_json",

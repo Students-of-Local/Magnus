@@ -41,9 +41,17 @@ pub struct SearchResponse {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub cached: bool,
+    #[serde(default)]
+    pub private_mode: bool,
+    #[serde(default = "default_transport_label")]
+    pub transport: String,
     pub reranked_with_liquid: bool,
     pub hits: Vec<SearchHit>,
     pub diagnostics: Vec<SourceDiagnostic>,
+}
+
+fn default_transport_label() -> String {
+    "direct".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

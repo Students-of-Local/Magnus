@@ -43,13 +43,36 @@ pub fn validate_url_syntax(raw: &str, allow_private: bool) -> Result<Url> {
 }
 
 /// Resolve DNS for a remote URL and verify every resolved IP address is globally routable.
+/// Blocks `.onion` hosts unless `via_tor` is true so local DNS never leaks hidden-service lookups.
 pub async fn validate_remote_url(raw: &str, allow_private: bool) -> Result<Url> {
+    validate_remote_url_with_transport(raw, allow_private, false).await
+}
+
+pub async fn validate_remote_url_with_transport(
+    raw: &str,
+    allow_private: bool,
+    via_tor: bool,
+) -> Result<Url> {
     let parsed = validate_url_syntax(raw, allow_private)?;
-    if allow_private {
+    let host = parsed.host_str().unwrap_or_default();
+    let lower_host = host.to_ascii_lowercase();
+
+    if lower_host.ends_with(".onion") {
+        if via_tor {
+            // Never resolve .onion locally — socks5h:// resolves it inside Tor.
+            return Ok(parsed);
+        }
+        return Err(LssError::SsrfBlocked {
+            host: host.to_string(),
+            reason: ".onion addresses require --tor (socks5h://) to prevent local DNS leaks"
+                .to_string(),
+        });
+    }
+
+    if allow_private || via_tor {
         return Ok(parsed);
     }
 
-    let host = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(80);
 
     // Direct IP literal check first.
@@ -93,6 +116,47 @@ pub async fn validate_remote_url(raw: &str, allow_private: bool) -> Result<Url> 
     }
 
     Ok(parsed)
+}
+
+/// Strip common analytics & cross-site tracking parameters from outbound URLs in private mode.
+pub fn strip_tracking_params(url: &Url) -> Url {
+    if url.query().is_none() {
+        return url.clone();
+    }
+    let mut cleaned = url.clone();
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !(kl.starts_with("utm_")
+                || matches!(
+                    kl.as_str(),
+                    "fbclid"
+                        | "gclid"
+                        | "gbraid"
+                        | "wbraid"
+                        | "msclkid"
+                        | "yclid"
+                        | "mc_cid"
+                        | "mc_eid"
+                        | "igshid"
+                        | "si"
+                        | "ref_src"
+                        | "ref_url"
+                ))
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        cleaned.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+        cleaned.set_query(Some(&ser.finish()));
+    }
+    cleaned
 }
 
 fn check_host_not_private(host: &str) -> Result<()> {

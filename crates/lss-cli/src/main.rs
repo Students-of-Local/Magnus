@@ -9,11 +9,12 @@ use lss_core::crawl::{
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
 use lss_core::error::{LssError, Result};
-use lss_core::http::build_client;
+use lss_core::http::{build_client_with_privacy, resolve_transport};
 use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
 use lss_core::research::{ResearchOptions, deep_research};
+use lss_core::scanner::{self, CustomSigDb};
 use lss_core::search::{SearchOptions, archives, knowledge, meta_search};
 use lss_core::security::{UNTRUSTED_DATA_NOTICE, wrap_untrusted_content};
 use lss_core::x;
@@ -36,6 +37,15 @@ struct Cli {
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
     json: bool,
+
+    /// Fail-closed private mode across search/scrape/crawl/archive/research:
+    /// requires Tor SOCKS5h or a verified proxy, disables disk cache, strips tracking params, and sends DNT/Sec-GPC
+    #[arg(long = "private", global = true)]
+    private_mode: bool,
+
+    /// Route requests over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, enables .onion, implies --private)
+    #[arg(long = "tor", global = true)]
+    use_tor: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -187,7 +197,7 @@ enum Commands {
         filename: Option<String>,
         /// Force Tor SOCKS5h routing (127.0.0.1:9050 / 9150)
         #[arg(long)]
-        tor: bool,
+        force_tor: bool,
         /// Allow direct unproxied download when no Debrid/Tor/proxy is available
         #[arg(long)]
         direct: bool,
@@ -198,6 +208,21 @@ enum Commands {
         audio_only: bool,
         #[arg(long)]
         provider: Option<String>,
+    },
+
+    /// Ultrafast Rust ClamAV-compatible malware, exploit, zip-bomb, and AI prompt-injection scanner (SIMD Aho-Corasick + SHA-256)
+    Scan {
+        /// File or directory path to scan (omit when using --text)
+        path: Option<PathBuf>,
+        /// Scan raw text directly (e.g. scraped page or prompt payload)
+        #[arg(long)]
+        text: Option<String>,
+        /// Optional ClamAV .hsb (SHA-256) or .ndb (hex body) signature database file
+        #[arg(long)]
+        sigs: Option<PathBuf>,
+        /// Exit with status code 2 if any threat or prompt-injection finding is detected
+        #[arg(long)]
+        fail_on_threat: bool,
     },
 
     /// Start lightweight local HTTP JSON server (loopback only by default)
@@ -240,14 +265,10 @@ enum MediaAction {
         #[arg(long, short, default_value_t = 8)]
         limit: usize,
         #[arg(long)]
-        tor: bool,
-        #[arg(long)]
         proxy: bool,
     },
     Info {
         url: String,
-        #[arg(long)]
-        tor: bool,
         #[arg(long)]
         proxy: bool,
     },
@@ -255,8 +276,6 @@ enum MediaAction {
         url: String,
         #[arg(long, default_value = "en")]
         lang: String,
-        #[arg(long)]
-        tor: bool,
         #[arg(long)]
         proxy: bool,
     },
@@ -268,8 +287,6 @@ enum MediaAction {
         filename: Option<String>,
         #[arg(long)]
         audio_only: bool,
-        #[arg(long)]
-        tor: bool,
         #[arg(long)]
         proxy: bool,
     },
@@ -400,7 +417,12 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = Config::load(cli.config.as_deref())?;
+    if cli.private_mode || cli.use_tor {
+        cfg.network.private_mode = true;
+    }
+    let global_private = cli.private_mode || cfg.network.private_mode;
+    let global_tor = cli.use_tor;
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
     let _ = proxies.load_cache().await;
 
@@ -430,7 +452,9 @@ async fn run(cli: Cli) -> Result<()> {
                 rerank_with_liquid: rerank,
                 hidden_gems,
                 source_timeout_ms: timeout_ms,
-                no_cache,
+                no_cache: no_cache || global_private || global_tor,
+                private_mode: global_private,
+                use_tor: global_tor,
             };
             let res = meta_search(&query, &cfg, Some(&proxies), &opts).await?;
             if cli.json {
@@ -482,6 +506,8 @@ async fn run(cli: Cli) -> Result<()> {
                 hidden_gems: true,
                 rerank_with_liquid: !no_rerank,
                 use_proxy: proxy,
+                private_mode: global_private,
+                use_tor: global_tor,
                 use_browser: browser,
                 max_markdown_chars: 16_000,
             };
@@ -535,8 +561,10 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
-                fallback_archive: !no_archive,
+                fallback_archive: !no_archive && !(global_private || global_tor),
                 use_proxy: proxy,
+                private_mode: global_private,
+                use_tor: global_tor,
                 max_markdown_chars: max_chars,
             };
             if urls.len() == 1 {
@@ -623,6 +651,8 @@ async fn run(cli: Cli) -> Result<()> {
                 exclude_prefix: exclude,
                 scrape: ScrapeOptions {
                     use_proxy: proxy,
+                    private_mode: global_private,
+                    use_tor: global_tor,
                     ..ScrapeOptions::default()
                 },
                 ..CrawlOptions::default()
@@ -701,15 +731,27 @@ async fn run(cli: Cli) -> Result<()> {
                 query,
                 platform,
                 limit,
-                tor,
                 proxy,
             } => {
-                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                let chosen_proxy = transport.proxy_url;
                 if matches!(
                     platform.as_str(),
                     "rumble" | "twitch" | "odysee" | "podcasts"
                 ) {
-                    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+                    let client = build_client_with_privacy(
+                        &cfg.network,
+                        chosen_proxy.as_deref(),
+                        transport.private_mode,
+                    )?;
                     let hits = match platform.as_str() {
                         "rumble" => media::search_rumble(&client, &query, limit).await?,
                         "twitch" => media::search_twitch(&client, &query, limit).await?,
@@ -771,9 +813,18 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            MediaAction::Info { url, tor, proxy } => {
-                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
-                let item = media::inspect_media(&url, chosen_proxy.as_deref(), &cfg.media).await?;
+            MediaAction::Info { url, proxy } => {
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                let item =
+                    media::inspect_media(&url, transport.proxy_url.as_deref(), &cfg.media).await?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -783,15 +834,23 @@ async fn run(cli: Cli) -> Result<()> {
                     .unwrap()
                 );
             }
-            MediaAction::Transcript {
-                url,
-                lang,
-                tor,
-                proxy,
-            } => {
-                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
-                let tr = media::fetch_transcript(&url, &lang, chosen_proxy.as_deref(), &cfg.media)
-                    .await?;
+            MediaAction::Transcript { url, lang, proxy } => {
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                let tr = media::fetch_transcript(
+                    &url,
+                    &lang,
+                    transport.proxy_url.as_deref(),
+                    &cfg.media,
+                )
+                .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&tr).unwrap());
                 } else {
@@ -803,16 +862,23 @@ async fn run(cli: Cli) -> Result<()> {
                 out_dir,
                 filename,
                 audio_only,
-                tor,
                 proxy,
             } => {
-                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
                 let saved = media::download_media_with_proxy(
                     &url,
                     &out_dir,
                     filename.as_deref(),
                     audio_only,
-                    chosen_proxy.as_deref(),
+                    transport.proxy_url.as_deref(),
                     &cfg.media,
                 )
                 .await?;
@@ -825,7 +891,20 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Archive { action } => {
-            let client = build_client(&cfg.network, None)?;
+            let transport = resolve_transport(
+                global_private,
+                global_tor,
+                false,
+                None,
+                &cfg,
+                Some(&proxies),
+            )
+            .await?;
+            let client = build_client_with_privacy(
+                &cfg.network,
+                transport.proxy_url.as_deref(),
+                transport.private_mode,
+            )?;
             let hits = match action {
                 ArchiveAction::Wikileaks { query, limit } => {
                     archives::search_wikileaks(&client, &query, limit).await?
@@ -990,7 +1069,7 @@ async fn run(cli: Cli) -> Result<()> {
             url_or_magnet,
             out_dir,
             filename,
-            tor,
+            force_tor,
             direct,
             media: use_ytdlp,
             audio_only,
@@ -1000,7 +1079,7 @@ async fn run(cli: Cli) -> Result<()> {
                 out_dir,
                 filename,
                 require_privacy: !direct,
-                force_tor: tor,
+                force_tor: force_tor || global_tor,
                 use_ytdlp,
                 audio_only,
                 debrid_provider: provider,
@@ -1012,9 +1091,79 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 println!(
-                    "Downloaded {} bytes via {:?} to {} ({}ms)",
-                    res.bytes_written, res.route, res.saved_path, res.elapsed_ms
+                    "Downloaded {} bytes via {:?} to {} ({}ms, scan: {})",
+                    res.bytes_written,
+                    res.route,
+                    res.saved_path,
+                    res.elapsed_ms,
+                    res.scan
+                        .as_ref()
+                        .map(|s| if s.clean { "CLEAN" } else { "WARNINGS" })
+                        .unwrap_or("skipped")
                 );
+            }
+        }
+
+        Commands::Scan {
+            path,
+            text,
+            sigs,
+            fail_on_threat,
+        } => {
+            let custom_db = match sigs.as_deref() {
+                Some(p) => Some(CustomSigDb::load_clamav_file(p)?),
+                None => None,
+            };
+            if let Some(raw_text) = text {
+                let report = scanner::scan_bytes(raw_text.as_bytes(), "<text>", custom_db.as_ref());
+                let infected = !report.clean;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "{} | {} bytes | {:.1} MB/s | {} finding(s)",
+                        if report.clean { "CLEAN" } else { "THREAT" },
+                        report.bytes_scanned,
+                        report.throughput_mb_s,
+                        report.findings.len()
+                    );
+                    for f in &report.findings {
+                        println!("  [{:?}] {}: {}", f.severity, f.rule, f.detail);
+                    }
+                }
+                if fail_on_threat && infected {
+                    std::process::exit(2);
+                }
+            } else if let Some(target_path) = path {
+                let batch = scanner::scan_path(&target_path, custom_db.as_ref())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&batch).unwrap());
+                } else {
+                    println!(
+                        "Scanned {} file(s) ({} bytes) in {}ms ({:.1} MB/s) | infected: {}",
+                        batch.files_scanned,
+                        batch.total_bytes,
+                        batch.elapsed_ms,
+                        batch.throughput_mb_s,
+                        batch.infected_files
+                    );
+                    for r in &batch.reports {
+                        if !r.clean {
+                            println!("  [THREAT] {} ({})", r.target, r.detected_magic);
+                            for f in &r.findings {
+                                println!("    - [{:?}] {}: {}", f.severity, f.rule, f.detail);
+                            }
+                        }
+                    }
+                }
+                if fail_on_threat && batch.infected_files > 0 {
+                    std::process::exit(2);
+                }
+            } else {
+                return Err(LssError::InvalidArgument {
+                    field: "path".to_string(),
+                    message: "provide a file/directory path or --text to scan".to_string(),
+                });
             }
         }
 
@@ -1141,28 +1290,4 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
-}
-
-async fn resolve_optional_proxy(
-    tor: bool,
-    use_proxy: bool,
-    cfg: &Config,
-    pool: &ProxyPool,
-) -> Result<Option<String>> {
-    if tor {
-        let socks = download::detect_local_tor(&cfg.proxy.tor_socks_url)
-            .await
-            .ok_or_else(|| LssError::ToolMissing {
-                tool: "tor".to_string(),
-                hint: format!(
-                    "Tor SOCKS5 proxy is not listening at {} (or 127.0.0.1:9150). Start Tor first",
-                    cfg.proxy.tor_socks_url
-                ),
-            })?;
-        return Ok(Some(socks));
-    }
-    if use_proxy {
-        return Ok(pool.pick(None).await);
-    }
-    Ok(None)
 }

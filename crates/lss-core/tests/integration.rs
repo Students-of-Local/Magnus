@@ -474,3 +474,90 @@ async fn privacy_download_fails_closed_by_default_and_streams_safely_when_explic
         Some("abcdef0123456789abcdef0123456789")
     );
 }
+
+#[tokio::test]
+async fn private_search_fails_closed_blocks_onion_dns_leaks_and_download_quarantines_eicar() {
+    use lss_core::download::{DownloadOptions, download_secure};
+    use lss_core::search::{SearchOptions, meta_search};
+    use lss_core::security::{strip_tracking_params, validate_remote_url_with_transport};
+
+    let eicar = format!(
+        "{}{}",
+        "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-", "STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    );
+    let eicar_clone = eicar.clone();
+
+    let app = Router::new().route(
+        "/eicar.bin",
+        get(move || {
+            let body = eicar_clone.clone();
+            async move { body }
+        }),
+    );
+    let addr = start_test_server(app).await;
+
+    // 1. Private search MUST fail closed when no Tor/proxy is available (never leaks real IP).
+    let mut cfg = Config::default();
+    cfg.proxy.tor_socks_url = "socks5h://127.0.0.1:1".to_string();
+    let priv_err = meta_search(
+        "sensitive query",
+        &cfg,
+        None,
+        &SearchOptions {
+            private_mode: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        priv_err
+            .to_string()
+            .contains("refused to leak your direct IP")
+    );
+
+    // 2. .onion MUST fail closed without Tor (prevents ISP DNS leak), allowed ONLY with via_tor=true.
+    assert!(
+        validate_remote_url_with_transport(
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/",
+            false,
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        validate_remote_url_with_transport(
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/",
+            false,
+            true
+        )
+        .await
+        .is_ok()
+    );
+
+    // 3. Tracking parameter stripping removes utm/fbclid/gclid/si while preserving real query params.
+    let dirty =
+        url::Url::parse("https://example.com/item?id=42&utm_source=x&fbclid=abc&si=999").unwrap();
+    let clean = strip_tracking_params(&dirty);
+    assert_eq!(clean.as_str(), "https://example.com/item?id=42");
+
+    // 4. Downloading a malware/EICAR payload automatically quarantines & deletes the file on disk!
+    cfg.network.allow_private_urls = true;
+    let tmp = tempfile::tempdir().unwrap();
+    let dl_err = download_secure(
+        &format!("http://{addr}/eicar.bin"),
+        &DownloadOptions {
+            out_dir: tmp.path().to_path_buf(),
+            filename: Some("eicar.bin".to_string()),
+            require_privacy: false,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(dl_err.to_string().contains("quarantined and deleted"));
+    assert!(!tmp.path().join("eicar.bin").exists());
+}

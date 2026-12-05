@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type {
+  BatchScanReport,
   CrawlResponse,
   DebridResolution,
   DecisionResponse,
@@ -13,6 +14,7 @@ import type {
   MediaItem,
   MediaTranscript,
   ResearchDossier,
+  ScanReport,
   ScrapeResult,
   SearchResponse,
   XPost,
@@ -199,6 +201,8 @@ export class LssClient {
     hiddenGems?: boolean;
     timeoutMs?: number;
     noCache?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
   }): Promise<SearchResponse> {
     if (this.serverUrl) {
       return this.postHttp<SearchResponse>("/v1/search", {
@@ -211,9 +215,14 @@ export class LssClient {
         hidden_gems: params.hiddenGems ?? false,
         source_timeout_ms: params.timeoutMs ?? 3000,
         no_cache: params.noCache ?? false,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
       });
     }
-    const args = ["search", params.query, "--limit", String(params.limit ?? 12)];
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("search", params.query, "--limit", String(params.limit ?? 12));
     if (params.sources?.length) args.push("--sources", params.sources.join(","));
     if (params.timeRange) args.push("--time-range", params.timeRange);
     if (params.useProxy) args.push("--proxy");
@@ -268,6 +277,8 @@ export class LssClient {
     useBrowser?: boolean;
     fallbackArchive?: boolean;
     useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
     maxChars?: number;
   }): Promise<ScrapeResult> {
     if (this.serverUrl) {
@@ -279,7 +290,10 @@ export class LssClient {
         max_markdown_chars: params.maxChars ?? 32_000,
       });
     }
-    const args = ["scrape", params.url, "--max-chars", String(params.maxChars ?? 32_000)];
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("scrape", params.url, "--max-chars", String(params.maxChars ?? 32_000));
     if (params.useBrowser) args.push("--browser");
     if (params.fallbackArchive === false) args.push("--no-archive");
     if (params.useProxy) args.push("--proxy");
@@ -378,12 +392,24 @@ export class LssClient {
     const args = ["download", params.urlOrMagnet];
     if (params.outDir) args.push("--out-dir", params.outDir);
     if (params.filename) args.push("--filename", params.filename);
-    if (params.tor) args.push("--tor");
+    if (params.tor) args.push("--force-tor");
     if (params.direct) args.push("--direct");
     if (params.media) args.push("--media");
     if (params.audioOnly) args.push("--audio-only");
     if (params.provider) args.push("--provider", params.provider);
     return this.execJson<DownloadResult>(args);
+  }
+
+  async scan(params: {
+    path?: string;
+    text?: string;
+    sigs?: string;
+  }): Promise<ScanReport | BatchScanReport> {
+    const args = ["scan"];
+    if (params.path) args.push(params.path);
+    if (params.text !== undefined) args.push("--text", params.text);
+    if (params.sigs) args.push("--sigs", params.sigs);
+    return this.execJson<ScanReport | BatchScanReport>(args);
   }
 
   async decide(params: {

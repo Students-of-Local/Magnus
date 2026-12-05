@@ -11,6 +11,7 @@ use crate::error::{LssError, Result};
 use crate::http::build_client;
 use crate::media;
 use crate::proxy::ProxyPool;
+use crate::scanner::{self, ScanReport, ThreatSeverity};
 use crate::security::{redact_url_credentials, safe_child_path, validate_remote_url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,8 @@ pub struct DownloadResult {
     pub saved_path: String,
     pub bytes_written: u64,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +193,7 @@ pub async fn download_secure(
             .unwrap_or_else(|| infer_filename_from_url(&dl_url));
         let (saved, bytes) =
             stream_http_to_disk(&dl_url, &opts.out_dir, &fname, None, opts.max_bytes, cfg).await?;
+        let scan = scan_and_enforce_downloaded_file(&saved).await?;
         return Ok(DownloadResult {
             route: DownloadRoute::Debrid,
             proxy_used: None,
@@ -197,6 +201,7 @@ pub async fn download_secure(
             saved_path: saved.display().to_string(),
             bytes_written: bytes,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            scan: Some(scan),
         });
     }
 
@@ -229,6 +234,7 @@ pub async fn download_secure(
             .await
             .map(|m| m.len())
             .unwrap_or(0);
+        let scan = scan_and_enforce_downloaded_file(&saved).await?;
         return Ok(DownloadResult {
             route,
             proxy_used: chosen_proxy.as_deref().map(redact_url_credentials),
@@ -236,6 +242,7 @@ pub async fn download_secure(
             saved_path: saved.display().to_string(),
             bytes_written: size,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            scan: Some(scan),
         });
     }
 
@@ -253,6 +260,7 @@ pub async fn download_secure(
         cfg,
     )
     .await?;
+    let scan = scan_and_enforce_downloaded_file(&saved).await?;
 
     Ok(DownloadResult {
         route,
@@ -261,7 +269,35 @@ pub async fn download_secure(
         saved_path: saved.display().to_string(),
         bytes_written: bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        scan: Some(scan),
     })
+}
+
+/// Automatically scan every downloaded file with the ultrafast Rust AV/prompt-injection engine.
+/// Deletes and fails closed if any Critical malware/virus/zip-bomb/masquerade threat is found.
+async fn scan_and_enforce_downloaded_file(path: &Path) -> Result<ScanReport> {
+    let bytes = tokio::fs::read(path).await.map_err(|e| LssError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let report = scanner::scan_bytes(&bytes, &path.display().to_string(), None);
+    let critical: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == ThreatSeverity::Critical)
+        .map(|f| format!("{} ({})", f.rule, f.detail))
+        .collect();
+    if !critical.is_empty() {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(LssError::SsrfBlocked {
+            host: path.display().to_string(),
+            reason: format!(
+                "quarantined and deleted downloaded file due to Critical threat detection: {}",
+                critical.join("; ")
+            ),
+        });
+    }
+    Ok(report)
 }
 
 pub async fn select_privacy_transport(

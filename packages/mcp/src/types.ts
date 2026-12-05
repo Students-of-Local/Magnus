@@ -128,6 +128,35 @@ export interface MediaTranscript {
   elapsed_ms: number;
 }
 
+export interface ThreatFinding {
+  rule: string;
+  category: string;
+  severity: "low" | "medium" | "high" | "critical";
+  detail: string;
+  offset?: number;
+}
+
+export interface ScanReport {
+  target: string;
+  clean: boolean;
+  bytes_scanned: number;
+  sha256: string;
+  detected_magic: string;
+  shannon_entropy: number;
+  elapsed_us: number;
+  throughput_mb_s: number;
+  findings: ThreatFinding[];
+}
+
+export interface BatchScanReport {
+  files_scanned: number;
+  infected_files: number;
+  total_bytes: number;
+  elapsed_ms: number;
+  throughput_mb_s: number;
+  reports: ScanReport[];
+}
+
 export interface DownloadResult {
   route: "debrid" | "tor" | "proxy" | "direct";
   proxy_used?: string;
@@ -135,6 +164,7 @@ export interface DownloadResult {
   saved_path: string;
   bytes_written: number;
   elapsed_ms: number;
+  scan?: ScanReport;
 }
 
 export interface MediaItem {

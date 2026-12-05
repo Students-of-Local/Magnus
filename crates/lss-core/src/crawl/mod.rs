@@ -9,11 +9,14 @@ use url::Url;
 
 use crate::config::Config;
 use crate::error::{LssError, Result};
-use crate::http::{build_client, fetch_bounded};
+use crate::http::{
+    build_client, build_client_with_privacy, fetch_bounded, fetch_bounded_with_transport,
+    resolve_transport,
+};
 use crate::proxy::ProxyPool;
 use crate::security::{
     UNTRUSTED_DATA_NOTICE, detect_prompt_injection_signals, sanitize_external_text,
-    validate_remote_url,
+    validate_remote_url, validate_remote_url_with_transport,
 };
 use crate::types::{CrawlResponse, MapResponse, ScrapeResult};
 
@@ -22,6 +25,8 @@ pub struct ScrapeOptions {
     pub use_browser: bool,
     pub fallback_archive: bool,
     pub use_proxy: bool,
+    pub private_mode: bool,
+    pub use_tor: bool,
     pub max_markdown_chars: usize,
 }
 
@@ -31,6 +36,8 @@ impl Default for ScrapeOptions {
             use_browser: false,
             fallback_archive: true,
             use_proxy: false,
+            private_mode: false,
+            use_tor: false,
             max_markdown_chars: 32_000,
         }
     }
@@ -94,18 +101,25 @@ pub async fn scrape_url(
     opts: &ScrapeOptions,
 ) -> Result<ScrapeResult> {
     let started = Instant::now();
-    let validated = validate_remote_url(url, cfg.network.allow_private_urls).await?;
+    let transport = resolve_transport(
+        opts.private_mode,
+        opts.use_tor,
+        opts.use_proxy,
+        None,
+        cfg,
+        proxy_pool,
+    )
+    .await?;
+    let validated =
+        validate_remote_url_with_transport(url, cfg.network.allow_private_urls, transport.via_tor)
+            .await?;
 
-    let chosen_proxy = if opts.use_proxy {
-        match proxy_pool {
-            Some(pool) => pool.pick(validated.host_str()).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+    let chosen_proxy = transport.proxy_url.clone();
+    let client = build_client_with_privacy(
+        &cfg.network,
+        chosen_proxy.as_deref(),
+        transport.private_mode,
+    )?;
 
     // Optional direct browser mode when requested.
     if opts.use_browser
@@ -127,11 +141,13 @@ pub async fn scrape_url(
         ));
     }
 
-    let fetch_res = fetch_bounded(
+    let fetch_res = fetch_bounded_with_transport(
         &client,
         validated.as_str(),
         &cfg.network,
         Some(browser_profile_headers()),
+        transport.via_tor,
+        transport.private_mode,
     )
     .await;
 
@@ -259,7 +275,9 @@ pub async fn scrape_url(
         media: extracted.media,
         json_ld: extracted.json_ld,
         product: extracted.product,
-        fetch_tier: if chosen_proxy.is_some() {
+        fetch_tier: if transport.via_tor {
+            "rust_http_tor_socks5h".to_string()
+        } else if chosen_proxy.is_some() {
             "rust_http_proxy".to_string()
         } else {
             "rust_http_direct".to_string()

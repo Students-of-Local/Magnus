@@ -79,10 +79,13 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss decide --file clip.mp4 --noul relevant="Does this video demonstrate the target topic?" --json
    lss decide --image photo.jpg --noul product="Does this photo match the described product?" --json
    ```
-7. **Privacy-first downloads (Debrid -> Tor SOCKS5h -> Verified Proxy -> fail-closed)**:
+7. **Privacy-first search, downloads & ultrafast Rust malware/prompt-injection scan**:
    ```bash
+   lss --private search "sensitive topic" --sources archives --json
+   lss --tor scrape "http://example.onion/" --json
    lss download "https://www.gutenberg.org/ebooks/1342.epub3.images" --out-dir ./books
-   lss download "magnet:?xt=urn:btih:..." --out-dir ./archives
+   lss scan ./books --fail-on-threat --json
+   lss scan --text "untrusted external text" --json
    lss proxy tor --verify
    lss proxy refresh --max-candidates 80
    ```

@@ -19,6 +19,8 @@ pub struct ResearchOptions {
     pub hidden_gems: bool,
     pub rerank_with_liquid: bool,
     pub use_proxy: bool,
+    pub private_mode: bool,
+    pub use_tor: bool,
     pub use_browser: bool,
     pub max_markdown_chars: usize,
 }
@@ -33,6 +35,8 @@ impl Default for ResearchOptions {
             hidden_gems: true,
             rerank_with_liquid: true,
             use_proxy: false,
+            private_mode: false,
+            use_tor: false,
             use_browser: false,
             max_markdown_chars: 16_000,
         }
@@ -60,7 +64,9 @@ pub async fn deep_research(
         rerank_with_liquid: false,
         hidden_gems: opts.hidden_gems,
         source_timeout_ms: 2_500,
-        no_cache: false,
+        no_cache: opts.private_mode || opts.use_tor,
+        private_mode: opts.private_mode,
+        use_tor: opts.use_tor,
     };
 
     let wave1 = meta_search(query, cfg, proxy_pool, &wave1_opts).await?;
@@ -76,6 +82,8 @@ pub async fn deep_research(
                 let cfg_c = cfg.clone();
                 let pool_c = proxy_pool.cloned();
                 let use_proxy = opts.use_proxy;
+                let private_mode = opts.private_mode;
+                let use_tor = opts.use_tor;
                 let hidden = opts.hidden_gems;
                 async move {
                     let s_opts = SearchOptions {
@@ -86,7 +94,9 @@ pub async fn deep_research(
                         rerank_with_liquid: false,
                         hidden_gems: hidden,
                         source_timeout_ms: 2_200,
-                        no_cache: false,
+                        no_cache: private_mode || use_tor,
+                        private_mode,
+                        use_tor,
                     };
                     meta_search(&pivot_q, &cfg_c, pool_c.as_ref(), &s_opts).await
                 }
@@ -137,8 +147,10 @@ pub async fn deep_research(
 
     let scrape_opts = ScrapeOptions {
         use_browser: opts.use_browser,
-        fallback_archive: true,
+        fallback_archive: !(opts.private_mode || opts.use_tor),
         use_proxy: opts.use_proxy,
+        private_mode: opts.private_mode,
+        use_tor: opts.use_tor,
         max_markdown_chars: opts.max_markdown_chars,
     };
 

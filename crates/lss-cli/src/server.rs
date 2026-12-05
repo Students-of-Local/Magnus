@@ -42,6 +42,7 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/media/search", post(api_media_search))
         .route("/v1/media/transcript", post(api_media_transcript))
         .route("/v1/decide", post(api_decide))
+        .route("/v1/scan", post(api_scan))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
         .with_state(state);
 
@@ -102,6 +103,10 @@ struct SearchBody {
     source_timeout_ms: u64,
     #[serde(default)]
     no_cache: bool,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
 }
 
 fn default_limit() -> usize {
@@ -128,6 +133,8 @@ async fn api_search(
         hidden_gems: body.hidden_gems,
         source_timeout_ms: body.source_timeout_ms,
         no_cache: body.no_cache,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
     };
     meta_search(&body.query, &st.cfg, Some(&st.proxies), &opts)
         .await
@@ -179,6 +186,8 @@ async fn api_research(
         hidden_gems: body.hidden_gems,
         rerank_with_liquid: body.rerank,
         use_proxy: body.use_proxy,
+        private_mode: false,
+        use_tor: false,
         use_browser: body.use_browser,
         max_markdown_chars: 16_000,
     };
@@ -213,6 +222,8 @@ async fn api_scrape(
         use_browser: body.use_browser,
         fallback_archive: body.fallback_archive,
         use_proxy: body.use_proxy,
+        private_mode: false,
+        use_tor: false,
         max_markdown_chars: body.max_markdown_chars,
     };
     scrape_url(&body.url, &st.cfg, Some(&st.proxies), &opts)
@@ -356,6 +367,29 @@ async fn api_decide(
         .await
         .map(|r| Json(json!(r)))
         .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct ScanBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn api_scan(Json(body): Json<ScanBody>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(t) = body.text {
+        let rep = lss_core::scanner::scan_bytes(t.as_bytes(), "<api_text>", None);
+        return Ok(Json(json!(rep)));
+    }
+    if let Some(p) = body.path {
+        let rep = lss_core::scanner::scan_path(std::path::Path::new(&p), None).map_err(err_resp)?;
+        return Ok(Json(json!(rep)));
+    }
+    Err(err_resp(LssError::InvalidArgument {
+        field: "text|path".to_string(),
+        message: "provide 'text' or 'path' to scan".to_string(),
+    }))
 }
 
 #[derive(Deserialize)]
