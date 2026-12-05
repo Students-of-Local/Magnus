@@ -197,6 +197,8 @@ export class LssClient {
     useProxy?: boolean;
     rerank?: boolean;
     hiddenGems?: boolean;
+    timeoutMs?: number;
+    noCache?: boolean;
   }): Promise<SearchResponse> {
     if (this.serverUrl) {
       return this.postHttp<SearchResponse>("/v1/search", {
@@ -207,6 +209,8 @@ export class LssClient {
         use_proxy: params.useProxy ?? false,
         rerank: params.rerank ?? false,
         hidden_gems: params.hiddenGems ?? false,
+        source_timeout_ms: params.timeoutMs ?? 3000,
+        no_cache: params.noCache ?? false,
       });
     }
     const args = ["search", params.query, "--limit", String(params.limit ?? 12)];
@@ -215,6 +219,8 @@ export class LssClient {
     if (params.useProxy) args.push("--proxy");
     if (params.rerank) args.push("--rerank");
     if (params.hiddenGems) args.push("--hidden-gems");
+    if (params.timeoutMs) args.push("--timeout-ms", String(params.timeoutMs));
+    if (params.noCache) args.push("--no-cache");
     return this.execJson<SearchResponse>(args);
   }
 

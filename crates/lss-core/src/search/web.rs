@@ -9,30 +9,35 @@ use crate::error::{LssError, Result};
 use crate::security::sanitize_external_text;
 use crate::types::SearchHit;
 
-/// Zero-key DuckDuckGo HTML web search parser, with automatic Bing RSS fallback if DDG serves an HTTP 202 interstitial.
+/// Zero-key web search: races DuckDuckGo HTML and Bing RSS concurrently so a DDG HTTP 202
+/// interstitial never adds serial latency. Prefers DDG results when both succeed.
 pub async fn search_ddg(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://html.duckduckgo.com/html/?q={}",
-        urlencoding_component(query)
-    );
-    let resp = client
-        .get(&url)
-        .header("referer", "https://html.duckduckgo.com/")
-        .send()
-        .await;
-
-    if let Ok(r) = resp
-        && r.status().as_u16() == 200
-        && let Ok(html) = r.text().await
-    {
-        let parsed = parse_ddg_html(&html, limit);
-        if !parsed.is_empty() {
-            return Ok(parsed);
+    let ddg_fut = async {
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            urlencoding_component(query)
+        );
+        let resp = client
+            .get(&url)
+            .header("referer", "https://html.duckduckgo.com/")
+            .timeout(std::time::Duration::from_millis(2200))
+            .send()
+            .await
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
         }
-    }
+        let html = resp.text().await.ok()?;
+        let parsed = parse_ddg_html(&html, limit);
+        (!parsed.is_empty()).then_some(parsed)
+    };
 
-    // Automatic zero-key fallback to Bing RSS when DDG returns HTTP 202 / empty HTML.
-    search_bing_rss(client, query, limit).await
+    let bing_fut = search_bing_rss(client, query, limit);
+    let (ddg_res, bing_res) = tokio::join!(ddg_fut, bing_fut);
+    if let Some(hits) = ddg_res {
+        return Ok(hits);
+    }
+    bing_res
 }
 
 /// Zero-key Bing RSS web search — fast, lightweight, structured XML.

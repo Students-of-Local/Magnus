@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 9.3 MB and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 9.4 MB and starts in milliseconds with zero runtime dependencies.
 
 ## Quick start
 
@@ -38,7 +38,7 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 
 ### 1. Parallel multi-source search and auto-research
 
-`lss search` fans out in parallel across configured engines, merges results with Reciprocal Rank Fusion (RRF), deduplicates canonical URLs, and supports `--hidden-gems` (primary-source boosting and SEO listicle dampening).
+`lss search` fans out in parallel across configured engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), bounded disk+memory TTL caching (`--no-cache` to bypass), Reciprocal Rank Fusion plus lexical query-token coverage scoring, canonical URL deduplication, and `--hidden-gems` (primary-source boosting and SEO listicle dampening).
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries (PDFs, arXiv, WikiLeaks, DocumentCloud, Hacker News, GitHub), optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
@@ -68,6 +68,8 @@ Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, 
 
 ```bash
 lss scrape "https://www.amazon.com/dp/B088NRLMPV" --json
+# Parallel batch scrape over shared HTTP/2 connection pool
+lss scrape "https://example.com" "https://arxiv.org/abs/1706.03762" --json
 lss crawl "https://docs.rs/tokio" --depth 2 --max-pages 15 --include "/tokio" --json
 lss map "https://example.org" --limit 100 --json
 ```

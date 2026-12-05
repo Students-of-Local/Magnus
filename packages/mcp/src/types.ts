@@ -27,6 +27,7 @@ export interface SearchResponse {
   query: string;
   total_hits: number;
   elapsed_ms: number;
+  cached?: boolean;
   reranked_with_liquid: boolean;
   hits: SearchHit[];
   diagnostics: SourceDiagnostic[];

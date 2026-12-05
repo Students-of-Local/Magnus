@@ -3,7 +3,9 @@ mod server;
 
 use clap::{Parser, Subcommand};
 use lss_core::config::Config;
-use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_url};
+use lss_core::crawl::{
+    CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_batch, scrape_url,
+};
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
 use lss_core::error::{LssError, Result};
@@ -59,6 +61,12 @@ enum Commands {
         /// Boost primary sources, archives, papers, and non-SEO long-tail hidden gems
         #[arg(long)]
         hidden_gems: bool,
+        /// Per-source timeout budget in ms (default 3000; prevents slow upstreams from stalling fan-out)
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u64,
+        /// Bypass local disk+memory response cache
+        #[arg(long)]
+        no_cache: bool,
     },
 
     /// Multi-wave autonomous deep research (wide sweep + hidden-gem pivots + Liquid d1 triage + parallel crawl)
@@ -84,7 +92,9 @@ enum Commands {
 
     /// Firecrawl-class clean Markdown + structured metadata scraper (supports Amazon, Wayback recovery, Browserless/Local Studio Use)
     Scrape {
-        url: String,
+        /// One or more URLs (multiple URLs are scraped concurrently over the shared HTTP/2 pool)
+        #[arg(required = true)]
+        urls: Vec<String>,
         #[arg(long)]
         browser: bool,
         #[arg(long)]
@@ -93,6 +103,8 @@ enum Commands {
         proxy: bool,
         #[arg(long, default_value_t = 32000)]
         max_chars: usize,
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
     },
 
     /// Bounded concurrent site crawler
@@ -401,6 +413,8 @@ async fn run(cli: Cli) -> Result<()> {
             proxy,
             rerank,
             hidden_gems,
+            timeout_ms,
+            no_cache,
         } => {
             let src_list: Vec<String> = sources
                 .split(',')
@@ -415,6 +429,8 @@ async fn run(cli: Cli) -> Result<()> {
                 use_proxy: proxy,
                 rerank_with_liquid: rerank,
                 hidden_gems,
+                source_timeout_ms: timeout_ms,
+                no_cache,
             };
             let res = meta_search(&query, &cfg, Some(&proxies), &opts).await?;
             if cli.json {
@@ -510,11 +526,12 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Scrape {
-            url,
+            urls,
             browser,
             no_archive,
             proxy,
             max_chars,
+            concurrency,
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
@@ -522,28 +539,72 @@ async fn run(cli: Cli) -> Result<()> {
                 use_proxy: proxy,
                 max_markdown_chars: max_chars,
             };
-            let res = scrape_url(&url, &cfg, Some(&proxies), &opts).await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                let header = format!(
-                    "# {}\nURL: {}\nTier: {} | HTTP {} | {}ms\n",
-                    res.title, res.final_url, res.fetch_tier, res.status, res.elapsed_ms
-                );
-                let mut content = format!("{header}\n{}", res.markdown);
-                if let Some(prod) = &res.product {
-                    content.push_str(&format!(
-                        "\n\nProduct Metadata: {}",
-                        serde_json::to_string(prod).unwrap_or_default()
-                    ));
-                }
-                if !res.injection_warnings.is_empty() {
-                    eprintln!(
-                        "warning: prompt-injection signals detected: {:?}",
-                        res.injection_warnings
+            if urls.len() == 1 {
+                let res = scrape_url(&urls[0], &cfg, Some(&proxies), &opts).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    let header = format!(
+                        "# {}\nURL: {}\nTier: {} | HTTP {} | {}ms\n",
+                        res.title, res.final_url, res.fetch_tier, res.status, res.elapsed_ms
                     );
+                    let mut content = format!("{header}\n{}", res.markdown);
+                    if let Some(prod) = &res.product {
+                        content.push_str(&format!(
+                            "\n\nProduct Metadata: {}",
+                            serde_json::to_string(prod).unwrap_or_default()
+                        ));
+                    }
+                    if !res.injection_warnings.is_empty() {
+                        eprintln!(
+                            "warning: prompt-injection signals detected: {:?}",
+                            res.injection_warnings
+                        );
+                    }
+                    println!("{}", wrap_untrusted_content(&res.final_url, &content));
                 }
-                println!("{}", wrap_untrusted_content(&res.final_url, &content));
+            } else {
+                let started = std::time::Instant::now();
+                let batch = scrape_batch(&urls, concurrency, &cfg, Some(&proxies), &opts).await;
+                let mut pages = Vec::new();
+                let mut errors = Vec::new();
+                for item in batch {
+                    match item {
+                        Ok(p) => pages.push(p),
+                        Err(e) => errors.push(e),
+                    }
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "safety_notice": UNTRUSTED_DATA_NOTICE,
+                            "requested": urls.len(),
+                            "succeeded": pages.len(),
+                            "failed": errors.len(),
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "pages": pages,
+                            "errors": errors
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "Batch scraped {}/{} pages in {}ms\n{}",
+                        pages.len(),
+                        urls.len(),
+                        started.elapsed().as_millis(),
+                        UNTRUSTED_DATA_NOTICE
+                    );
+                    for p in &pages {
+                        println!(
+                            "- {} ({} chars, {}ms)",
+                            p.final_url,
+                            p.markdown.len(),
+                            p.elapsed_ms
+                        );
+                    }
+                }
             }
         }
 

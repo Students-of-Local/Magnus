@@ -37,6 +37,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .boolean()
         .optional()
         .describe("Boost primary sources, archives, papers, repos, and dampen SEO content farms"),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(400)
+        .max(30000)
+        .optional()
+        .describe("Per-source timeout budget in ms (default 3000)"),
+      noCache: z.boolean().optional().describe("Bypass local disk+memory response cache"),
     },
     async (args) => {
       const res = await client.search(args);

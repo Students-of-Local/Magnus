@@ -23,7 +23,7 @@ pub async fn search_loc(client: &Client, query: &str, limit: usize) -> Result<Ve
         .get(&url)
         .header("User-Agent", "local-studio-search/0.1 (research cli)")
         .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_millis(2500))
         .send()
         .await
         && resp.status().is_success()
@@ -331,20 +331,41 @@ pub async fn search_europepmc(
     Ok(hits)
 }
 
-/// Project Gutenberg (Gutendex JSON API) — public-domain works with direct EPUB/TXT/HTML links.
+/// Project Gutenberg (Gutendex JSON API with fast direct gutenberg.org HTML fallback).
+/// Returns public-domain works with direct EPUB/TXT/HTML download URLs.
 pub async fn search_gutenberg(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    // Trailing slash on `/books/` avoids Django 301 redirect and returns JSON in ~170ms.
+    // Trailing slash on `/books/` avoids Django 301 redirect. Tight 2.5s budget prevents stalls.
     let url = format!(
         "https://gutendex.com/books/?search={}",
         urlencoding_component(query)
     );
-    let resp = client
+    if let Ok(resp) = client
         .get(&url)
         .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_millis(2500))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+    {
+        let parsed = parse_gutenberg_json(&val, limit);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    // Fast direct fallback to gutenberg.org/ebooks/search (~200ms).
+    let html_url = format!(
+        "https://www.gutenberg.org/ebooks/search/?query={}",
+        urlencoding_component(query)
+    );
+    let resp = client
+        .get(&html_url)
+        .timeout(std::time::Duration::from_millis(3000))
         .send()
         .await
         .map_err(|e| LssError::Upstream {
@@ -357,11 +378,66 @@ pub async fn search_gutenberg(
             message: format!("HTTP {}", resp.status()),
         });
     }
-    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
-        source_name: "gutenberg".to_string(),
+    let html = resp.text().await.map_err(|e| LssError::Upstream {
+        provider: "gutenberg".to_string(),
         message: e.to_string(),
     })?;
-    Ok(parse_gutenberg_json(&val, limit))
+    Ok(parse_gutenberg_html(&html, limit))
+}
+
+pub fn parse_gutenberg_html(html: &str, limit: usize) -> Vec<SearchHit> {
+    let doc = Html::parse_document(html);
+    let item_sel = Selector::parse("li.booklink").unwrap();
+    let link_sel = Selector::parse("a.link[href^='/ebooks/']").unwrap();
+    let title_sel = Selector::parse("span.title").unwrap();
+    let author_sel = Selector::parse("span.subtitle").unwrap();
+
+    let mut hits = Vec::new();
+    for li in doc.select(&item_sel) {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(a) = li.select(&link_sel).next() else {
+            continue;
+        };
+        let href = a.value().attr("href").unwrap_or("");
+        let id = href.trim_start_matches("/ebooks/").trim_matches('/');
+        if !id.chars().all(|c| c.is_ascii_digit()) || id.is_empty() {
+            continue;
+        }
+        let title = li
+            .select(&title_sel)
+            .next()
+            .map(|e| e.text().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let title = sanitize_external_text(title.trim(), 240);
+        if title.is_empty() {
+            continue;
+        }
+        let author = li
+            .select(&author_sel)
+            .next()
+            .map(|e| e.text().collect::<Vec<_>>().join(" ").trim().to_string())
+            .filter(|s| !s.is_empty());
+        let epub_url = format!("https://www.gutenberg.org/ebooks/{id}.epub3.images");
+        let mut meta = BTreeMap::new();
+        meta.insert("gutenberg_id".to_string(), Value::from(id));
+        meta.insert("epub_url".to_string(), Value::from(epub_url));
+        hits.push(SearchHit {
+            title,
+            url: format!("https://www.gutenberg.org/ebooks/{id}"),
+            snippet: "Public-domain ebook from Project Gutenberg (direct EPUB available)"
+                .to_string(),
+            source: "gutenberg".to_string(),
+            category: "ebook_public_domain".to_string(),
+            published_at: None,
+            author,
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta,
+        });
+    }
+    hits
 }
 
 pub fn parse_gutenberg_json(val: &Value, limit: usize) -> Vec<SearchHit> {

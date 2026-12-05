@@ -39,6 +39,8 @@ pub struct SearchResponse {
     pub query: String,
     pub total_hits: usize,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub cached: bool,
     pub reranked_with_liquid: bool,
     pub hits: Vec<SearchHit>,
     pub diagnostics: Vec<SourceDiagnostic>,

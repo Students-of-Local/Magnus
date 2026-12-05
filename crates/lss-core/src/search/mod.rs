@@ -6,9 +6,10 @@ pub mod web;
 
 use futures::future::join_all;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::Url;
 
+use crate::cache;
 use crate::config::Config;
 use crate::error::Result;
 use crate::http::build_client;
@@ -27,6 +28,10 @@ pub struct SearchOptions {
     pub use_proxy: bool,
     pub rerank_with_liquid: bool,
     pub hidden_gems: bool,
+    /// Per-source timeout budget in milliseconds (prevents one slow upstream from stalling fan-out).
+    pub source_timeout_ms: u64,
+    /// Skip bounded local disk+memory response cache.
+    pub no_cache: bool,
 }
 
 impl Default for SearchOptions {
@@ -43,6 +48,8 @@ impl Default for SearchOptions {
             use_proxy: false,
             rerank_with_liquid: false,
             hidden_gems: false,
+            source_timeout_ms: 3_000,
+            no_cache: false,
         }
     }
 }
@@ -174,7 +181,8 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     dedup
 }
 
-/// Parallel multi-engine search with Reciprocal Rank Fusion, hidden-gem scoring, and optional Liquid d1 reranking.
+/// Parallel multi-engine search with bounded per-source deadlines, disk+memory TTL cache,
+/// Reciprocal Rank Fusion + BM25 lexical scoring, hidden-gem boosting, and optional Liquid d1 reranking.
 pub async fn meta_search(
     query: &str,
     cfg: &Config,
@@ -184,6 +192,26 @@ pub async fn meta_search(
     let started = Instant::now();
     let sources = expand_sources(&opts.sources, cfg);
     let per_source = opts.limit.clamp(1, 30);
+    let src_timeout = Duration::from_millis(opts.source_timeout_ms.clamp(400, 30_000));
+
+    let cache_id = cache::cache_key(
+        "search",
+        &[
+            query,
+            &sources.join(","),
+            &opts.limit.to_string(),
+            opts.time_range.as_deref().unwrap_or(""),
+            if opts.hidden_gems { "1" } else { "0" },
+            if opts.rerank_with_liquid { "1" } else { "0" },
+        ],
+    );
+    if !opts.no_cache
+        && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id)
+    {
+        hit.cached = true;
+        hit.elapsed_ms = started.elapsed().as_millis() as u64;
+        return Ok(hit);
+    }
 
     let chosen_proxy = if opts.use_proxy {
         match proxy_pool {
@@ -205,142 +233,161 @@ pub async fn meta_search(
         let pool_clone = proxy_pool.cloned();
         async move {
             let t0 = Instant::now();
-            let res: Result<Vec<SearchHit>> = match src_name.as_str() {
-                "ddg" => web::search_ddg(&c, &q, per_source).await,
-                "bing" => web::search_bing_rss(&c, &q, per_source).await,
-                "searxng" => {
-                    searxng::search_searxng(
-                        &c,
-                        &cfg_clone.search.searxng_urls,
-                        &q,
-                        per_source,
-                        None,
-                        tr.as_deref(),
-                    )
-                    .await
-                }
-                "brave" => {
-                    if let Some(key) = cfg_clone.search.brave_api_key.as_deref() {
-                        web::search_brave(&c, key, &q, per_source).await
-                    } else {
-                        Err(crate::error::LssError::MissingCredential {
-                            provider: "brave".to_string(),
-                            env_var: "LSS_BRAVE_API_KEY".to_string(),
-                        })
+            let fut = async {
+                match src_name.as_str() {
+                    "ddg" => web::search_ddg(&c, &q, per_source).await,
+                    "bing" => web::search_bing_rss(&c, &q, per_source).await,
+                    "searxng" => {
+                        searxng::search_searxng(
+                            &c,
+                            &cfg_clone.search.searxng_urls,
+                            &q,
+                            per_source,
+                            None,
+                            tr.as_deref(),
+                        )
+                        .await
                     }
-                }
-                "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
-                "hn" => web::search_hn(&c, &q, per_source).await,
-                "reddit" => web::search_reddit(&c, &q, per_source).await,
-                "github" => web::search_github(&c, &q, per_source).await,
-                "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
-                "archive" => archives::search_internet_archive(&c, &q, per_source).await,
-                "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
-                "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
-                "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
-                "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
-                "loc" | "library_of_congress" => knowledge::search_loc(&c, &q, per_source).await,
-                "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
-                "pmc" | "europepmc" | "pubmed" => {
-                    knowledge::search_europepmc(&c, &q, per_source).await
-                }
-                "gutenberg" | "epub" => knowledge::search_gutenberg(&c, &q, per_source).await,
-                "librivox" | "audiobook" => knowledge::search_librivox(&c, &q, per_source).await,
-                "openlibrary" => knowledge::search_openlibrary(&c, &q, per_source).await,
-                "doab" | "open_textbooks" => knowledge::search_doab(&c, &q, per_source).await,
-                "annas" | "annas_archive" => {
-                    knowledge::search_annas_archive(
-                        &c,
-                        &cfg_clone.search.annas_archive_mirrors,
-                        &q,
-                        per_source,
-                    )
-                    .await
-                }
-                "rumble" => media::search_rumble(&c, &q, per_source).await,
-                "twitch" => media::search_twitch(&c, &q, per_source).await,
-                "odysee" => media::search_odysee(&c, &q, per_source).await,
-                "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
-                "amazon" => amazon::search_amazon(&c, &q, per_source, "www.amazon.com").await,
-                "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
-                    .await
-                    .map(|x_res| {
-                        x_res
-                            .posts
-                            .into_iter()
-                            .map(|p| {
-                                let mut meta = BTreeMap::new();
-                                meta.insert("likes".to_string(), serde_json::Value::from(p.likes));
-                                meta.insert(
-                                    "reposts".to_string(),
-                                    serde_json::Value::from(p.reposts),
-                                );
-                                if !p.media_urls.is_empty() {
-                                    meta.insert(
-                                        "media_urls".to_string(),
-                                        serde_json::Value::from(p.media_urls),
-                                    );
-                                }
-                                SearchHit {
-                                    title: format!("@{} on X", p.author_handle),
-                                    url: p.url,
-                                    snippet: p.text,
-                                    source: format!("x_{}", p.mode),
-                                    category: "social".to_string(),
-                                    published_at: p.created_at,
-                                    author: Some(p.author_handle),
-                                    score: 0.0,
-                                    decisions: BTreeMap::new(),
-                                    meta,
-                                }
+                    "brave" => {
+                        if let Some(key) = cfg_clone.search.brave_api_key.as_deref() {
+                            web::search_brave(&c, key, &q, per_source).await
+                        } else {
+                            Err(crate::error::LssError::MissingCredential {
+                                provider: "brave".to_string(),
+                                env_var: "LSS_BRAVE_API_KEY".to_string(),
                             })
-                            .collect()
-                    }),
-                "media" | "video" => media::search_media(&q, per_source.min(8), &cfg_clone.media)
-                    .await
-                    .map(|items| {
-                        items
-                            .into_iter()
-                            .map(|m| {
-                                let mut meta = BTreeMap::new();
-                                if let Some(d) = m.duration_secs {
+                        }
+                    }
+                    "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
+                    "hn" => web::search_hn(&c, &q, per_source).await,
+                    "reddit" => web::search_reddit(&c, &q, per_source).await,
+                    "github" => web::search_github(&c, &q, per_source).await,
+                    "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
+                    "archive" => archives::search_internet_archive(&c, &q, per_source).await,
+                    "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
+                    "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
+                    "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
+                    "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
+                    "loc" | "library_of_congress" => {
+                        knowledge::search_loc(&c, &q, per_source).await
+                    }
+                    "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
+                    "pmc" | "europepmc" | "pubmed" => {
+                        knowledge::search_europepmc(&c, &q, per_source).await
+                    }
+                    "gutenberg" | "epub" => knowledge::search_gutenberg(&c, &q, per_source).await,
+                    "librivox" | "audiobook" => {
+                        knowledge::search_librivox(&c, &q, per_source).await
+                    }
+                    "openlibrary" => knowledge::search_openlibrary(&c, &q, per_source).await,
+                    "doab" | "open_textbooks" => knowledge::search_doab(&c, &q, per_source).await,
+                    "annas" | "annas_archive" => {
+                        knowledge::search_annas_archive(
+                            &c,
+                            &cfg_clone.search.annas_archive_mirrors,
+                            &q,
+                            per_source,
+                        )
+                        .await
+                    }
+                    "rumble" => media::search_rumble(&c, &q, per_source).await,
+                    "twitch" => media::search_twitch(&c, &q, per_source).await,
+                    "odysee" => media::search_odysee(&c, &q, per_source).await,
+                    "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
+                    "amazon" => amazon::search_amazon(&c, &q, per_source, "www.amazon.com").await,
+                    "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
+                        .await
+                        .map(|x_res| {
+                            x_res
+                                .posts
+                                .into_iter()
+                                .map(|p| {
+                                    let mut meta = BTreeMap::new();
                                     meta.insert(
-                                        "duration_secs".to_string(),
-                                        serde_json::Value::from(d),
+                                        "likes".to_string(),
+                                        serde_json::Value::from(p.likes),
                                     );
-                                }
-                                if let Some(v) = m.view_count {
                                     meta.insert(
-                                        "view_count".to_string(),
-                                        serde_json::Value::from(v),
+                                        "reposts".to_string(),
+                                        serde_json::Value::from(p.reposts),
                                     );
-                                }
-                                if let Some(t) = m.thumbnail {
-                                    meta.insert(
-                                        "thumbnail".to_string(),
-                                        serde_json::Value::from(t),
-                                    );
-                                }
-                                SearchHit {
-                                    title: m.title,
-                                    url: m.url,
-                                    snippet: m
-                                        .description
-                                        .unwrap_or_else(|| format!("Media via {}", m.extractor)),
-                                    source: format!("media_{}", m.extractor),
-                                    category: "media".to_string(),
-                                    published_at: m.upload_date,
-                                    author: m.uploader,
-                                    score: 0.0,
-                                    decisions: BTreeMap::new(),
-                                    meta,
-                                }
+                                    if !p.media_urls.is_empty() {
+                                        meta.insert(
+                                            "media_urls".to_string(),
+                                            serde_json::Value::from(p.media_urls),
+                                        );
+                                    }
+                                    SearchHit {
+                                        title: format!("@{} on X", p.author_handle),
+                                        url: p.url,
+                                        snippet: p.text,
+                                        source: format!("x_{}", p.mode),
+                                        category: "social".to_string(),
+                                        published_at: p.created_at,
+                                        author: Some(p.author_handle),
+                                        score: 0.0,
+                                        decisions: BTreeMap::new(),
+                                        meta,
+                                    }
+                                })
+                                .collect()
+                        }),
+                    "media" | "video" => {
+                        media::search_media(&q, per_source.min(8), &cfg_clone.media)
+                            .await
+                            .map(|items| {
+                                items
+                                    .into_iter()
+                                    .map(|m| {
+                                        let mut meta = BTreeMap::new();
+                                        if let Some(d) = m.duration_secs {
+                                            meta.insert(
+                                                "duration_secs".to_string(),
+                                                serde_json::Value::from(d),
+                                            );
+                                        }
+                                        if let Some(v) = m.view_count {
+                                            meta.insert(
+                                                "view_count".to_string(),
+                                                serde_json::Value::from(v),
+                                            );
+                                        }
+                                        if let Some(t) = m.thumbnail {
+                                            meta.insert(
+                                                "thumbnail".to_string(),
+                                                serde_json::Value::from(t),
+                                            );
+                                        }
+                                        SearchHit {
+                                            title: m.title,
+                                            url: m.url,
+                                            snippet: m.description.unwrap_or_else(|| {
+                                                format!("Media via {}", m.extractor)
+                                            }),
+                                            source: format!("media_{}", m.extractor),
+                                            category: "media".to_string(),
+                                            published_at: m.upload_date,
+                                            author: m.uploader,
+                                            score: 0.0,
+                                            decisions: BTreeMap::new(),
+                                            meta,
+                                        }
+                                    })
+                                    .collect()
                             })
-                            .collect()
+                    }
+                    other => Err(crate::error::LssError::InvalidArgument {
+                        field: "sources".to_string(),
+                        message: format!("unrecognized search source '{other}'"),
                     }),
-                other => Err(crate::error::LssError::InvalidArgument {
-                    field: "sources".to_string(),
-                    message: format!("unrecognized search source '{other}'"),
+                }
+            };
+
+            let res: Result<Vec<SearchHit>> = match tokio::time::timeout(src_timeout, fut).await {
+                Ok(inner) => inner,
+                Err(_) => Err(crate::error::LssError::Upstream {
+                    provider: src_name.clone(),
+                    message: format!("timed out after {}ms budget", src_timeout.as_millis()),
                 }),
             };
 
@@ -380,7 +427,7 @@ pub async fn meta_search(
         diagnostics.push(diag);
     }
 
-    let mut fused = fuse_rrf(ranked_lists, opts.hidden_gems);
+    let mut fused = fuse_rrf_for_query(query, ranked_lists, opts.hidden_gems);
     let mut reranked_with_liquid = false;
 
     if opts.rerank_with_liquid && !fused.is_empty() {
@@ -400,22 +447,45 @@ pub async fn meta_search(
 
     fused.truncate(opts.limit.max(1));
 
-    Ok(SearchResponse {
+    let response = SearchResponse {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         query: query.to_string(),
         total_hits: fused.len(),
         elapsed_ms: started.elapsed().as_millis() as u64,
+        cached: false,
         reranked_with_liquid,
         hits: fused,
         diagnostics,
-    })
+    };
+
+    if !opts.no_cache && !response.hits.is_empty() {
+        cache::put_cached(&cache_id, &response, 900);
+    }
+
+    Ok(response)
 }
 
 /// Reciprocal Rank Fusion (RRF) with canonical URL dedup, SEO-slop dampening, and hidden-gem boosting.
 pub fn fuse_rrf(lists: Vec<Vec<SearchHit>>, hidden_gems: bool) -> Vec<SearchHit> {
+    fuse_rrf_for_query("", lists, hidden_gems)
+}
+
+/// RRF combined with fast lexical query-token coverage and exact-phrase scoring (<0.2ms, pure Rust).
+pub fn fuse_rrf_for_query(
+    query: &str,
+    lists: Vec<Vec<SearchHit>>,
+    hidden_gems: bool,
+) -> Vec<SearchHit> {
     const K: f64 = 60.0;
     let mut by_key: HashMap<String, SearchHit> = HashMap::new();
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
+
+    let query_lower = query.trim().to_ascii_lowercase();
+    let query_tokens: Vec<String> = query_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2 && !is_stopword(t))
+        .map(String::from)
+        .collect();
 
     for list in lists {
         for (rank, mut hit) in list.into_iter().enumerate() {
@@ -442,6 +512,15 @@ pub fn fuse_rrf(lists: Vec<Vec<SearchHit>>, hidden_gems: bool) -> Vec<SearchHit>
     }
 
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
+
+    // Apply fast lexical relevance multiplier so exact query matches always outrank tangential hits.
+    if !query_tokens.is_empty() {
+        for hit in &mut merged {
+            let lex = lexical_relevance_boost(&query_lower, &query_tokens, hit);
+            hit.score *= 0.45 + (1.35 * lex);
+        }
+    }
+
     merged.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -469,6 +548,50 @@ pub fn fuse_rrf(lists: Vec<Vec<SearchHit>>, hidden_gems: bool) -> Vec<SearchHit>
     }
 
     merged
+}
+
+/// Fast pure-Rust lexical relevance score in [0.0, 1.0]: weighted title/URL/snippet token coverage + exact phrase bonus.
+fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
+    let title_low = hit.title.to_ascii_lowercase();
+    let url_low = hit.url.to_ascii_lowercase();
+    let snip_low = hit.snippet.to_ascii_lowercase();
+
+    let mut matched = 0.0f64;
+    for tok in tokens {
+        if title_low.contains(tok.as_str()) {
+            matched += 1.0;
+        } else if url_low.contains(tok.as_str()) {
+            matched += 0.85;
+        } else if snip_low.contains(tok.as_str()) {
+            matched += 0.60;
+        }
+    }
+    let coverage = (matched / tokens.len() as f64).clamp(0.0, 1.0);
+    let exact_phrase = if query_lower.len() >= 4
+        && (title_low.contains(query_lower) || snip_low.contains(query_lower))
+    {
+        0.25
+    } else {
+        0.0
+    };
+    (coverage + exact_phrase).clamp(0.0, 1.25)
+}
+
+fn is_stopword(t: &str) -> bool {
+    matches!(
+        t,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "are"
+            | "was"
+            | "into"
+            | "about"
+    )
 }
 
 fn hidden_gem_multiplier(hit: &SearchHit) -> f64 {
@@ -592,5 +715,23 @@ mod tests {
         ];
         let fused = fuse_rrf(vec![l1], true);
         assert_eq!(fused[0].title, "Primary Paper PDF");
+    }
+
+    #[test]
+    fn lexical_rrf_elevates_exact_query_match_above_tangential_tie() {
+        let l1 = vec![mk_hit(
+            "Faith in AI can narrow futures",
+            "https://arxiv.org/abs/1",
+            "arxiv",
+            "paper",
+        )];
+        let l2 = vec![mk_hit(
+            "Liquid AI d1-Omni-2B Decision Model",
+            "https://huggingface.co/LiquidAI/d1-Omni-2B",
+            "bing_rss",
+            "web",
+        )];
+        let fused = fuse_rrf_for_query("Liquid AI d1-Omni-2B", vec![l1, l2], true);
+        assert_eq!(fused[0].title, "Liquid AI d1-Omni-2B Decision Model");
     }
 }

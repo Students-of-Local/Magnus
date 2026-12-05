@@ -98,10 +98,17 @@ struct SearchBody {
     rerank: bool,
     #[serde(default)]
     hidden_gems: bool,
+    #[serde(default = "default_source_timeout")]
+    source_timeout_ms: u64,
+    #[serde(default)]
+    no_cache: bool,
 }
 
 fn default_limit() -> usize {
     12
+}
+fn default_source_timeout() -> u64 {
+    3000
 }
 
 async fn api_search(
@@ -119,6 +126,8 @@ async fn api_search(
         use_proxy: body.use_proxy,
         rerank_with_liquid: body.rerank,
         hidden_gems: body.hidden_gems,
+        source_timeout_ms: body.source_timeout_ms,
+        no_cache: body.no_cache,
     };
     meta_search(&body.query, &st.cfg, Some(&st.proxies), &opts)
         .await

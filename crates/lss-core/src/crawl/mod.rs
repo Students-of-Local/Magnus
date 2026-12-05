@@ -366,6 +366,26 @@ async fn try_wayback_recovery(
     )))
 }
 
+/// Scrape multiple URLs concurrently over the shared HTTP/2 connection pool.
+pub async fn scrape_batch(
+    urls: &[String],
+    concurrency: usize,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &ScrapeOptions,
+) -> Vec<std::result::Result<ScrapeResult, String>> {
+    let limit = concurrency.clamp(1, 24);
+    stream::iter(urls.iter().cloned())
+        .map(|u| async move {
+            scrape_url(&u, cfg, proxy_pool, opts)
+                .await
+                .map_err(|e| format!("{u}: {e}"))
+        })
+        .buffer_unordered(limit)
+        .collect()
+        .await
+}
+
 /// Bounded BFS site crawler modeled after Firecrawl `/crawl`.
 pub async fn crawl_site(
     start_url: &str,

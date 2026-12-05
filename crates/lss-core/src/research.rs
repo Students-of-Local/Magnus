@@ -6,7 +6,7 @@ use crate::crawl::{ScrapeOptions, scrape_url};
 use crate::error::Result;
 use crate::liquid;
 use crate::proxy::ProxyPool;
-use crate::search::{SearchOptions, fuse_rrf, meta_search};
+use crate::search::{SearchOptions, fuse_rrf_for_query, meta_search};
 use crate::security::UNTRUSTED_DATA_NOTICE;
 use crate::types::{ResearchDossier, SearchHit};
 
@@ -59,6 +59,8 @@ pub async fn deep_research(
         use_proxy: opts.use_proxy,
         rerank_with_liquid: false,
         hidden_gems: opts.hidden_gems,
+        source_timeout_ms: 2_500,
+        no_cache: false,
     };
 
     let wave1 = meta_search(query, cfg, proxy_pool, &wave1_opts).await?;
@@ -83,11 +85,13 @@ pub async fn deep_research(
                         use_proxy,
                         rerank_with_liquid: false,
                         hidden_gems: hidden,
+                        source_timeout_ms: 2_200,
+                        no_cache: false,
                     };
                     meta_search(&pivot_q, &cfg_c, pool_c.as_ref(), &s_opts).await
                 }
             })
-            .buffer_unordered(3)
+            .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
 
@@ -104,7 +108,7 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = fuse_rrf(all_lists, opts.hidden_gems);
+    let mut fused = fuse_rrf_for_query(query, all_lists, opts.hidden_gems);
     let mut reranked_with_liquid = false;
 
     if opts.rerank_with_liquid && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {
