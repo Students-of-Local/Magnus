@@ -79,6 +79,10 @@ pub struct SearchConfig {
     pub searxng_urls: Vec<String>,
     #[serde(default)]
     pub brave_api_key: Option<String>,
+    #[serde(default)]
+    pub exa_api_key: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
     #[serde(default = "default_annas_archive_mirrors")]
     pub annas_archive_mirrors: Vec<String>,
     #[serde(default = "default_search_limit")]
@@ -92,6 +96,8 @@ impl Default for SearchConfig {
         Self {
             searxng_urls: Vec::new(),
             brave_api_key: None,
+            exa_api_key: None,
+            tavily_api_key: None,
             annas_archive_mirrors: default_annas_archive_mirrors(),
             default_limit: default_search_limit(),
             default_sources: default_sources(),
@@ -419,6 +425,16 @@ impl Config {
             && !v.is_empty()
         {
             self.search.brave_api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_EXA_API_KEY")
+            && !v.is_empty()
+        {
+            self.search.exa_api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_TAVILY_API_KEY")
+            && !v.is_empty()
+        {
+            self.search.tavily_api_key = Some(v);
         }
         if let Ok(v) = std::env::var("LSS_BROWSERLESS_URL")
             && !v.is_empty()

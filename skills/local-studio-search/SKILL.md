@@ -45,7 +45,7 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    ```bash
    lss research "your topic" --json
    ```
-2. **Targeted parallel search** (`--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,annas,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
+2. **Targeted parallel search** (`--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,annas,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query" --sources gems --hidden-gems --rerank --json
    lss search "calculus" --sources books --json

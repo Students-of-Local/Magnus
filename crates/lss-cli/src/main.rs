@@ -712,6 +712,18 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::X { action } => match action {
             XAction::Search { query, limit } => {
+                if global_private || global_tor {
+                    // Enforce fail-closed privacy check before touching X/Nitter/index endpoints.
+                    let _ = resolve_transport(
+                        global_private,
+                        global_tor,
+                        false,
+                        None,
+                        &cfg,
+                        Some(&proxies),
+                    )
+                    .await?;
+                }
                 let res = x::search_x(&query, limit, &cfg, Some(&proxies)).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -733,6 +745,17 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             XAction::Tweet { target } => {
+                if global_private || global_tor {
+                    let _ = resolve_transport(
+                        global_private,
+                        global_tor,
+                        false,
+                        None,
+                        &cfg,
+                        Some(&proxies),
+                    )
+                    .await?;
+                }
                 let post = x::fetch_tweet_by_id(&target, &cfg).await?;
                 if cli.json {
                     println!(

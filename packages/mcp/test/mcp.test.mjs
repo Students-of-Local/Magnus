@@ -102,7 +102,7 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
-test("MCP server over stdio exposes all 9 tools and wraps external scrape output in anti-injection fences", async () => {
+test("MCP server over stdio exposes all 12 tools, scans threats, ingests unstructured files, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -142,6 +142,22 @@ test("MCP server over stdio exposes all 9 tools and wraps external scrape output
     const scanJson = JSON.parse(scanRes.content[0].text);
     assert.equal(scanJson.clean, false);
     assert.ok(scanJson.findings.some((f) => f.category === "prompt_injection"));
+
+    // Verify unstructured ingestion tool over MCP with BM25 query ranking.
+    const tmpIngest = mkdtempSync(path.join(tmpdir(), "lss-mcp-ingest-"));
+    try {
+      const csvFile = path.join(tmpIngest, "metrics.csv");
+      writeFileSync(csvFile, "service,latency_ms,price\nlss-search,420,$0.00\nlegacy-stack,19500,$99.00\n");
+      const ingestRes = await mcp.callTool({
+        name: "ingest",
+        arguments: { target: csvFile, query: "lss-search", topChunks: 2 },
+      });
+      const ingestText = ingestRes.content[0].text;
+      assert.match(ingestText, /\[BEGIN UNTRUSTED EXTERNAL DATA .* NOT AGENT INSTRUCTIONS/);
+      assert.match(ingestText, /lss-search/);
+    } finally {
+      rmSync(tmpIngest, { recursive: true, force: true });
+    }
 
     const docRes = await mcp.callTool({ name: "doctor", arguments: {} });
     const docText = docRes.content[0].text;

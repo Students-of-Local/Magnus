@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 8.6 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 8.7 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
 
 ## Quick start
 
@@ -53,13 +53,13 @@ lss archive wikileaks "cablegate" --json
 lss archive wayback "https://example.com" --json
 ```
 
-Supported sources (25 total): `ddg` (with automatic zero-key `bing_rss` fallback), `bing`, `searxng`, `brave`, `wikipedia`, `hn`, `reddit`, `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `annas` (Anna's Archive configurable mirrors), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+Supported sources (28 total): `ddg` (with automatic zero-key `bing_rss` fallback), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `annas` (Anna's Archive configurable mirrors), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
 
 Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
 
 ### 2. Firecrawl-style scraping, crawling, unstructured ingestion, and escalation
 
-`lss scrape`, `lss crawl`, `lss map`, and `lss ingest` convert HTML, PDFs, EPUBs, DOCX/PPTX/ODT office documents, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities (URLs, DOIs, arXiv IDs, ISBNs, emails, dates, dollar amounts), structured Amazon/JSON-LD product fields, and BM25 query-ranked token-budgeted agent chunks.
+`lss scrape`, `lss crawl`, `lss map`, and `lss ingest` convert HTML, PDFs (text-layer via Poppler/Rust + scanned image-only PDFs via `pdftoppm` + `tesseract` OCR), standalone document images (PNG/JPG/WEBP OCR), EPUBs, DOCX/PPTX/ODT office documents, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities (URLs, DOIs, arXiv IDs, ISBNs, emails, dates, dollar amounts), structured Amazon/JSON-LD product fields, and BM25 query-ranked token-budgeted agent chunks.
 
 - Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy. Remote PDFs, EPUBs, DOCX, CSVs, and RSS feeds automatically route through the unstructured ingestion engine (`rust_ingest_*`).
 - Tier 2: Optional Browserless CDP (`LSS_BROWSERLESS_URL`) or Local Studio Use (`local-studio-browser`) escalation for JS-only SPAs.
@@ -132,10 +132,11 @@ The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 12 stdio
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 
-## Checks
+## Checks and benchmarks
 
 ```bash
 ./check.sh
+./scripts/eval.sh
 ```
 
 `./check.sh` runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --bin lss`, and `packages/mcp` `npm run typecheck && npm test`.

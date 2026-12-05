@@ -6,7 +6,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 9-tool MCP server for Local Studio Search.
+ * Lean, composable 12-tool MCP server for Local Studio Search.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
@@ -20,14 +20,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "search",
-    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, Anna's Archive), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports hidden-gem boosting and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, Anna's Archive), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports hidden-gem boosting and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Search query string"),
       sources: z
         .array(z.string())
         .optional()
         .describe(
-          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, annas, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, annas, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -258,7 +258,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "ingest",
-    "Turn any unstructured file or URL (PDF, EPUB, DOCX, PPTX, ODT, CSV/TSV, XML/RSS, JSON/JSONL, HTML, logs, leaked cables) into malware-scanned, entity-extracted, heading-structured Markdown and BM25 query-ranked token-budgeted agent chunks.",
+    "Turn any unstructured file or URL (PDF including scanned OCR, PNG/JPG/WEBP OCR, EPUB, DOCX, PPTX, ODT, CSV/TSV, XML/RSS, JSON/JSONL, HTML, logs, leaked cables) into malware-scanned, entity-extracted, heading-structured Markdown and BM25 query-ranked token-budgeted agent chunks.",
     {
       target: z.string().min(1).describe("Local file path or remote HTTP/HTTPS URL"),
       query: z
@@ -298,7 +298,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "doctor",
-    "Check local availability of yt-dlp, ffmpeg, Liquid d1-Omni-2B llama-server, SearXNG, Browserless/Local Studio Use, proxy pool, X accounts, and Debrid keys.",
+    "Check local availability of yt-dlp, ffmpeg, pdftotext, tesseract OCR, Liquid d1-Omni-2B llama-server, SearXNG, Browserless/Local Studio Use, proxy pool, X accounts, Tor, and Debrid keys.",
     {},
     async () => {
       const report = await client.doctor();

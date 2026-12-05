@@ -99,6 +99,13 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                 if cfg.search.brave_api_key.is_some() {
                     out.push("brave".to_string());
                 }
+                if cfg.search.exa_api_key.is_some() {
+                    out.push("exa".to_string());
+                }
+                if cfg.search.tavily_api_key.is_some() {
+                    out.push("tavily".to_string());
+                }
+                out.push("marginalia".to_string());
             }
             "web" => {
                 out.extend(["ddg", "wikipedia", "hn"].into_iter().map(String::from));
@@ -107,6 +114,12 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                 }
                 if cfg.search.brave_api_key.is_some() {
                     out.push("brave".to_string());
+                }
+                if cfg.search.exa_api_key.is_some() {
+                    out.push("exa".to_string());
+                }
+                if cfg.search.tavily_api_key.is_some() {
+                    out.push("tavily".to_string());
                 }
             }
             "archives" | "leaks" => {
@@ -154,6 +167,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
             "gems" | "hidden-gems" => {
                 out.extend(
                     [
+                        "marginalia",
                         "hn",
                         "reddit",
                         "github",
@@ -268,6 +282,27 @@ pub async fn meta_search(
                             })
                         }
                     }
+                    "exa" => {
+                        if let Some(key) = cfg_clone.search.exa_api_key.as_deref() {
+                            web::search_exa(&c, key, &q, per_source).await
+                        } else {
+                            Err(crate::error::LssError::MissingCredential {
+                                provider: "exa".to_string(),
+                                env_var: "LSS_EXA_API_KEY".to_string(),
+                            })
+                        }
+                    }
+                    "tavily" => {
+                        if let Some(key) = cfg_clone.search.tavily_api_key.as_deref() {
+                            web::search_tavily(&c, key, &q, per_source).await
+                        } else {
+                            Err(crate::error::LssError::MissingCredential {
+                                provider: "tavily".to_string(),
+                                env_var: "LSS_TAVILY_API_KEY".to_string(),
+                            })
+                        }
+                    }
+                    "marginalia" => web::search_marginalia(&c, &q, per_source).await,
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
                     "reddit" => web::search_reddit(&c, &q, per_source).await,
@@ -646,6 +681,7 @@ fn hidden_gem_multiplier(hit: &SearchHit) -> f64 {
         | "primary_document"
         | "primary_archive"
         | "legal_primary"
+        | "indie_gem"
         | "paper"
         | "open_textbook"
         | "ebook_public_domain"

@@ -43,7 +43,32 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         }),
     });
 
-    // 3. Liquid AI d1-Omni-2B (/v1/systemone)
+    // 3. PDF & OCR ingestion tools (pdftotext, tesseract)
+    let (pdf_ok, pdf_detail) = probe_binary("pdftotext", &["-v"]).await;
+    checks.push(CheckItem {
+        name: "pdftotext".to_string(),
+        ok: pdf_ok,
+        detail: if pdf_ok {
+            pdf_detail
+        } else {
+            "not found (pure-Rust FlateDecode PDF fallback active)".to_string()
+        },
+        hint: (!pdf_ok).then(|| {
+            "Optional: install poppler-utils for full CID/layout PDF extraction".to_string()
+        }),
+    });
+
+    let (ocr_ok, ocr_detail) = probe_binary("tesseract", &["--version"]).await;
+    checks.push(CheckItem {
+        name: "tesseract_ocr".to_string(),
+        ok: ocr_ok,
+        detail: ocr_detail,
+        hint: (!ocr_ok).then(|| {
+            "Optional: install tesseract + pdftoppm for image & scanned-PDF OCR".to_string()
+        }),
+    });
+
+    // 4. Liquid AI d1-Omni-2B (/v1/systemone)
     let liquid_ok = liquid::check_health(&cfg.liquid).await;
     checks.push(CheckItem {
         name: "liquid_d1".to_string(),
@@ -173,12 +198,14 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
 async fn probe_binary(bin: &str, args: &[&str]) -> (bool, String) {
     match Command::new(bin).args(args).output().await {
         Ok(out) if out.status.success() => {
-            let first = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("installed")
-                .trim()
-                .to_string();
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            let stderr_str = String::from_utf8_lossy(&out.stderr);
+            let raw = if stdout_str.trim().is_empty() {
+                stderr_str.as_ref()
+            } else {
+                stdout_str.as_ref()
+            };
+            let first = raw.lines().next().unwrap_or("installed").trim().to_string();
             (true, first)
         }
         Ok(out) => (false, format!("exited with status {}", out.status)),

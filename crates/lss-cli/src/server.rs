@@ -161,6 +161,10 @@ struct ResearchBody {
     #[serde(default)]
     use_proxy: bool,
     #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+    #[serde(default)]
     use_browser: bool,
 }
 
@@ -187,8 +191,8 @@ async fn api_research(
         hidden_gems: body.hidden_gems,
         rerank_with_liquid: body.rerank,
         use_proxy: body.use_proxy,
-        private_mode: false,
-        use_tor: false,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
         use_browser: body.use_browser,
         max_markdown_chars: 16_000,
     };
@@ -207,6 +211,10 @@ struct ScrapeBody {
     fallback_archive: bool,
     #[serde(default)]
     use_proxy: bool,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
     #[serde(default = "default_md_chars")]
     max_markdown_chars: usize,
 }
@@ -223,8 +231,8 @@ async fn api_scrape(
         use_browser: body.use_browser,
         fallback_archive: body.fallback_archive,
         use_proxy: body.use_proxy,
-        private_mode: false,
-        use_tor: false,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
         max_markdown_chars: body.max_markdown_chars,
     };
     scrape_url(&body.url, &st.cfg, Some(&st.proxies), &opts)

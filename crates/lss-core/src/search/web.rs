@@ -559,6 +559,190 @@ pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result
     Ok(hits)
 }
 
+/// Marginalia Search public API — independent non-commercial web index built for hidden gems.
+pub async fn search_marginalia(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://api.marginalia-search.com/public/search/{}?count={}",
+        urlencoding_component(query),
+        limit.clamp(1, 20)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "local-studio-search/0.1 (research cli)")
+        .timeout(std::time::Duration::from_millis(2500))
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "marginalia".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "marginalia".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "marginalia".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val.get("results").and_then(|r| r.as_array()) {
+        for item in arr.iter().take(limit) {
+            let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(u);
+            let desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: u.to_string(),
+                snippet: sanitize_external_text(desc, 500),
+                source: "marginalia".to_string(),
+                category: "indie_gem".to_string(),
+                published_at: None,
+                author: None,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Optional BYOK Exa Search API connector (`LSS_EXA_API_KEY`).
+pub async fn search_exa(
+    client: &Client,
+    api_key: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let resp = client
+        .post("https://api.exa.ai/search")
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "query": query,
+            "numResults": limit.clamp(1, 20),
+            "contents": { "highlights": true }
+        }))
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "exa".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "exa".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "exa".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(limit) {
+            let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(u);
+            let snippet = item
+                .get("highlights")
+                .and_then(|h| h.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("text").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: u.to_string(),
+                snippet: sanitize_external_text(snippet, 500),
+                source: "exa".to_string(),
+                category: "web".to_string(),
+                published_at: item
+                    .get("publishedDate")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                author: item
+                    .get("author")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Optional BYOK Tavily Search API connector (`LSS_TAVILY_API_KEY`).
+pub async fn search_tavily(
+    client: &Client,
+    api_key: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let resp = client
+        .post("https://api.tavily.com/search")
+        .json(&serde_json::json!({
+            "api_key": api_key,
+            "query": query,
+            "max_results": limit.clamp(1, 20),
+            "search_depth": "basic"
+        }))
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "tavily".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "tavily".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "tavily".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(limit) {
+            let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(u);
+            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: u.to_string(),
+                snippet: sanitize_external_text(content, 500),
+                source: "tavily".to_string(),
+                category: "web".to_string(),
+                published_at: None,
+                author: None,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
 pub fn strip_simple_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut inside = false;
