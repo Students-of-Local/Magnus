@@ -10,6 +10,7 @@ use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
 use lss_core::error::{LssError, Result};
 use lss_core::http::{build_client_with_privacy, resolve_transport};
+use lss_core::ingest::{self, IngestOptions};
 use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
@@ -208,6 +209,26 @@ enum Commands {
         audio_only: bool,
         #[arg(long)]
         provider: Option<String>,
+    },
+
+    /// Turn any unstructured file or URL (PDF, EPUB, DOCX, PPTX, ODT, CSV/TSV, XML/RSS, JSON/JSONL, HTML, logs, cables) into scanned, entity-extracted, BM25-ranked agent-ready Markdown and chunks
+    Ingest {
+        /// Local file path or HTTP/HTTPS URL
+        target: String,
+        /// Optional query to BM25-rank and return the top relevant chunks
+        #[arg(long, short)]
+        query: Option<String>,
+        /// Target token size per chunk (default 400)
+        #[arg(long, default_value_t = 400)]
+        chunk_tokens: usize,
+        /// Maximum chunks returned (default 12)
+        #[arg(long, default_value_t = 12)]
+        top_chunks: usize,
+        /// Maximum characters in top-level markdown preview (default 24000)
+        #[arg(long, default_value_t = 24000)]
+        max_chars: usize,
+        #[arg(long)]
+        proxy: bool,
     },
 
     /// Ultrafast Rust ClamAV-compatible malware, exploit, zip-bomb, and AI prompt-injection scanner (SIMD Aho-Corasick + SHA-256)
@@ -1104,6 +1125,58 @@ async fn run(cli: Cli) -> Result<()> {
                         .map(|s| if s.clean { "CLEAN" } else { "WARNINGS" })
                         .unwrap_or("skipped")
                 );
+            }
+        }
+
+        Commands::Ingest {
+            target,
+            query,
+            chunk_tokens,
+            top_chunks,
+            max_chars,
+            proxy,
+        } => {
+            let opts = IngestOptions {
+                query,
+                chunk_tokens,
+                top_chunks,
+                max_markdown_chars: max_chars,
+                private_mode: global_private,
+                use_tor: global_tor,
+                use_proxy: proxy,
+            };
+            let res = ingest::ingest_target(&target, &cfg, Some(&proxies), &opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let mut body = format!(
+                    "# {} ({})\nChars: {} (~{} tokens) | Chunks: {}/{} | Scan: {} | {}ms\n\n",
+                    res.title,
+                    res.format,
+                    res.total_chars,
+                    res.approx_total_tokens,
+                    res.chunks.len(),
+                    res.total_chunks,
+                    if res.scan.clean { "CLEAN" } else { "WARNINGS" },
+                    res.elapsed_ms
+                );
+                if res.query_ranked {
+                    for c in &res.chunks {
+                        body.push_str(&format!(
+                            "## Chunk {} (score {:.3}{})\n{}\n\n",
+                            c.index,
+                            c.score,
+                            c.heading
+                                .as_deref()
+                                .map(|h| format!(" | {h}"))
+                                .unwrap_or_default(),
+                            c.text
+                        ));
+                    }
+                } else {
+                    body.push_str(&res.markdown);
+                }
+                println!("{}", wrap_untrusted_content(&res.source, &body));
             }
         }
 

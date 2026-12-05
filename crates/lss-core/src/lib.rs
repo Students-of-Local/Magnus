@@ -5,6 +5,7 @@ pub mod debrid;
 pub mod download;
 pub mod error;
 pub mod http;
+pub mod ingest;
 pub mod liquid;
 pub mod media;
 pub mod proxy;

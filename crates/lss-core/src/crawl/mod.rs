@@ -183,6 +183,53 @@ pub async fn scrape_url(
         }
     };
 
+    // Automatically structure remote PDFs, EPUBs, DOCX/PPTX/ODT, CSV/TSV, and RSS feeds via `ingest`.
+    if fetched.status < 400
+        && crate::ingest::is_rich_unstructured_format(
+            &fetched.bytes,
+            &fetched.final_url,
+            Some(&fetched.content_type),
+        )
+    {
+        let ingested = crate::ingest::ingest_bytes(
+            &fetched.bytes,
+            &fetched.final_url,
+            Some(&fetched.content_type),
+            &crate::ingest::IngestOptions {
+                max_markdown_chars: opts.max_markdown_chars,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let warnings: Vec<String> = ingested
+            .scan
+            .findings
+            .iter()
+            .map(|f| format!("{}: {}", f.rule, f.detail))
+            .collect();
+        return Ok(ScrapeResult {
+            safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+            url: validated.to_string(),
+            final_url: fetched.final_url,
+            status: fetched.status,
+            content_type: fetched.content_type,
+            title: ingested.title,
+            description: ingested.author,
+            markdown: ingested.markdown,
+            links: ingested.entities.urls,
+            media: Vec::new(),
+            json_ld: Vec::new(),
+            product: None,
+            fetch_tier: format!("rust_ingest_{}", ingested.format),
+            used_browser_fallback: false,
+            used_archive_fallback: false,
+            js_heavy_detected: false,
+            injection_warnings: warnings,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            untrusted_source: true,
+        });
+    }
+
     let text = String::from_utf8_lossy(&fetched.bytes).into_owned();
     let is_markdown_or_plain = fetched.content_type.contains("text/markdown")
         || fetched.content_type.contains("text/plain")

@@ -561,3 +561,64 @@ async fn private_search_fails_closed_blocks_onion_dns_leaks_and_download_quarant
     assert!(dl_err.to_string().contains("quarantined and deleted"));
     assert!(!tmp.path().join("eicar.bin").exists());
 }
+
+#[tokio::test]
+async fn scrape_auto_ingests_remote_csv_and_rss_into_clean_agent_markdown() {
+    let app = Router::new()
+        .route(
+            "/prices.csv",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/csv")],
+                    "item,price,url\nHeadphones,$199.00,https://example.com/hp\nCable,$9.99,https://example.com/c\n",
+                )
+            }),
+        )
+        .route(
+            "/feed.xml",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    "<rss><channel><title>Tech Feed</title><item><title>Rust 2026</title><link>https://example.org/rust</link><description>Fast and safe.</description></item></channel></rss>",
+                )
+            }),
+        );
+
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+
+    let csv_page = scrape_url(
+        &format!("http://{addr}/prices.csv"),
+        &cfg,
+        None,
+        &ScrapeOptions {
+            fallback_archive: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(csv_page.fetch_tier, "rust_ingest_csv");
+    assert!(csv_page.markdown.contains("| item | price | url |"));
+    assert!(
+        csv_page
+            .links
+            .contains(&"https://example.com/hp".to_string())
+    );
+
+    let rss_page = scrape_url(
+        &format!("http://{addr}/feed.xml"),
+        &cfg,
+        None,
+        &ScrapeOptions {
+            fallback_archive: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rss_page.fetch_tier, "rust_ingest_rss");
+    assert_eq!(rss_page.title, "Tech Feed");
+    assert!(rss_page.markdown.contains("## Rust 2026"));
+}

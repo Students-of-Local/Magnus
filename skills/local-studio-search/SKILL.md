@@ -56,9 +56,11 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss archive librivox "odyssey" --json
    lss archive wikileaks "cable topic" --json
    ```
-3. **Scrape & crawl** (Firecrawl-style clean Markdown + structured Amazon/JSON-LD extraction + automatic Wayback recovery + optional Browserless/Local Studio Use escalation):
+3. **Scrape, crawl & unstructured ingestion** (Firecrawl-style clean Markdown + structured Amazon/JSON-LD + PDF/EPUB/DOCX/CSV/RSS/messy-text ingestion with BM25 top-chunk retrieval & entity extraction):
    ```bash
    lss scrape "https://example.com/article" --json
+   lss ingest "https://arxiv.org/pdf/1706.03762" --query "multi-head attention" --top-chunks 4 --json
+   lss ingest ./document.epub --query "topic" --top-chunks 5 --json
    lss crawl "https://docs.example.com" --depth 2 --max-pages 15 --json
    lss map "https://docs.example.com" --json
    ```

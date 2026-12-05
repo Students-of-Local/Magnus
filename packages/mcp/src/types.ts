@@ -128,6 +128,35 @@ export interface MediaTranscript {
   elapsed_ms: number;
 }
 
+export interface AgentChunk {
+  index: number;
+  heading?: string;
+  char_start: number;
+  char_end: number;
+  approx_tokens: number;
+  score: number;
+  text: string;
+}
+
+export interface IngestResult {
+  safety_notice: string;
+  source: string;
+  format: string;
+  title: string;
+  author?: string;
+  total_chars: number;
+  approx_total_tokens: number;
+  total_chunks: number;
+  query_ranked: boolean;
+  elapsed_ms: number;
+  markdown: string;
+  chunks: AgentChunk[];
+  entities: Record<string, string[]>;
+  metadata?: Record<string, unknown>;
+  scan: ScanReport;
+  untrusted_source: boolean;
+}
+
 export interface ThreatFinding {
   rule: string;
   category: string;

@@ -42,6 +42,7 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/media/search", post(api_media_search))
         .route("/v1/media/transcript", post(api_media_transcript))
         .route("/v1/decide", post(api_decide))
+        .route("/v1/ingest", post(api_ingest))
         .route("/v1/scan", post(api_scan))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
         .with_state(state);
@@ -364,6 +365,51 @@ async fn api_decide(
     Json(body): Json<DecisionRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     liquid::decide(&body, &st.cfg.liquid)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct IngestBody {
+    target: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default = "default_chunk_tokens")]
+    chunk_tokens: usize,
+    #[serde(default = "default_top_chunks")]
+    top_chunks: usize,
+    #[serde(default = "default_md_chars")]
+    max_markdown_chars: usize,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+    #[serde(default)]
+    use_proxy: bool,
+}
+
+fn default_chunk_tokens() -> usize {
+    400
+}
+fn default_top_chunks() -> usize {
+    12
+}
+
+async fn api_ingest(
+    State(st): State<AppState>,
+    Json(body): Json<IngestBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let opts = lss_core::ingest::IngestOptions {
+        query: body.query,
+        chunk_tokens: body.chunk_tokens,
+        top_chunks: body.top_chunks,
+        max_markdown_chars: body.max_markdown_chars,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
+        use_proxy: body.use_proxy,
+    };
+    lss_core::ingest::ingest_target(&body.target, &st.cfg, Some(&st.proxies), &opts)
         .await
         .map(|r| Json(json!(r)))
         .map_err(err_resp)

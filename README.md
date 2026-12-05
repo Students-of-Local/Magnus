@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 8.4 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 8.6 MB (`lto = "fat"`) and starts in milliseconds with zero runtime dependencies.
 
 ## Quick start
 
@@ -57,17 +57,21 @@ Supported sources (25 total): `ddg` (with automatic zero-key `bing_rss` fallback
 
 Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
 
-### 2. Firecrawl-style scraping, crawling, and escalation
+### 2. Firecrawl-style scraping, crawling, unstructured ingestion, and escalation
 
-`lss scrape`, `lss crawl`, and `lss map` convert HTML into clean Markdown, links, media embeds, JSON-LD, and structured Amazon/e-commerce product fields (`asin`, `price`, `rating`, `review_count`, `availability`, `brand`, `bullets`).
+`lss scrape`, `lss crawl`, `lss map`, and `lss ingest` convert HTML, PDFs, EPUBs, DOCX/PPTX/ODT office documents, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities (URLs, DOIs, arXiv IDs, ISBNs, emails, dates, dollar amounts), structured Amazon/JSON-LD product fields, and BM25 query-ranked token-budgeted agent chunks.
 
-- Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy.
+- Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy. Remote PDFs, EPUBs, DOCX, CSVs, and RSS feeds automatically route through the unstructured ingestion engine (`rust_ingest_*`).
 - Tier 2: Optional Browserless CDP (`LSS_BROWSERLESS_URL`) or Local Studio Use (`local-studio-browser`) escalation for JS-only SPAs.
 - Tier 3: Automatic Wayback Machine CDX snapshot recovery for unreachable, 403, or deleted pages (`--no-archive` disables it).
 - Anti-bot challenge pages fail closed with `challenge_blocked`; `lss` does not attempt to bypass CAPTCHAs.
+- Measured live: ingesting, scanning, chunking (1,146 chunks), and BM25-ranking the full 1.23 MB Project Gutenberg EPUB of *Moby Dick* finishes in **90 ms**; ingesting and BM25-ranking the arXiv PDF `1706.03762` finishes in **122 ms**.
 
 ```bash
 lss scrape "https://www.amazon.com/dp/B088NRLMPV" --json
+# Auto-ingests remote PDFs/EPUBs directly or query-ranks chunks for agents
+lss ingest "https://arxiv.org/pdf/1706.03762" --query "multi-head attention" --top-chunks 4 --json
+lss ingest "https://www.gutenberg.org/ebooks/2701.epub3.images" --query "Call me Ishmael" --top-chunks 3 --json
 # Parallel batch scrape over shared HTTP/2 connection pool
 lss scrape "https://example.com" "https://arxiv.org/abs/1706.03762" --json
 lss crawl "https://docs.rs/tokio" --depth 2 --max-pages 15 --include "/tokio" --json
@@ -124,7 +128,7 @@ Start the loopback HTTP API (`127.0.0.1:8787` by default):
 lss serve --bind 127.0.0.1:8787
 ```
 
-The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 11 stdio MCP tools: `search`, `research`, `scrape`, `crawl`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
+The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 12 stdio MCP tools: `search`, `research`, `scrape`, `crawl`, `ingest`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 

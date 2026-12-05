@@ -10,6 +10,7 @@ description = "Ultralightweight Rust search, crawl, archive, X, media, proxy, de
 aho-corasick = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
 futures = "0.3"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "socks", "rustls-tls", "charset", "http2"] }

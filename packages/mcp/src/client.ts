@@ -10,6 +10,7 @@ import type {
   DecisionResponse,
   DoctorReport,
   DownloadResult,
+  IngestResult,
   MapResponse,
   MediaItem,
   MediaTranscript,
@@ -398,6 +399,46 @@ export class LssClient {
     if (params.audioOnly) args.push("--audio-only");
     if (params.provider) args.push("--provider", params.provider);
     return this.execJson<DownloadResult>(args);
+  }
+
+  async ingest(params: {
+    target: string;
+    query?: string;
+    chunkTokens?: number;
+    topChunks?: number;
+    maxChars?: number;
+    privateMode?: boolean;
+    tor?: boolean;
+    useProxy?: boolean;
+  }): Promise<IngestResult> {
+    if (this.serverUrl) {
+      return this.postHttp<IngestResult>("/v1/ingest", {
+        target: params.target,
+        query: params.query,
+        chunk_tokens: params.chunkTokens ?? 400,
+        top_chunks: params.topChunks ?? 12,
+        max_markdown_chars: params.maxChars ?? 24_000,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
+        use_proxy: params.useProxy ?? false,
+      });
+    }
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push(
+      "ingest",
+      params.target,
+      "--chunk-tokens",
+      String(params.chunkTokens ?? 400),
+      "--top-chunks",
+      String(params.topChunks ?? 12),
+      "--max-chars",
+      String(params.maxChars ?? 24_000),
+    );
+    if (params.query) args.push("--query", params.query);
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<IngestResult>(args);
   }
 
   async scan(params: {

@@ -257,6 +257,30 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
   );
 
   server.tool(
+    "ingest",
+    "Turn any unstructured file or URL (PDF, EPUB, DOCX, PPTX, ODT, CSV/TSV, XML/RSS, JSON/JSONL, HTML, logs, leaked cables) into malware-scanned, entity-extracted, heading-structured Markdown and BM25 query-ranked token-budgeted agent chunks.",
+    {
+      target: z.string().min(1).describe("Local file path or remote HTTP/HTTPS URL"),
+      query: z
+        .string()
+        .optional()
+        .describe("Optional query to BM25-rank chunks so only the highest-signal passages are returned"),
+      chunkTokens: z.number().int().min(100).max(4000).optional().describe("Target tokens per chunk (default 400)"),
+      topChunks: z.number().int().min(1).max(64).optional().describe("Max chunks returned (default 12)"),
+      maxChars: z.number().int().min(500).max(120000).optional().describe("Max markdown preview chars (default 24000)"),
+      privateMode: z.boolean().optional().describe("Require Tor or verified proxy for remote URLs"),
+      tor: z.boolean().optional().describe("Fetch remote URL over Tor SOCKS5h"),
+      useProxy: z.boolean().optional().describe("Fetch remote URL via proxy pool"),
+    },
+    async (args) => {
+      const res = await client.ingest(args);
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`ingest:${args.target}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
     "scan",
     "Ultrafast Rust ClamAV-compatible scanner (SIMD Aho-Corasick + hardware SHA-256 + magic-byte masquerade + ZIP-bomb + entropy + prompt-injection detection) over local files, directories, or raw text.",
     {

@@ -125,6 +125,7 @@ test("MCP server over stdio exposes all 9 tools and wraps external scrape output
       "decide",
       "doctor",
       "download",
+      "ingest",
       "media_find",
       "research",
       "scan",
