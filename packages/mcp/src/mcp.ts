@@ -20,14 +20,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "search",
-    "Parallel meta-search across web (DuckDuckGo, SearXNG, Brave), community (Hacker News, Reddit, GitHub), primary archives (WikiLeaks, Internet Archive, Wayback, arXiv, DocumentCloud, CourtListener), Amazon products, X, and media. Supports hidden-gem boosting and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, Anna's Archive), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports hidden-gem boosting and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Search query string"),
       sources: z
         .array(z.string())
         .optional()
         .describe(
-          "Source list or presets: web, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media",
+          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, annas, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -135,11 +135,18 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "media_find",
-    "Search or inspect videos, audio, podcasts, and streams across 1000+ platforms via yt-dlp (YouTube, SoundCloud, Rumble, Odysee, X, Vimeo, Internet Archive).",
+    "Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
-      mode: z.enum(["search", "info"]).optional().describe("'search' finds videos/audio; 'info' inspects formats & subtitles of a URL"),
-      platform: z.string().optional().describe("Search prefix: ytsearch (default), scsearch, ytsearchdate"),
+      mode: z
+        .enum(["search", "info", "transcript"])
+        .optional()
+        .describe("'search' finds videos/audio; 'info' inspects streams/chapters/subtitles; 'transcript' extracts clean spoken text via yt-dlp subtitles"),
+      platform: z
+        .string()
+        .optional()
+        .describe("Search platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts"),
+      lang: z.string().optional().describe("Subtitle language code for mode='transcript' (default 'en')"),
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
@@ -149,9 +156,36 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
           content: [{ type: "text", text: wrapUntrustedPayload(`media_info:${args.queryOrUrl}`, info) }],
         };
       }
+      if (args.mode === "transcript") {
+        const tr = await client.mediaTranscript(args.queryOrUrl, args.lang ?? "en");
+        return {
+          content: [{ type: "text", text: wrapUntrustedPayload(`media_transcript:${args.queryOrUrl}`, tr) }],
+        };
+      }
       const res = await client.mediaSearch(args.queryOrUrl, args.platform ?? "ytsearch", args.limit ?? 8);
       return {
         content: [{ type: "text", text: wrapUntrustedPayload(`media_search:${args.queryOrUrl}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "download",
+    "Privacy-first downloader: routes through configured BYOK Debrid first (server-side), otherwise Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe), otherwise a verified proxy from the proxy pool, failing closed unless direct=true is explicitly passed.",
+    {
+      urlOrMagnet: z.string().min(1).describe("Direct file URL (EPUB/PDF/ZIP), video URL, or magnet URI"),
+      outDir: z.string().optional().describe("Destination directory (default '.')"),
+      filename: z.string().optional().describe("Optional sandboxed relative filename (no '..')"),
+      tor: z.boolean().optional().describe("Force Tor SOCKS5h even if Debrid is configured"),
+      direct: z.boolean().optional().describe("Explicitly opt out of privacy routing if no Debrid/Tor/proxy is available"),
+      media: z.boolean().optional().describe("Use yt-dlp for video/audio platforms"),
+      audioOnly: z.boolean().optional().describe("Extract WAV audio only when using yt-dlp"),
+      provider: z.enum(["real-debrid", "torbox", "alldebrid", "premiumize"]).optional(),
+    },
+    async (args) => {
+      const res = await client.download(args);
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };
     },
   );

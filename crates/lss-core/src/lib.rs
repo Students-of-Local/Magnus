@@ -1,6 +1,7 @@
 pub mod config;
 pub mod crawl;
 pub mod debrid;
+pub mod download;
 pub mod error;
 pub mod http;
 pub mod liquid;

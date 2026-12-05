@@ -40,6 +40,7 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/map", post(api_map))
         .route("/v1/x/search", post(api_x_search))
         .route("/v1/media/search", post(api_media_search))
+        .route("/v1/media/transcript", post(api_media_transcript))
         .route("/v1/decide", post(api_decide))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
         .with_state(state);
@@ -306,9 +307,35 @@ async fn api_media_search(
     State(st): State<AppState>,
     Json(body): Json<MediaSearchBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    media::search_media_platform(&body.query, &body.platform, body.limit, &st.cfg.media)
+    media::search_media_platform(&body.query, &body.platform, body.limit, None, &st.cfg.media)
         .await
-        .map(|items| Json(json!({ "safety_notice": lss_core::security::UNTRUSTED_DATA_NOTICE, "items": items })))
+        .map(|items| {
+            Json(json!({
+                "safety_notice": lss_core::security::UNTRUSTED_DATA_NOTICE,
+                "items": items
+            }))
+        })
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct TranscriptBody {
+    url: String,
+    #[serde(default = "default_lang")]
+    lang: String,
+}
+
+fn default_lang() -> String {
+    "en".to_string()
+}
+
+async fn api_media_transcript(
+    State(st): State<AppState>,
+    Json(body): Json<TranscriptBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    media::fetch_transcript(&body.url, &body.lang, None, &st.cfg.media)
+        .await
+        .map(|t| Json(json!(t)))
         .map_err(err_resp)
 }
 

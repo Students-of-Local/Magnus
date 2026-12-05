@@ -366,3 +366,111 @@ async fn searxng_fails_over_from_dead_instance_to_healthy_instance() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].title, "SearXNG Hit for rust");
 }
+
+#[tokio::test]
+async fn privacy_download_fails_closed_by_default_and_streams_safely_when_explicitly_direct() {
+    use lss_core::download::{DownloadOptions, DownloadRoute, download_secure};
+    use lss_core::search::knowledge::search_annas_archive;
+
+    let app = Router::new()
+        .route("/book.epub", get(|| async { "EPUB_BINARY_PAYLOAD_12345" }))
+        .route(
+            "/search",
+            get(|| async {
+                Html(
+                    r#"<html><body>
+                      <a href="/md5/abcdef0123456789abcdef0123456789">
+                        <h3>Operating Systems: Three Easy Pieces</h3>
+                        <div>English [en], pdf, 12MB</div>
+                      </a>
+                    </body></html>"#,
+                )
+            }),
+        );
+
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.proxy.tor_socks_url = "socks5h://127.0.0.1:1".to_string();
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Privacy default (require_privacy = true) MUST refuse to leak direct IP when no Debrid/Tor/proxy exists.
+    let refused = download_secure(
+        &format!("http://{addr}/book.epub"),
+        &DownloadOptions {
+            out_dir: tmp.path().to_path_buf(),
+            filename: Some("book.epub".to_string()),
+            require_privacy: true,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+    )
+    .await;
+    assert!(refused.is_err());
+
+    // 2. Magnet without Debrid MUST fail closed with MissingCredential.
+    let mag = download_secure(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        &DownloadOptions {
+            out_dir: tmp.path().to_path_buf(),
+            require_privacy: true,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+    )
+    .await;
+    assert!(matches!(mag, Err(LssError::MissingCredential { .. })));
+
+    // 3. Explicit direct opt-out downloads cleanly to sandboxed path and rejects path traversal.
+    let traversal = download_secure(
+        &format!("http://{addr}/book.epub"),
+        &DownloadOptions {
+            out_dir: tmp.path().to_path_buf(),
+            filename: Some("../escape.epub".to_string()),
+            require_privacy: false,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+    )
+    .await;
+    assert!(matches!(traversal, Err(LssError::InvalidArgument { .. })));
+
+    let ok = download_secure(
+        &format!("http://{addr}/book.epub"),
+        &DownloadOptions {
+            out_dir: tmp.path().to_path_buf(),
+            filename: Some("book.epub".to_string()),
+            require_privacy: false,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.route, DownloadRoute::Direct);
+    assert_eq!(ok.bytes_written, 25);
+    assert_eq!(
+        tokio::fs::read_to_string(tmp.path().join("book.epub"))
+            .await
+            .unwrap(),
+        "EPUB_BINARY_PAYLOAD_12345"
+    );
+
+    // 4. Anna's Archive mirror parser works against live HTTP mirror.
+    let client = build_client(&cfg.network, None).unwrap();
+    let mirrors = vec![format!("http://{addr}")];
+    let aa = search_annas_archive(&client, &mirrors, "operating systems", 5)
+        .await
+        .unwrap();
+    assert_eq!(aa.len(), 1);
+    assert_eq!(aa[0].title, "Operating Systems: Three Easy Pieces");
+    assert_eq!(
+        aa[0].meta.get("md5").and_then(|v| v.as_str()),
+        Some("abcdef0123456789abcdef0123456789")
+    );
+}

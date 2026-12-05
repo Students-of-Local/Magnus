@@ -1,5 +1,6 @@
 pub mod amazon;
 pub mod archives;
+pub mod knowledge;
 pub mod searxng;
 pub mod web;
 
@@ -59,13 +60,22 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                         "hn",
                         "reddit",
                         "github",
+                        "loc",
                         "archive",
                         "wikileaks",
                         "arxiv",
+                        "openalex",
+                        "pmc",
+                        "gutenberg",
+                        "librivox",
+                        "openlibrary",
+                        "doab",
                         "documentcloud",
                         "amazon",
                         "x",
                         "media",
+                        "rumble",
+                        "odysee",
                     ]
                     .into_iter()
                     .map(String::from),
@@ -90,6 +100,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                 out.extend(
                     [
                         "wikileaks",
+                        "loc",
                         "archive",
                         "documentcloud",
                         "courtlistener",
@@ -99,6 +110,34 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                     .map(String::from),
                 );
             }
+            "books" | "epubs" | "audiobooks" | "textbooks" => {
+                out.extend(
+                    [
+                        "gutenberg",
+                        "openlibrary",
+                        "doab",
+                        "librivox",
+                        "archive",
+                        "annas",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
+            "papers" | "academic" => {
+                out.extend(
+                    ["arxiv", "openalex", "pmc", "doab"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "video" | "streams" => {
+                out.extend(
+                    ["media", "rumble", "twitch", "odysee", "podcasts"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
             "gems" | "hidden-gems" => {
                 out.extend(
                     [
@@ -106,6 +145,8 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                         "reddit",
                         "github",
                         "arxiv",
+                        "openalex",
+                        "loc",
                         "archive",
                         "wikileaks",
                         "documentcloud",
@@ -198,6 +239,28 @@ pub async fn meta_search(
                 "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
                 "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
                 "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
+                "loc" | "library_of_congress" => knowledge::search_loc(&c, &q, per_source).await,
+                "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
+                "pmc" | "europepmc" | "pubmed" => {
+                    knowledge::search_europepmc(&c, &q, per_source).await
+                }
+                "gutenberg" | "epub" => knowledge::search_gutenberg(&c, &q, per_source).await,
+                "librivox" | "audiobook" => knowledge::search_librivox(&c, &q, per_source).await,
+                "openlibrary" => knowledge::search_openlibrary(&c, &q, per_source).await,
+                "doab" | "open_textbooks" => knowledge::search_doab(&c, &q, per_source).await,
+                "annas" | "annas_archive" => {
+                    knowledge::search_annas_archive(
+                        &c,
+                        &cfg_clone.search.annas_archive_mirrors,
+                        &q,
+                        per_source,
+                    )
+                    .await
+                }
+                "rumble" => media::search_rumble(&c, &q, per_source).await,
+                "twitch" => media::search_twitch(&c, &q, per_source).await,
+                "odysee" => media::search_odysee(&c, &q, per_source).await,
+                "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
                 "amazon" => amazon::search_amazon(&c, &q, per_source, "www.amazon.com").await,
                 "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
                     .await
@@ -412,9 +475,17 @@ fn hidden_gem_multiplier(hit: &SearchHit) -> f64 {
     let url_low = hit.url.to_ascii_lowercase();
     let title_low = hit.title.to_ascii_lowercase();
 
-    // Boost primary sources, archives, academic papers, repos, leaks, legal filings, PDFs.
+    // Boost primary sources, archives, academic papers, open textbooks, public domain, repos, leaks, legal filings, PDFs.
     let mut mult = match hit.category.as_str() {
-        "leaks_archive" | "primary_document" | "legal_primary" | "paper" | "code" => 1.35,
+        "leaks_archive"
+        | "primary_document"
+        | "primary_archive"
+        | "legal_primary"
+        | "paper"
+        | "open_textbook"
+        | "ebook_public_domain"
+        | "audiobook_public_domain"
+        | "code" => 1.35,
         "community" => 1.20,
         c if c.starts_with("archive") => 1.25,
         _ => 1.0,

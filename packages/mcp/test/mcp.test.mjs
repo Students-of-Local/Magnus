@@ -124,6 +124,7 @@ test("MCP server over stdio exposes all 9 tools and wraps external scrape output
       "debrid_resolve",
       "decide",
       "doctor",
+      "download",
       "media_find",
       "research",
       "scrape",
@@ -136,6 +137,7 @@ test("MCP server over stdio exposes all 9 tools and wraps external scrape output
     const docJson = JSON.parse(docText);
     assert.ok(Array.isArray(docJson.checks));
     assert.ok(docJson.checks.some((c) => c.name === "liquid_d1"));
+    assert.ok(docJson.checks.some((c) => c.name === "tor_socks5"));
 
     const scrapeRes = await mcp.callTool({
       name: "scrape",

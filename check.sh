@@ -17,6 +17,6 @@ echo "==> Build lss binary"
 cargo build --bin lss
 
 echo "==> TypeScript MCP typecheck, build & integration tests"
-(cd packages/mcp && npm run typecheck && npm test)
+(cd packages/mcp && LSS_BIN="$ROOT_DIR/target/debug/lss" npm run typecheck && LSS_BIN="$ROOT_DIR/target/debug/lss" npm test)
 
 echo "All Local Studio Search checks passed."

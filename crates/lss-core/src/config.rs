@@ -74,6 +74,8 @@ pub struct SearchConfig {
     pub searxng_urls: Vec<String>,
     #[serde(default)]
     pub brave_api_key: Option<String>,
+    #[serde(default = "default_annas_archive_mirrors")]
+    pub annas_archive_mirrors: Vec<String>,
     #[serde(default = "default_search_limit")]
     pub default_limit: usize,
     #[serde(default = "default_sources")]
@@ -85,6 +87,7 @@ impl Default for SearchConfig {
         Self {
             searxng_urls: Vec::new(),
             brave_api_key: None,
+            annas_archive_mirrors: default_annas_archive_mirrors(),
             default_limit: default_search_limit(),
             default_sources: default_sources(),
         }
@@ -137,6 +140,8 @@ pub struct ProxyConfig {
     pub static_proxies: Vec<String>,
     #[serde(default)]
     pub enable_free_proxies: bool,
+    #[serde(default = "default_tor_socks_url")]
+    pub tor_socks_url: String,
     #[serde(default = "default_free_proxy_sources")]
     pub free_proxy_sources: Vec<String>,
     #[serde(default = "default_proxy_check_url")]
@@ -154,6 +159,7 @@ impl Default for ProxyConfig {
         Self {
             static_proxies: Vec::new(),
             enable_free_proxies: false,
+            tor_socks_url: default_tor_socks_url(),
             free_proxy_sources: default_free_proxy_sources(),
             check_url: default_proxy_check_url(),
             check_timeout_ms: default_proxy_check_timeout_ms(),
@@ -299,6 +305,16 @@ fn default_liquid_timeout_secs() -> u64 {
 fn default_max_media_bytes() -> usize {
     12 * 1024 * 1024
 }
+fn default_annas_archive_mirrors() -> Vec<String> {
+    vec![
+        "https://annas-archive.li".to_string(),
+        "https://annas-archive.se".to_string(),
+        "https://annas-archive.org".to_string(),
+    ]
+}
+fn default_tor_socks_url() -> String {
+    "socks5h://127.0.0.1:9050".to_string()
+}
 fn default_free_proxy_sources() -> Vec<String> {
     vec![
         "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=elite,anonymous".to_string(),
@@ -430,6 +446,22 @@ impl Config {
                 .collect();
             if !list.is_empty() {
                 self.proxy.static_proxies.extend(list);
+            }
+        }
+        if let Ok(v) = std::env::var("LSS_TOR_SOCKS_URL")
+            && !v.is_empty()
+        {
+            self.proxy.tor_socks_url = v;
+        }
+        if let Ok(v) = std::env::var("LSS_ANNAS_MIRRORS") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                self.search.annas_archive_mirrors = list;
             }
         }
         if let Ok(v) = std::env::var("LSS_FREE_PROXIES") {

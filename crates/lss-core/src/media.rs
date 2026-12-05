@@ -1,24 +1,29 @@
+use reqwest::Client;
+use scraper::{Html, Selector};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::config::MediaConfig;
+use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
-use crate::security::{safe_child_path, sanitize_external_text};
-use crate::types::{MediaItem, MediaStream};
+use crate::search::web::search_ddg;
+use crate::security::{UNTRUSTED_DATA_NOTICE, safe_child_path, sanitize_external_text};
+use crate::types::{MediaChapter, MediaItem, MediaStream, MediaTranscript, SearchHit};
 
 /// Search video/audio platforms via `yt-dlp` (YouTube, SoundCloud, Rumble, Odysee, Vimeo, etc.).
-/// Pass `platform` like `"ytsearch"` (default), `"scsearch"`, or `"ytsearchdate"`.
 pub async fn search_media(query: &str, limit: usize, cfg: &MediaConfig) -> Result<Vec<MediaItem>> {
-    search_media_platform(query, "ytsearch", limit, cfg).await
+    search_media_platform(query, "ytsearch", limit, None, cfg).await
 }
 
 pub async fn search_media_platform(
     query: &str,
     platform_prefix: &str,
     limit: usize,
+    proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<Vec<MediaItem>> {
     let count = limit.clamp(1, 25);
@@ -30,18 +35,20 @@ pub async fn search_media_platform(
     };
     let target = format!("{prefix}{count}:{query}");
 
-    let stdout = run_ytdlp(
-        &cfg.ytdlp_bin,
-        &[
-            "--dump-json",
-            "--flat-playlist",
-            "--no-warnings",
-            "--skip-download",
-            &target,
-        ],
-        cfg.timeout_secs,
-    )
-    .await?;
+    let mut args = vec![
+        "--dump-json".to_string(),
+        "--flat-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--skip-download".to_string(),
+    ];
+    if let Some(p) = proxy {
+        args.push("--proxy".to_string());
+        args.push(p.to_string());
+    }
+    args.push(target);
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
 
     let mut items = Vec::new();
     for line in stdout.lines() {
@@ -58,21 +65,23 @@ pub async fn search_media_platform(
     Ok(items)
 }
 
-/// Inspect any supported video/audio URL (1000+ sites supported by yt-dlp: YouTube, X, Rumble,
-/// Odysee, Vimeo, Twitch, TikTok, Internet Archive, podcasts) without downloading.
-pub async fn inspect_media(url: &str, cfg: &MediaConfig) -> Result<MediaItem> {
-    let stdout = run_ytdlp(
-        &cfg.ytdlp_bin,
-        &[
-            "--dump-single-json",
-            "--no-warnings",
-            "--skip-download",
-            "--no-playlist",
-            url,
-        ],
-        cfg.timeout_secs,
-    )
-    .await?;
+/// Inspect any supported video/audio URL (1,000+ sites via yt-dlp: YouTube, Twitch, Rumble,
+/// Odysee, X, Vimeo, TikTok, Internet Archive, podcasts) including streams, chapters, subtitles, and tags.
+pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) -> Result<MediaItem> {
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        "--no-warnings".to_string(),
+        "--skip-download".to_string(),
+        "--no-playlist".to_string(),
+    ];
+    if let Some(p) = proxy {
+        args.push("--proxy".to_string());
+        args.push(p.to_string());
+    }
+    args.push(url.to_string());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
 
     let val: Value = serde_json::from_str(stdout.trim()).map_err(|e| LssError::Parse {
         source_name: "yt-dlp".to_string(),
@@ -85,12 +94,139 @@ pub async fn inspect_media(url: &str, cfg: &MediaConfig) -> Result<MediaItem> {
     })
 }
 
-/// Download a video or audio file into a sandboxed directory using yt-dlp.
+/// Extract clean, deduplicated text transcript from manual or auto-generated subtitles via `yt-dlp`.
+pub async fn fetch_transcript(
+    url: &str,
+    lang: &str,
+    proxy: Option<&str>,
+    cfg: &MediaConfig,
+) -> Result<MediaTranscript> {
+    let started = Instant::now();
+    let sub_lang = if lang.trim().is_empty() {
+        "en"
+    } else {
+        lang.trim()
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lss-subs-{}-{}",
+        std::process::id(),
+        started.elapsed().as_nanos()
+    ));
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| LssError::Io {
+            path: tmp_dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+
+    let out_tmpl = tmp_dir.join("sub.%(ext)s").display().to_string();
+    let mut args = vec![
+        "--skip-download".to_string(),
+        "--write-subs".to_string(),
+        "--write-auto-subs".to_string(),
+        "--sub-langs".to_string(),
+        format!("{sub_lang}.*,{sub_lang}"),
+        "--sub-format".to_string(),
+        "vtt/srt/best".to_string(),
+        "--no-warnings".to_string(),
+        "--no-playlist".to_string(),
+        "-o".to_string(),
+        out_tmpl,
+    ];
+    if let Some(p) = proxy {
+        args.push("--proxy".to_string());
+        args.push(p.to_string());
+    }
+    args.push(url.to_string());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run_res = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(45)).await;
+
+    let mut found_vtt: Option<String> = None;
+    if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| matches!(e, "vtt" | "srt"))
+                && let Ok(raw) = tokio::fs::read_to_string(&p).await
+            {
+                found_vtt = Some(raw);
+                break;
+            }
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+
+    if found_vtt.is_none()
+        && let Err(e) = run_res
+    {
+        return Err(e);
+    }
+
+    let raw_vtt = found_vtt.ok_or_else(|| LssError::Parse {
+        source_name: "yt-dlp-subtitles".to_string(),
+        message: format!("no subtitles or auto-captions found for language '{sub_lang}' at {url}"),
+    })?;
+
+    let cleaned = parse_vtt_to_clean_text(&raw_vtt);
+    let line_count = cleaned.lines().count();
+
+    Ok(MediaTranscript {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        url: url.to_string(),
+        language: sub_lang.to_string(),
+        text: sanitize_external_text(&cleaned, 64_000),
+        line_count,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Convert WebVTT / SRT subtitle cues into clean deduplicated spoken lines.
+pub fn parse_vtt_to_clean_text(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed == "WEBVTT"
+            || trimmed.starts_with("Kind:")
+            || trimmed.starts_with("Language:")
+            || trimmed.starts_with("NOTE")
+            || trimmed.contains("-->")
+            || trimmed.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let stripped = crate::search::web::strip_simple_html_tags(trimmed);
+        let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        if lines.last().is_some_and(|prev| prev == &collapsed) {
+            continue;
+        }
+        lines.push(collapsed);
+    }
+    lines.join("\n")
+}
+
+/// Download a video or audio file into a sandboxed directory using yt-dlp (with optional Tor/proxy).
 pub async fn download_media(
     url: &str,
     out_dir: &Path,
     filename: Option<&str>,
     audio_only: bool,
+    cfg: &MediaConfig,
+) -> Result<PathBuf> {
+    download_media_with_proxy(url, out_dir, filename, audio_only, None, cfg).await
+}
+
+pub async fn download_media_with_proxy(
+    url: &str,
+    out_dir: &Path,
+    filename: Option<&str>,
+    audio_only: bool,
+    proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(out_dir)
@@ -114,6 +250,10 @@ pub async fn download_media(
         "-o".to_string(),
         output_template,
     ];
+    if let Some(p) = proxy {
+        args.push("--proxy".to_string());
+        args.push(p.to_string());
+    }
     if audio_only {
         args.extend([
             "-x".to_string(),
@@ -135,6 +275,366 @@ pub async fn download_media(
             message: "download finished but yt-dlp did not print an output filepath".to_string(),
         })?;
     Ok(last_line)
+}
+
+/// Direct Rumble video search parser (fast Rust HTML, zero browser, with host-filtered fallback).
+pub async fn search_rumble(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://rumble.com/search/video?q={}",
+        urlencoding_component(query)
+    );
+    if let Ok(resp) = client.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(html) = resp.text().await
+    {
+        let parsed = parse_rumble_html(&html, limit);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    let raw = search_ddg(client, &format!("rumble.com {query}"), limit * 2).await?;
+    let mut hits: Vec<SearchHit> = raw
+        .into_iter()
+        .filter(|h| h.url.to_ascii_lowercase().contains("rumble.com"))
+        .take(limit)
+        .collect();
+    for h in &mut hits {
+        h.source = "rumble_index".to_string();
+        h.category = "video".to_string();
+    }
+    Ok(hits)
+}
+
+pub fn parse_rumble_html(html: &str, limit: usize) -> Vec<SearchHit> {
+    let doc = Html::parse_document(html);
+    let card_sel = Selector::parse("li.video-listing-entry, div.videostream").unwrap();
+    let link_sel =
+        Selector::parse("a.video-item--a, a.videostream__link, a[href$='.html']").unwrap();
+    let title_sel = Selector::parse("h3.video-item--title, h3.thumbnail__title, h3").unwrap();
+    let author_sel = Selector::parse("address, span.channel__name").unwrap();
+    let dur_sel =
+        Selector::parse("span.video-item--duration, div.videostream__status--duration").unwrap();
+
+    let mut hits = Vec::new();
+    for card in doc.select(&card_sel) {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(a) = card.select(&link_sel).next() else {
+            continue;
+        };
+        let href = a.value().attr("href").unwrap_or("");
+        let full_url = if href.starts_with("http") {
+            href.to_string()
+        } else if href.starts_with('/') {
+            format!("https://rumble.com{href}")
+        } else {
+            continue;
+        };
+        let title = card
+            .select(&title_sel)
+            .next()
+            .map(|e| e.text().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let title = sanitize_external_text(title.trim(), 240);
+        if title.is_empty() {
+            continue;
+        }
+        let author = card
+            .select(&author_sel)
+            .next()
+            .map(|e| e.text().collect::<Vec<_>>().join(" ").trim().to_string())
+            .filter(|s| !s.is_empty());
+        let dur = card
+            .select(&dur_sel)
+            .next()
+            .and_then(|e| {
+                e.value()
+                    .attr("data-value")
+                    .map(String::from)
+                    .or_else(|| Some(e.text().collect::<String>().trim().to_string()))
+            })
+            .filter(|s| !s.is_empty());
+        let mut meta = BTreeMap::new();
+        if let Some(d) = dur {
+            meta.insert("duration".to_string(), Value::from(d));
+        }
+        hits.push(SearchHit {
+            title,
+            url: full_url,
+            snippet: format!(
+                "Rumble video{}",
+                author
+                    .as_deref()
+                    .map(|a| format!(" by {a}"))
+                    .unwrap_or_default()
+            ),
+            source: "rumble".to_string(),
+            category: "video".to_string(),
+            published_at: None,
+            author,
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta,
+        });
+    }
+    hits
+}
+
+/// Direct Twitch GraphQL channel & VOD search (inspect/download any result via `yt-dlp`).
+pub async fn search_twitch(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    // Public Twitch web client ID used by twitch.tv's unauthenticated search box.
+    const TWITCH_WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+    let escaped = query.replace('\\', "\\\\").replace('"', "\\\"");
+    let gql = serde_json::json!({
+        "query": format!(
+            "query {{ searchFor(userQuery: \"{escaped}\", platform: \"web\") {{ channels {{ items {{ login displayName description }} }} videos {{ items {{ id title lengthSeconds viewCount creator {{ login displayName }} }} }} }} }}"
+        )
+    });
+
+    if let Ok(resp) = client
+        .post("https://gql.twitch.tv/gql")
+        .header("Client-Id", TWITCH_WEB_CLIENT_ID)
+        .header("Accept", "application/json")
+        .json(&gql)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+    {
+        let parsed = parse_twitch_gql(&val, limit);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    let raw = search_ddg(client, &format!("twitch.tv {query}"), limit * 2).await?;
+    let mut hits: Vec<SearchHit> = raw
+        .into_iter()
+        .filter(|h| h.url.to_ascii_lowercase().contains("twitch.tv"))
+        .take(limit)
+        .collect();
+    for h in &mut hits {
+        h.source = "twitch".to_string();
+        h.category = if h.url.contains("/videos/") || h.url.contains("/clip/") {
+            "video".to_string()
+        } else {
+            "livestream_channel".to_string()
+        };
+    }
+    Ok(hits)
+}
+
+pub fn parse_twitch_gql(val: &Value, limit: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    if let Some(videos) = val
+        .pointer("/data/searchFor/videos/items")
+        .and_then(|v| v.as_array())
+    {
+        for v in videos {
+            if hits.len() >= limit {
+                break;
+            }
+            let Some(id) = v.get("id").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let title = v.get("title").and_then(|x| x.as_str()).unwrap_or(id);
+            let creator = v
+                .pointer("/creator/login")
+                .and_then(|x| x.as_str())
+                .map(String::from);
+            let mut meta = BTreeMap::new();
+            if let Some(secs) = v.get("lengthSeconds").and_then(|x| x.as_u64()) {
+                meta.insert("duration_secs".to_string(), Value::from(secs));
+            }
+            if let Some(views) = v.get("viewCount").and_then(|x| x.as_u64()) {
+                meta.insert("view_count".to_string(), Value::from(views));
+            }
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: format!("https://www.twitch.tv/videos/{id}"),
+                snippet: format!(
+                    "Twitch VOD{}",
+                    creator
+                        .as_deref()
+                        .map(|c| format!(" by {c}"))
+                        .unwrap_or_default()
+                ),
+                source: "twitch".to_string(),
+                category: "video".to_string(),
+                published_at: None,
+                author: creator,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta,
+            });
+        }
+    }
+    if let Some(channels) = val
+        .pointer("/data/searchFor/channels/items")
+        .and_then(|v| v.as_array())
+    {
+        for ch in channels {
+            if hits.len() >= limit {
+                break;
+            }
+            let Some(login) = ch.get("login").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let display = ch
+                .get("displayName")
+                .and_then(|x| x.as_str())
+                .unwrap_or(login);
+            let desc = ch
+                .get("description")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Twitch channel");
+            hits.push(SearchHit {
+                title: sanitize_external_text(display, 180),
+                url: format!("https://www.twitch.tv/{login}"),
+                snippet: sanitize_external_text(desc, 400),
+                source: "twitch".to_string(),
+                category: "livestream_channel".to_string(),
+                published_at: None,
+                author: Some(login.to_string()),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    hits
+}
+
+/// Odysee / LBRY Lighthouse public JSON search API (blazingly fast, zero key).
+pub async fn search_odysee(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://lighthouse.odysee.tv/search?s={}&size={}&from=0&claimType=file&mediaType=video",
+        urlencoding_component(query),
+        limit.clamp(1, 25)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "odysee".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "odysee".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "odysee".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr.iter().take(limit) {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let claim_id = item.get("claimId").and_then(|v| v.as_str()).unwrap_or("");
+            if name.is_empty() || claim_id.is_empty() {
+                continue;
+            }
+            hits.push(SearchHit {
+                title: sanitize_external_text(&name.replace('-', " "), 240),
+                url: format!("https://odysee.com/{name}:{claim_id}"),
+                snippet: format!("Odysee video claim ({name})"),
+                source: "odysee".to_string(),
+                category: "video".to_string(),
+                published_at: None,
+                author: None,
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta: BTreeMap::new(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Public podcast directory search (iTunes Search API) returning direct RSS feed URLs.
+pub async fn search_podcasts(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let url = format!(
+        "https://itunes.apple.com/search?media=podcast&term={}&limit={}",
+        urlencoding_component(query),
+        limit.clamp(1, 25)
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "podcasts".to_string(),
+            message: e.to_string(),
+        })?;
+    if !resp.status().is_success() {
+        return Err(LssError::Upstream {
+            provider: "podcasts".to_string(),
+            message: format!("HTTP {}", resp.status()),
+        });
+    }
+    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "podcasts".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut hits = Vec::new();
+    if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
+        for item in results.iter().take(limit) {
+            let title = item
+                .get("collectionName")
+                .or_else(|| item.get("trackName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let feed = item.get("feedUrl").and_then(|v| v.as_str());
+            let page = item
+                .get("collectionViewUrl")
+                .and_then(|v| v.as_str())
+                .or(feed)
+                .unwrap_or("");
+            if title.is_empty() || page.is_empty() {
+                continue;
+            }
+            let mut meta = BTreeMap::new();
+            if let Some(f) = feed {
+                meta.insert("rss_feed_url".to_string(), Value::from(f));
+            }
+            if let Some(cnt) = item.get("trackCount").and_then(|v| v.as_u64()) {
+                meta.insert("episode_count".to_string(), Value::from(cnt));
+            }
+            hits.push(SearchHit {
+                title: sanitize_external_text(title, 240),
+                url: feed.unwrap_or(page).to_string(),
+                snippet: format!(
+                    "Podcast by {} ({} episodes)",
+                    item.get("artistName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown"),
+                    item.get("trackCount").and_then(|v| v.as_u64()).unwrap_or(0)
+                ),
+                source: "podcasts".to_string(),
+                category: "podcast".to_string(),
+                published_at: item
+                    .get("releaseDate")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                author: item
+                    .get("artistName")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                score: 0.0,
+                decisions: BTreeMap::new(),
+                meta,
+            });
+        }
+    }
+    Ok(hits)
 }
 
 /// Extract a lightweight JPEG frame or short 16kHz WAV audio snippet via `ffmpeg`
@@ -320,7 +820,35 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
 
     let mut subtitle_langs = Vec::new();
     if let Some(subs) = val.get("subtitles").and_then(|v| v.as_object()) {
-        subtitle_langs.extend(subs.keys().take(10).cloned());
+        subtitle_langs.extend(subs.keys().take(12).cloned());
+    }
+    let mut auto_caption_langs = Vec::new();
+    if let Some(subs) = val.get("automatic_captions").and_then(|v| v.as_object()) {
+        auto_caption_langs.extend(subs.keys().take(12).cloned());
+    }
+
+    let mut chapters = Vec::new();
+    if let Some(arr) = val.get("chapters").and_then(|v| v.as_array()) {
+        for c in arr.iter().take(40) {
+            if let (Some(t), Some(s), Some(e)) = (
+                c.get("title").and_then(|v| v.as_str()),
+                c.get("start_time").and_then(|v| v.as_f64()),
+                c.get("end_time").and_then(|v| v.as_f64()),
+            ) {
+                chapters.push(MediaChapter {
+                    title: sanitize_external_text(t, 140),
+                    start_time: s,
+                    end_time: e,
+                });
+            }
+        }
+    }
+
+    let mut tags = Vec::new();
+    if let Some(arr) = val.get("tags").and_then(|v| v.as_array()) {
+        for t in arr.iter().filter_map(|v| v.as_str()).take(15) {
+            tags.push(sanitize_external_text(t, 60));
+        }
     }
 
     Some(MediaItem {
@@ -335,6 +863,8 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
             .map(|s| sanitize_external_text(s, 140)),
         duration_secs: val.get("duration").and_then(|v| v.as_f64()),
         view_count: val.get("view_count").and_then(|v| v.as_u64()),
+        like_count: val.get("like_count").and_then(|v| v.as_u64()),
+        is_live: val.get("is_live").and_then(|v| v.as_bool()),
         thumbnail: val
             .get("thumbnail")
             .and_then(|v| v.as_str())
@@ -349,5 +879,19 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
             .map(|s| sanitize_external_text(s, 800)),
         direct_streams,
         subtitle_langs,
+        auto_caption_langs,
+        chapters,
+        tags,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_and_deduplicates_vtt_captions() {
+        let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:03.000\n<c>Hello</c> world\n\n00:00:03.000 --> 00:00:05.000\nHello world\n\n00:00:05.000 --> 00:00:07.000\nRust is fast.\n";
+        assert_eq!(parse_vtt_to_clean_text(vtt), "Hello world\nRust is fast.");
+    }
 }

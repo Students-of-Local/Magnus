@@ -45,10 +45,15 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    ```bash
    lss research "your topic" --json
    ```
-2. **Targeted parallel search** (`--sources` accepts presets `web`, `archives`, `gems`, `commerce`, `all`, or any mix of `ddg,searxng,brave,wikipedia,hn,reddit,github,wikileaks,archive,wayback,arxiv,documentcloud,courtlistener,amazon,x,media`):
+2. **Targeted parallel search** (`--sources` accepts presets `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,wikipedia,hn,reddit,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,annas,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query" --sources gems --hidden-gems --rerank --json
+   lss search "calculus" --sources books --json
+   lss search "CRISPR" --sources papers --json
    lss search "sony wh-1000xm5" --sources amazon --json
+   lss archive loc "civil war maps" --json
+   lss archive gutenberg "moby dick" --json
+   lss archive librivox "odyssey" --json
    lss archive wikileaks "cable topic" --json
    ```
 3. **Scrape & crawl** (Firecrawl-style clean Markdown + structured Amazon/JSON-LD extraction + automatic Wayback recovery + optional Browserless/Local Studio Use escalation):
@@ -62,18 +67,22 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss x search "liquid ai d1-omni" --json
    lss x tweet "https://x.com/user/status/1234567890" --json
    ```
-5. **Video & audio discovery (`yt-dlp`)**:
+5. **Video, livestreams, transcripts & audio (`yt-dlp` + Rumble/Twitch/Odysee/Podcasts)**:
    ```bash
-   lss media search "topic" --limit 5 --json
+   lss media search "topic" --platform ytsearch --limit 5 --json
+   lss media search "topic" --platform rumble --limit 5 --json
    lss media info "https://www.youtube.com/watch?v=..." --json
+   lss media transcript "https://www.youtube.com/watch?v=..." --lang en --json
    ```
 6. **Liquid AI `d1-Omni-2B` multimodal decision triage** (text, image, audio, or video in one forward pass):
    ```bash
    lss decide --file clip.mp4 --noul relevant="Does this video demonstrate the target topic?" --json
    lss decide --image photo.jpg --noul product="Does this photo match the described product?" --json
    ```
-7. **Free proxy pool & BYOK Debrid** (opt-in):
+7. **Privacy-first downloads (Debrid -> Tor SOCKS5h -> Verified Proxy -> fail-closed)**:
    ```bash
+   lss download "https://www.gutenberg.org/ebooks/1342.epub3.images" --out-dir ./books
+   lss download "magnet:?xt=urn:btih:..." --out-dir ./archives
+   lss proxy tor --verify
    lss proxy refresh --max-candidates 80
-   lss debrid resolve "magnet:?xt=urn:btih:..." --json
    ```

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,8 +8,10 @@ import type {
   DebridResolution,
   DecisionResponse,
   DoctorReport,
+  DownloadResult,
   MapResponse,
   MediaItem,
+  MediaTranscript,
   ResearchDossier,
   ScrapeResult,
   SearchResponse,
@@ -43,16 +45,17 @@ export function resolveLssBinary(explicit?: string): string {
   if (explicit) return explicit;
   if (process.env.LSS_BIN) return process.env.LSS_BIN;
 
-  // Check sibling Cargo target folders in a repo checkout.
+  // Pick the most recently built Cargo binary across release and debug targets.
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(here, "../../../target/release/lss"),
     path.resolve(here, "../../../target/debug/lss"),
     path.resolve(here, "../../../target/release/lss.exe"),
     path.resolve(here, "../../../target/debug/lss.exe"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+  ].filter((p) => existsSync(p));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    return candidates[0]!;
   }
   return "lss";
 }
@@ -347,6 +350,34 @@ export class LssClient {
 
   async mediaInfo(url: string): Promise<{ safety_notice: string; item: MediaItem }> {
     return this.execJson(["media", "info", url]);
+  }
+
+  async mediaTranscript(url: string, lang = "en"): Promise<MediaTranscript> {
+    if (this.serverUrl) {
+      return this.postHttp<MediaTranscript>("/v1/media/transcript", { url, lang });
+    }
+    return this.execJson<MediaTranscript>(["media", "transcript", url, "--lang", lang]);
+  }
+
+  async download(params: {
+    urlOrMagnet: string;
+    outDir?: string;
+    filename?: string;
+    tor?: boolean;
+    direct?: boolean;
+    media?: boolean;
+    audioOnly?: boolean;
+    provider?: string;
+  }): Promise<DownloadResult> {
+    const args = ["download", params.urlOrMagnet];
+    if (params.outDir) args.push("--out-dir", params.outDir);
+    if (params.filename) args.push("--filename", params.filename);
+    if (params.tor) args.push("--tor");
+    if (params.direct) args.push("--direct");
+    if (params.media) args.push("--media");
+    if (params.audioOnly) args.push("--audio-only");
+    if (params.provider) args.push("--provider", params.provider);
+    return this.execJson<DownloadResult>(args);
   }
 
   async decide(params: {

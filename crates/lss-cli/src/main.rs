@@ -5,14 +5,14 @@ use clap::{Parser, Subcommand};
 use lss_core::config::Config;
 use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_url};
 use lss_core::debrid;
+use lss_core::download::{self, DownloadOptions};
 use lss_core::error::{LssError, Result};
 use lss_core::http::build_client;
 use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
 use lss_core::research::{ResearchOptions, deep_research};
-use lss_core::search::archives;
-use lss_core::search::{SearchOptions, meta_search};
+use lss_core::search::{SearchOptions, archives, knowledge, meta_search};
 use lss_core::security::{UNTRUSTED_DATA_NOTICE, wrap_untrusted_content};
 use lss_core::x;
 use serde_json::{Value, json};
@@ -166,6 +166,28 @@ enum Commands {
         action: DebridAction,
     },
 
+    /// Privacy-first downloader: routes through Debrid (if configured) -> Tor SOCKS5h -> verified proxy, failing closed unless --direct
+    Download {
+        url_or_magnet: String,
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+        #[arg(long)]
+        filename: Option<String>,
+        /// Force Tor SOCKS5h routing (127.0.0.1:9050 / 9150)
+        #[arg(long)]
+        tor: bool,
+        /// Allow direct unproxied download when no Debrid/Tor/proxy is available
+        #[arg(long)]
+        direct: bool,
+        /// Use yt-dlp for video/audio platforms (YouTube, Twitch, Rumble, Odysee, etc.)
+        #[arg(long)]
+        media: bool,
+        #[arg(long)]
+        audio_only: bool,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+
     /// Start lightweight local HTTP JSON server (loopback only by default)
     Serve {
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -200,13 +222,31 @@ enum XAction {
 enum MediaAction {
     Search {
         query: String,
+        /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
         #[arg(long, default_value = "ytsearch")]
         platform: String,
         #[arg(long, short, default_value_t = 8)]
         limit: usize,
+        #[arg(long)]
+        tor: bool,
+        #[arg(long)]
+        proxy: bool,
     },
     Info {
         url: String,
+        #[arg(long)]
+        tor: bool,
+        #[arg(long)]
+        proxy: bool,
+    },
+    Transcript {
+        url: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long)]
+        tor: bool,
+        #[arg(long)]
+        proxy: bool,
     },
     Download {
         url: String,
@@ -216,12 +256,56 @@ enum MediaAction {
         filename: Option<String>,
         #[arg(long)]
         audio_only: bool,
+        #[arg(long)]
+        tor: bool,
+        #[arg(long)]
+        proxy: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum ArchiveAction {
     Wikileaks {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Loc {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Openalex {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Pmc {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Gutenberg {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Librivox {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Openlibrary {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Doab {
+        query: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    Annas {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
@@ -259,6 +343,11 @@ enum ProxyAction {
     Refresh {
         #[arg(long, default_value_t = 120)]
         max_candidates: usize,
+    },
+    Tor {
+        /// Verify exit IP through check.torproject.org over Tor SOCKS5h
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -551,34 +640,79 @@ async fn run(cli: Cli) -> Result<()> {
                 query,
                 platform,
                 limit,
+                tor,
+                proxy,
             } => {
-                let items =
-                    media::search_media_platform(&query, &platform, limit, &cfg.media).await?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "safety_notice": UNTRUSTED_DATA_NOTICE,
-                            "items": items
-                        }))
-                        .unwrap()
-                    );
-                } else {
-                    let mut body = String::new();
-                    for (i, m) in items.iter().enumerate() {
-                        body.push_str(&format!(
-                            "{}. {} ({}) [{}]\n",
-                            i + 1,
-                            m.title,
-                            m.url,
-                            m.extractor
-                        ));
+                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                if matches!(
+                    platform.as_str(),
+                    "rumble" | "twitch" | "odysee" | "podcasts"
+                ) {
+                    let client = build_client(&cfg.network, chosen_proxy.as_deref())?;
+                    let hits = match platform.as_str() {
+                        "rumble" => media::search_rumble(&client, &query, limit).await?,
+                        "twitch" => media::search_twitch(&client, &query, limit).await?,
+                        "odysee" => media::search_odysee(&client, &query, limit).await?,
+                        _ => media::search_podcasts(&client, &query, limit).await?,
+                    };
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "safety_notice": UNTRUSTED_DATA_NOTICE,
+                                "items": hits
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        let mut body = String::new();
+                        for (i, h) in hits.iter().enumerate() {
+                            body.push_str(&format!(
+                                "{}. {} ({}) [{}]\n",
+                                i + 1,
+                                h.title,
+                                h.url,
+                                h.source
+                            ));
+                        }
+                        println!("{}", wrap_untrusted_content("media_search", &body));
                     }
-                    println!("{}", wrap_untrusted_content("media_search", &body));
+                } else {
+                    let items = media::search_media_platform(
+                        &query,
+                        &platform,
+                        limit,
+                        chosen_proxy.as_deref(),
+                        &cfg.media,
+                    )
+                    .await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "safety_notice": UNTRUSTED_DATA_NOTICE,
+                                "items": items
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        let mut body = String::new();
+                        for (i, m) in items.iter().enumerate() {
+                            body.push_str(&format!(
+                                "{}. {} ({}) [{}]\n",
+                                i + 1,
+                                m.title,
+                                m.url,
+                                m.extractor
+                            ));
+                        }
+                        println!("{}", wrap_untrusted_content("media_search", &body));
+                    }
                 }
             }
-            MediaAction::Info { url } => {
-                let item = media::inspect_media(&url, &cfg.media).await?;
+            MediaAction::Info { url, tor, proxy } => {
+                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                let item = media::inspect_media(&url, chosen_proxy.as_deref(), &cfg.media).await?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -588,17 +722,36 @@ async fn run(cli: Cli) -> Result<()> {
                     .unwrap()
                 );
             }
+            MediaAction::Transcript {
+                url,
+                lang,
+                tor,
+                proxy,
+            } => {
+                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                let tr = media::fetch_transcript(&url, &lang, chosen_proxy.as_deref(), &cfg.media)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&tr).unwrap());
+                } else {
+                    println!("{}", wrap_untrusted_content(&tr.url, &tr.text));
+                }
+            }
             MediaAction::Download {
                 url,
                 out_dir,
                 filename,
                 audio_only,
+                tor,
+                proxy,
             } => {
-                let saved = media::download_media(
+                let chosen_proxy = resolve_optional_proxy(tor, proxy, &cfg, &proxies).await?;
+                let saved = media::download_media_with_proxy(
                     &url,
                     &out_dir,
                     filename.as_deref(),
                     audio_only,
+                    chosen_proxy.as_deref(),
                     &cfg.media,
                 )
                 .await?;
@@ -615,6 +768,36 @@ async fn run(cli: Cli) -> Result<()> {
             let hits = match action {
                 ArchiveAction::Wikileaks { query, limit } => {
                     archives::search_wikileaks(&client, &query, limit).await?
+                }
+                ArchiveAction::Loc { query, limit } => {
+                    knowledge::search_loc(&client, &query, limit).await?
+                }
+                ArchiveAction::Openalex { query, limit } => {
+                    knowledge::search_openalex(&client, &query, limit, false).await?
+                }
+                ArchiveAction::Pmc { query, limit } => {
+                    knowledge::search_europepmc(&client, &query, limit).await?
+                }
+                ArchiveAction::Gutenberg { query, limit } => {
+                    knowledge::search_gutenberg(&client, &query, limit).await?
+                }
+                ArchiveAction::Librivox { query, limit } => {
+                    knowledge::search_librivox(&client, &query, limit).await?
+                }
+                ArchiveAction::Openlibrary { query, limit } => {
+                    knowledge::search_openlibrary(&client, &query, limit).await?
+                }
+                ArchiveAction::Doab { query, limit } => {
+                    knowledge::search_doab(&client, &query, limit).await?
+                }
+                ArchiveAction::Annas { query, limit } => {
+                    knowledge::search_annas_archive(
+                        &client,
+                        &cfg.search.annas_archive_mirrors,
+                        &query,
+                        limit,
+                    )
+                    .await?
                 }
                 ArchiveAction::Wayback { url, limit } => {
                     archives::search_wayback_cdx(&client, &url, limit).await?
@@ -736,7 +919,43 @@ async fn run(cli: Cli) -> Result<()> {
                 let report = proxies.refresh_free_proxies(max_candidates).await?;
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             }
+            ProxyAction::Tor { verify } => {
+                let status = download::probe_tor_status(&cfg.proxy.tor_socks_url, verify).await;
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            }
         },
+
+        Commands::Download {
+            url_or_magnet,
+            out_dir,
+            filename,
+            tor,
+            direct,
+            media: use_ytdlp,
+            audio_only,
+            provider,
+        } => {
+            let opts = DownloadOptions {
+                out_dir,
+                filename,
+                require_privacy: !direct,
+                force_tor: tor,
+                use_ytdlp,
+                audio_only,
+                debrid_provider: provider,
+                ..DownloadOptions::default()
+            };
+            let res =
+                download::download_secure(&url_or_magnet, &opts, &cfg, Some(&proxies)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Downloaded {} bytes via {:?} to {} ({}ms)",
+                    res.bytes_written, res.route, res.saved_path, res.elapsed_ms
+                );
+            }
+        }
 
         Commands::Debrid { action } => match action {
             DebridAction::Providers => {
@@ -861,4 +1080,28 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn resolve_optional_proxy(
+    tor: bool,
+    use_proxy: bool,
+    cfg: &Config,
+    pool: &ProxyPool,
+) -> Result<Option<String>> {
+    if tor {
+        let socks = download::detect_local_tor(&cfg.proxy.tor_socks_url)
+            .await
+            .ok_or_else(|| LssError::ToolMissing {
+                tool: "tor".to_string(),
+                hint: format!(
+                    "Tor SOCKS5 proxy is not listening at {} (or 127.0.0.1:9150). Start Tor first",
+                    cfg.proxy.tor_socks_url
+                ),
+            })?;
+        return Ok(Some(socks));
+    }
+    if use_proxy {
+        return Ok(pool.pick(None).await);
+    }
+    Ok(None)
 }

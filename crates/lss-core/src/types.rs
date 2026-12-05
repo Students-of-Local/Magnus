@@ -155,6 +155,23 @@ pub struct XSearchResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaChapter {
+    pub title: String,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaTranscript {
+    pub safety_notice: String,
+    pub url: String,
+    pub language: String,
+    pub text: String,
+    pub line_count: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaItem {
     pub id: String,
     pub title: String,
@@ -167,6 +184,10 @@ pub struct MediaItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_date: Option<String>,
@@ -176,6 +197,12 @@ pub struct MediaItem {
     pub direct_streams: Vec<MediaStream>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitle_langs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_caption_langs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<MediaChapter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,7 +2,7 @@
 
 Local Studio Search is a single-binary Rust search, crawl, archive, media, and multimodal decision engine paired with a thin TypeScript MCP server and SDK. Agents call `lss` directly or over stdio MCP to search the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), Amazon product listings, X/Twitter, and 1,000+ video/audio platforms, then triage text, images, audio, and video locally with Liquid AI's `d1-Omni-2B` decision model.
 
-The stripped release binary is 8.9 MB and starts in milliseconds with zero runtime dependencies.
+The stripped release binary is 9.3 MB and starts in milliseconds with zero runtime dependencies.
 
 ## Quick start
 
@@ -53,7 +53,9 @@ lss archive wikileaks "cablegate" --json
 lss archive wayback "https://example.com" --json
 ```
 
-Supported sources: `ddg` (with automatic zero-key Bing RSS fallback), `bing`, `searxng`, `brave`, `wikipedia`, `hn`, `reddit`, `github`, `wikileaks`, `archive`, `wayback`, `arxiv`, `documentcloud`, `courtlistener`, `amazon`, `x`, and `media`.
+Supported sources (25 total): `ddg` (with automatic zero-key `bing_rss` fallback), `bing`, `searxng`, `brave`, `wikipedia`, `hn`, `reddit`, `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `annas` (Anna's Archive configurable mirrors), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+
+Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
 
 ### 2. Firecrawl-style scraping, crawling, and escalation
 
@@ -88,12 +90,12 @@ lss decide --file clip.mp4 --noul relevant="Does this video show the reported in
 lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 ```
 
-### 4. X/Twitter (Scweet-style), media (`yt-dlp`), proxies, and BYOK Debrid
+### 4. X/Twitter (Scweet-style), media (`yt-dlp`), books/archives, Tor/proxies, and BYOK Debrid
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.
-- **Video and audio (`lss media search|info|download`):** Wraps `yt-dlp` and `ffmpeg` for multi-platform search (`ytsearch`, `scsearch`), format/subtitle inspection, sandboxed downloads, and keyframe/audio clipping for `d1-Omni-2B`.
-- **Proxy pool (`lss proxy refresh|list`):** Supports static HTTP/HTTPS/SOCKS5 proxies (`LSS_PROXIES`) and opt-in free-proxy harvesting with parallel latency checks, health state tracking (`Healthy`, `Degraded`, `Quarantined`), and sticky per-account assignment.
-- **Debrid (`lss debrid providers|check|resolve`):** Bring-your-own-key adapters for Real-Debrid (`LSS_REAL_DEBRID_KEY`), TorBox (`LSS_TORBOX_KEY`), AllDebrid (`LSS_ALLDEBRID_KEY`), and Premiumize (`LSS_PREMIUMIZE_KEY`) to resolve file-hoster URLs and magnet links for large public archives or media.
+- **Video, livestreams, transcripts, and audio (`lss media search|info|transcript|download`):** Wraps `yt-dlp` and `ffmpeg` across 1,000+ platforms with direct search for YouTube, SoundCloud, Rumble, Twitch, Odysee, and podcasts; extracts chapters, subtitles, tags, clean deduplicated text transcripts (`lss media transcript`), and keyframes/audio slices for `d1-Omni-2B`, with `--tor` and `--proxy` support.
+- **Libraries, research papers, open textbooks, EPUBs, and audiobooks (`lss archive ...`):** Direct commands for Library of Congress (`loc`), OpenAlex (`openalex`), Europe PMC (`pmc`), arXiv (`arxiv`), Project Gutenberg EPUBs (`gutenberg`), LibriVox audiobooks (`librivox`), Open Library (`openlibrary`), DOAB open textbooks (`doab`), Anna's Archive (`annas`), WikiLeaks (`wikileaks`), Internet Archive (`ia`), Wayback CDX (`wayback`), DocumentCloud (`docs`), and CourtListener (`court`).
+- **Privacy-first downloads (`lss download`):** Routes downloads through configured BYOK Debrid first (`real-debrid`, `torbox`, `alldebrid`, `premiumize`), otherwise Tor SOCKS5h (`socks5h://127.0.0.1:9050` or `9150`, preventing DNS leaks), otherwise a verified proxy from the proxy pool (`lss proxy refresh`). Fails closed instead of exposing your direct IP unless `--direct` is passed explicitly. Check Tor reachability anytime with `lss proxy tor --verify` or `lss doctor`.
 
 ## Prompt-injection and SSRF defenses
 
@@ -112,7 +114,7 @@ Start the loopback HTTP API (`127.0.0.1:8787` by default):
 lss serve --bind 127.0.0.1:8787
 ```
 
-The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 9 stdio MCP tools: `search`, `research`, `scrape`, `crawl`, `x_search`, `media_find`, `decide`, `debrid_resolve`, and `doctor`.
+The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 10 stdio MCP tools: `search`, `research`, `scrape`, `crawl`, `x_search`, `media_find`, `download`, `decide`, `debrid_resolve`, and `doctor`.
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 

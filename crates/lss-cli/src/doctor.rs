@@ -133,7 +133,22 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         }),
     });
 
-    // 8. Debrid Providers
+    // 8. Tor SOCKS5 privacy proxy
+    let tor = lss_core::download::probe_tor_status(&cfg.proxy.tor_socks_url, false).await;
+    checks.push(CheckItem {
+        name: "tor_socks5".to_string(),
+        ok: tor.reachable,
+        detail: if tor.reachable {
+            format!("listening at {} (DNS-safe socks5h routing ready)", tor.socks_url)
+        } else {
+            format!("not listening at {} (or 127.0.0.1:9150)", tor.socks_url)
+        },
+        hint: (!tor.reachable).then(|| {
+            "Optional for Tor downloads without Debrid: install/start Tor (`sudo systemctl start tor` or `brew services start tor`)".to_string()
+        }),
+    });
+
+    // 9. Debrid Providers
     let debrid_list = cfg.debrid.configured_providers();
     checks.push(CheckItem {
         name: "debrid".to_string(),

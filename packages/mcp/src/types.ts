@@ -118,6 +118,24 @@ export interface XSearchResponse {
   notes?: string[];
 }
 
+export interface MediaTranscript {
+  safety_notice: string;
+  url: string;
+  language: string;
+  text: string;
+  line_count: number;
+  elapsed_ms: number;
+}
+
+export interface DownloadResult {
+  route: "debrid" | "tor" | "proxy" | "direct";
+  proxy_used?: string;
+  resolved_url: string;
+  saved_path: string;
+  bytes_written: number;
+  elapsed_ms: number;
+}
+
 export interface MediaItem {
   id: string;
   title: string;

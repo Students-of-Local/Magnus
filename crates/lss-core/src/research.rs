@@ -173,11 +173,20 @@ pub fn generate_hidden_gem_pivots(query: &str) -> Vec<(String, Vec<String>)> {
         ),
         (
             trimmed.to_string(),
-            vec!["wikileaks".to_string(), "documentcloud".to_string()],
+            vec![
+                "wikileaks".to_string(),
+                "loc".to_string(),
+                "documentcloud".to_string(),
+            ],
         ),
         (
             trimmed.to_string(),
-            vec!["hn".to_string(), "github".to_string(), "arxiv".to_string()],
+            vec![
+                "hn".to_string(),
+                "github".to_string(),
+                "arxiv".to_string(),
+                "openalex".to_string(),
+            ],
         ),
     ]
 }
