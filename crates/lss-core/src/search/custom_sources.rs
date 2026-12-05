@@ -248,7 +248,7 @@ pub async fn query_custom_source(
     } else {
         let mut req = client
             .get(validated.as_str())
-            .timeout(Duration::from_millis(2800));
+            .timeout(Duration::from_millis(6000));
         if !spec.headers.is_empty() {
             let mut hmap = HeaderMap::new();
             for (k, v) in &spec.headers {

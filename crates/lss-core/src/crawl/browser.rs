@@ -279,17 +279,26 @@ async fn fetch_via_headless_chromium(
     timeout_secs: u64,
 ) -> Result<String> {
     // Ephemeral isolated profile directory (always deleted when done; never touches user browser profiles).
+    // Prefer short `/tmp/lss-c-...` on Unix so Chromium's AF_UNIX SingletonSocket never exceeds the 108-byte sun_path limit
+    // inside deeply nested TMPDIR / XDG_RUNTIME_DIR agent sandboxes.
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let profile_dir: PathBuf = std::env::temp_dir().join(format!(
-        "lss-chrome-ephemeral-{}-{nonce}",
-        std::process::id()
-    ));
+    let base_tmp = if cfg!(unix) && std::path::Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let profile_dir: PathBuf = base_tmp.join(format!("lss-c-{}-{nonce:x}", std::process::id()));
     let _ = std::fs::create_dir_all(&profile_dir);
 
     let mut cmd = Command::new(chrome_bin);
+    #[cfg(unix)]
+    {
+        cmd.env("TMPDIR", &profile_dir);
+        cmd.env("XDG_RUNTIME_DIR", &profile_dir);
+    }
     cmd.args([
         "--headless=new",
         "--incognito",
