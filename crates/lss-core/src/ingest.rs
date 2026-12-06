@@ -146,11 +146,12 @@ pub async fn ingest_target(
                 message: format!("HTTP {} fetching {}", fetched.status, fetched.final_url),
             });
         }
-        return ingest_bytes(
+        return ingest_bytes_with_ocr(
             &fetched.bytes,
             &fetched.final_url,
             Some(&fetched.content_type),
             opts,
+            &cfg.ocr,
         )
         .await;
     }
@@ -160,7 +161,7 @@ pub async fn ingest_target(
         path: path.display().to_string(),
         message: e.to_string(),
     })?;
-    ingest_bytes(&bytes, &path.display().to_string(), None, opts).await
+    ingest_bytes_with_ocr(&bytes, &path.display().to_string(), None, opts, &cfg.ocr).await
 }
 
 /// Ingest an in-memory byte buffer of any unstructured or semi-structured format.
@@ -169,6 +170,23 @@ pub async fn ingest_bytes(
     source_name: &str,
     content_type: Option<&str>,
     opts: &IngestOptions,
+) -> Result<IngestResult> {
+    ingest_bytes_with_ocr(
+        data,
+        source_name,
+        content_type,
+        opts,
+        &crate::config::OcrConfig::default(),
+    )
+    .await
+}
+
+pub async fn ingest_bytes_with_ocr(
+    data: &[u8],
+    source_name: &str,
+    content_type: Option<&str>,
+    opts: &IngestOptions,
+    ocr_cfg: &crate::config::OcrConfig,
 ) -> Result<IngestResult> {
     let started = Instant::now();
 
@@ -204,7 +222,7 @@ pub async fn ingest_bytes(
 
     let raw_markdown = match format.as_str() {
         "pdf" => {
-            let (md, meta) = extract_pdf(data).await?;
+            let (md, meta) = extract_pdf(data, ocr_cfg).await?;
             if let Some(t) = meta.get("title").and_then(|v| v.as_str())
                 && !t.is_empty()
             {
@@ -254,9 +272,28 @@ pub async fn ingest_bytes(
             md
         }
         "image_ocr" => {
-            let (md, meta) = extract_image_ocr(data).await?;
-            metadata.extend(meta);
-            md
+            let mime = detect_image_mime(data, source_name);
+            let ocr_res = crate::ocr::ocr_image_bytes(
+                data,
+                mime,
+                ocr_cfg,
+                &crate::ocr::OcrOptions::default(),
+            )
+            .await?;
+            metadata.insert(
+                "ocr_engine".to_string(),
+                serde_json::Value::from(ocr_res.engine),
+            );
+            if let Some(m) = ocr_res.model {
+                metadata.insert("ocr_model".to_string(), serde_json::Value::from(m));
+            }
+            if !ocr_res.regions.is_empty() {
+                metadata.insert(
+                    "ocr_regions".to_string(),
+                    serde_json::to_value(&ocr_res.regions).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            ocr_res.markdown
         }
         "html" => {
             let html = String::from_utf8_lossy(data);
@@ -440,7 +477,11 @@ pub fn detect_ingest_format(data: &[u8], source_name: &str, content_type: Option
 /// Extract text & metadata from PDF bytes:
 /// Fast path: streams bytes straight into Poppler `pdftotext -nopgbrk - -` (~15-30ms, full Unicode/CID).
 /// Pure-Rust fallback: decompresses FlateDecode streams via `flate2` and decodes PDF text operators.
-async fn extract_pdf(data: &[u8]) -> Result<(String, BTreeMap<String, serde_json::Value>)> {
+/// Scanned PDF fallback: delegates to `crate::ocr` (LightOnOCR-3 / GLM-OCR VLM -> local tesseract).
+async fn extract_pdf(
+    data: &[u8],
+    ocr_cfg: &crate::config::OcrConfig,
+) -> Result<(String, BTreeMap<String, serde_json::Value>)> {
     let mut meta = BTreeMap::new();
     let raw_lossy = String::from_utf8_lossy(&data[..data.len().min(65536)]);
     if let Some(t) = extract_pdf_info_field(&raw_lossy, "/Title") {
@@ -470,15 +511,19 @@ async fn extract_pdf(data: &[u8]) -> Result<(String, BTreeMap<String, serde_json
         return Ok((structure_messy_text(&pure), meta));
     }
 
-    // Scanned image-only PDF fallback: render up to 6 pages via pdftoppm and OCR via tesseract.
-    if let Ok(ocr_text) = ocr_scanned_pdf(data).await
-        && !ocr_text.trim().is_empty()
+    // Scanned image-only PDF fallback: VLM OCR (LightOnOCR-3 / GLM-OCR) -> tesseract.
+    if let Ok(ocr_res) =
+        crate::ocr::ocr_pdf_bytes(data, ocr_cfg, &crate::ocr::OcrOptions::default()).await
+        && !ocr_res.markdown.trim().is_empty()
     {
         meta.insert(
             "pdf_engine".to_string(),
-            serde_json::Value::from("pdftoppm_tesseract_ocr"),
+            serde_json::Value::from(ocr_res.engine),
         );
-        return Ok((structure_messy_text(&ocr_text), meta));
+        if let Some(m) = ocr_res.model {
+            meta.insert("ocr_model".to_string(), serde_json::Value::from(m));
+        }
+        return Ok((structure_messy_text(&ocr_res.markdown), meta));
     }
 
     meta.insert(
@@ -488,125 +533,22 @@ async fn extract_pdf(data: &[u8]) -> Result<(String, BTreeMap<String, serde_json
     Ok((structure_messy_text(&pure), meta))
 }
 
-/// OCR a standalone document image/screenshot (PNG/JPG/WEBP) via local `tesseract` over stdin.
-async fn extract_image_ocr(data: &[u8]) -> Result<(String, BTreeMap<String, serde_json::Value>)> {
-    let text = run_tesseract_stdin(data).await?;
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "ocr_engine".to_string(),
-        serde_json::Value::from("tesseract"),
-    );
-    Ok((structure_messy_text(&text), meta))
-}
-
-async fn run_tesseract_stdin(image_bytes: &[u8]) -> Result<String> {
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "3", "-l", "eng"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: "tesseract".to_string(),
-            hint: format!("install tesseract for image/scanned-PDF OCR: {e}"),
-        })?;
-
-    let mut stdin = child.stdin.take();
-    let payload = image_bytes.to_vec();
-    let writer = tokio::spawn(async move {
-        if let Some(mut s) = stdin.take() {
-            let _ = s.write_all(&payload).await;
-            let _ = s.shutdown().await;
-        }
-    });
-
-    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
-        .await
-        .map_err(|_| LssError::Upstream {
-            provider: "tesseract".to_string(),
-            message: "OCR timed out after 20s".to_string(),
-        })?
-        .map_err(|e| LssError::Upstream {
-            provider: "tesseract".to_string(),
-            message: e.to_string(),
-        })?;
-    let _ = writer.await;
-
-    if !output.status.success() {
-        return Err(LssError::Upstream {
-            provider: "tesseract".to_string(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Render up to 6 pages of a scanned image-only PDF with `pdftoppm` and OCR them.
-async fn ocr_scanned_pdf(pdf_bytes: &[u8]) -> Result<String> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lss-ocr-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(|e| LssError::Io {
-            path: tmp_dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-
-    let pdf_path = tmp_dir.join("in.pdf");
-    let prefix = tmp_dir.join("page");
-    let _ = tokio::fs::write(&pdf_path, pdf_bytes).await;
-
-    let status = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new("pdftoppm")
-            .args([
-                "-png",
-                "-r",
-                "150",
-                "-f",
-                "1",
-                "-l",
-                "6",
-                &pdf_path.display().to_string(),
-                &prefix.display().to_string(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await;
-
-    let mut page_files = Vec::new();
-    if status.is_ok_and(|s| s.is_ok_and(|st| st.success()))
-        && let Ok(mut rd) = tokio::fs::read_dir(&tmp_dir).await
+fn detect_image_mime(data: &[u8], source_name: &str) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image/webp"
+    } else if source_name.to_ascii_lowercase().ends_with(".jpg")
+        || source_name.to_ascii_lowercase().ends_with(".jpeg")
     {
-        while let Ok(Some(e)) = rd.next_entry().await {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("png") {
-                page_files.push(p);
-            }
-        }
+        "image/jpeg"
+    } else if source_name.to_ascii_lowercase().ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
     }
-    page_files.sort();
-
-    let mut pages_text = Vec::new();
-    for (idx, png_path) in page_files.into_iter().enumerate() {
-        if let Ok(bytes) = tokio::fs::read(&png_path).await
-            && let Ok(txt) = run_tesseract_stdin(&bytes).await
-            && !txt.trim().is_empty()
-        {
-            pages_text.push(format!("## Page {}\n\n{}", idx + 1, txt.trim()));
-        }
-    }
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-    Ok(pages_text.join("\n\n"))
 }
 
 async fn run_pdftotext_stdin(pdf_bytes: &[u8]) -> Result<String> {

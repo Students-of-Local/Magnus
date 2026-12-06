@@ -30,7 +30,7 @@ cargo build --release --bin lss
 ./target/release/lss doctor
 ```
 
-Register the 16-tool stdio MCP server in Claude Code, Codex, Cursor, or Antigravity:
+Register the 18-tool stdio MCP server in Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 claude mcp add --scope user local-studio-search -- node /path/to/local-studio-search/packages/mcp/dist/cli.js
@@ -76,13 +76,24 @@ Supported sources (28 total): `ddg` (with automatic zero-key `bing_rss` fallback
 
 Presets for `--sources`: `web`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
 
-### 2. Firecrawl-class scraping, structured extraction, crawling, and unstructured ingestion
+### 2. Firecrawl-class scraping, structured extraction, SOTA VLM OCR, and Qdrant hybrid memory
 
-`lss scrape`, `lss extract`, `lss crawl`, `lss map`, and `lss ingest` convert HTML (with Readability prose-density scoring and cookie/newsletter/sidebar pruning), PDFs (Poppler/Rust text layer plus `pdftoppm` + `tesseract` OCR for scanned pages), standalone document images (PNG/JPG/WEBP OCR), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities, structured Amazon/JSON-LD fields, typed JSON schemas (`lss extract`), and BM25 query-ranked token-budgeted agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
+`lss scrape`, `lss extract`, `lss crawl`, `lss map`, `lss ingest`, and `lss ocr` convert HTML (with Readability prose-density scoring, cookie/newsletter/sidebar pruning, and Markdown pipe tables), PDFs (Poppler/Rust text layer plus high-DPI `pdftoppm -scale-to 2048` + SOTA VLM OCR for scanned pages), standalone document images (PNG/JPG/WEBP), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and messy unstructured text into clean Markdown, headings, extracted entities, structured Amazon/JSON-LD fields, typed JSON schemas (`lss extract`), and BM25 query-ranked token-budgeted agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
+
+- **SOTA VLM OCR (`lss ocr` & auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any local OpenAI-compatible VLM server (vLLM, `llama-server`, SGLang, or Ollama) running **`lightonai/LightOnOCR-3-4B`** (Apache 2.0; empty-prompt transcription or `--mode grounding` for 0..1000 layout boxes, image descriptions, and chart-to-table Markdown) or **`zai-org/GLM-OCR`** / **`ggml-org/GLM-OCR-GGUF`** (0.9B, MIT, 94.62 OmniDocBench V1.5; `Text`/`Table`/`Formula` recognition and JSON schema extraction). Automatically falls back to local `tesseract` when no VLM server is running.
+- **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`, no heavy gRPC crates). Upserts malware-scanned, chunked documents with Qdrant's native IDF sparse BM25 vectors plus optional dense embeddings (`LSS_EMBED_URL`), queried via Qdrant's Universal Query API with native RRF fusion.
 
 ```bash
 # Zero-LLM Firecrawl /extract equivalent with per-field provenance
 lss extract "https://arxiv.org/abs/1706.03762" --fields "title,author,date,summary" --json
+
+# SOTA document OCR (LightOnOCR-3-4B grounding / GLM-OCR table or formula / local tesseract)
+LSS_OCR_URL=http://127.0.0.1:8000 LSS_OCR_MODEL=lightonai/LightOnOCR-3-4B \
+  lss ocr ./scan.pdf --mode grounding --max-pages 8 --json
+
+# Persistent Qdrant hybrid dense+BM25 document memory
+LSS_QDRANT_URL=http://127.0.0.1:6333 lss index "https://arxiv.org/pdf/1706.03762" --json
+LSS_QDRANT_URL=http://127.0.0.1:6333 lss recall "multi-head scaled dot-product attention" --json
 ```
 
 - Tier 1: Direct Rust HTTP/2 (`rustls`) with browser-consistent navigation headers and optional rotating proxy. Remote PDFs, EPUBs, DOCX, CSVs, and RSS feeds automatically route through the unstructured ingestion engine (`rust_ingest_*`).
@@ -152,7 +163,7 @@ Start the loopback HTTP API (`127.0.0.1:8787` by default):
 lss serve --bind 127.0.0.1:8787
 ```
 
-The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 16 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `source_manage`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
+The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 18 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `ocr`, `vector_memory`, `source_manage`, `x_search`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
 
 When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is required (fail-closed, constant-time Bearer token auth, 2 MB body cap, strict no-store/nosniff/no-referrer headers).
 

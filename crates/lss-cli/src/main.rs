@@ -1,4 +1,5 @@
 mod doctor;
+mod extra_cmds;
 mod server;
 
 use clap::{Parser, Subcommand};
@@ -306,6 +307,46 @@ enum Commands {
         /// Skip SHA-256 hashing for maximum multi-GB/s pure SIMD pattern and heuristic throughput
         #[arg(long)]
         no_hash: bool,
+    },
+
+    /// SOTA document OCR via LightOnOCR-3-4B / GLM-OCR (OpenAI VLM endpoint) with local tesseract fallback
+    Ocr {
+        /// Local image/PDF path or remote HTTP/HTTPS URL
+        target: String,
+        /// OCR mode: transcribe (default), grounding (0..1000 bboxes + chart tables), table, formula
+        #[arg(long, default_value = "transcribe")]
+        mode: String,
+        /// Max PDF pages to rasterize and OCR (default 8)
+        #[arg(long, default_value_t = 8)]
+        max_pages: usize,
+        /// Optional JSON schema string for structured OCR extraction (GLM-OCR)
+        #[arg(long)]
+        json_schema: Option<String>,
+        #[arg(long)]
+        proxy: bool,
+    },
+
+    /// Ingest any file or URL and upsert chunks into Qdrant (native BM25 IDF sparse + optional dense vectors)
+    Index {
+        /// Local file path or remote HTTP/HTTPS URL
+        target: String,
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long, default_value_t = 400)]
+        chunk_tokens: usize,
+        #[arg(long)]
+        proxy: bool,
+    },
+
+    /// Query persistent Qdrant document memory with hybrid dense + BM25 RRF fusion
+    Recall {
+        query: String,
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long)]
+        source_filter: Option<String>,
+        #[arg(long, short, default_value_t = 8)]
+        limit: usize,
     },
 
     /// Add, list, test, or remove custom search engines, OPDS/HTML catalogs, or JSON/RSS APIs without recompiling
@@ -1564,6 +1605,58 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             }
         },
+
+        Commands::Ocr {
+            target,
+            mode,
+            max_pages,
+            json_schema,
+            proxy,
+        } => {
+            extra_cmds::run_ocr_cmd(
+                &target,
+                &mode,
+                max_pages,
+                json_schema,
+                proxy,
+                global_private,
+                global_tor,
+                cli.json,
+                &cfg,
+                &proxies,
+            )
+            .await?;
+        }
+
+        Commands::Index {
+            target,
+            collection,
+            chunk_tokens,
+            proxy,
+        } => {
+            extra_cmds::run_index_cmd(
+                &target,
+                collection,
+                chunk_tokens,
+                proxy,
+                global_private,
+                global_tor,
+                cli.json,
+                &cfg,
+                &proxies,
+            )
+            .await?;
+        }
+
+        Commands::Recall {
+            query,
+            collection,
+            source_filter,
+            limit,
+        } => {
+            extra_cmds::run_recall_cmd(&query, collection, source_filter, limit, cli.json, &cfg)
+                .await?;
+        }
 
         Commands::Source { action } => match action {
             SourceAction::Add {

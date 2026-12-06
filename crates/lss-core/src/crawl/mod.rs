@@ -202,7 +202,7 @@ pub async fn scrape_url(
             Some(&fetched.content_type),
         )
     {
-        let ingested = crate::ingest::ingest_bytes(
+        let ingested = crate::ingest::ingest_bytes_with_ocr(
             &fetched.bytes,
             &fetched.final_url,
             Some(&fetched.content_type),
@@ -210,6 +210,7 @@ pub async fn scrape_url(
                 max_markdown_chars: opts.max_markdown_chars,
                 ..Default::default()
             },
+            &cfg.ocr,
         )
         .await?;
         let warnings: Vec<String> = ingested

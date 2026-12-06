@@ -775,3 +775,166 @@ async fn agent_can_register_and_query_custom_source_end_to_end() {
     assert_eq!(hits[0].title, "Designing Data-Intensive Applications");
     assert_eq!(hits[0].url, format!("http://{addr}/record/ddia-2026"));
 }
+
+#[tokio::test]
+async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
+    use lss_core::config::OcrConfig;
+    use lss_core::ocr::{OcrMode, OcrOptions, ocr_image_bytes};
+    use lss_core::vector::{index_target_into_qdrant, recall_from_qdrant};
+    use std::sync::{Arc, Mutex};
+
+    let stored_points: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let stored_put = stored_points.clone();
+    let stored_query = stored_points.clone();
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let model = body["model"].as_str().unwrap_or("");
+                let content = if model.contains("LightOnOCR") {
+                    assert_eq!(body["messages"][0]["content"][1]["text"], "grounding");
+                    "![title](50,40,900,120)\n# Balance Sheet\n\n![chart](100,200,900,500)\n<table><tr><th>Metric</th><th>Value</th></tr><tr><td>Throughput</td><td>7.8 GB/s</td></tr></table>"
+                } else {
+                    assert_eq!(body["messages"][0]["content"][1]["text"], "Table Recognition:");
+                    "| Col | Val |\n| --- | --- |\n| GLM-OCR | 94.62 |"
+                };
+                Json(serde_json::json!({
+                    "choices": [{ "message": { "content": content } }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let n = body["input"].as_array().map(Vec::len).unwrap_or(1);
+                let data: Vec<_> = (0..n)
+                    .map(|i| serde_json::json!({ "index": i, "embedding": [0.1, 0.2, 0.3, 0.4] }))
+                    .collect();
+                Json(serde_json::json!({ "data": data }))
+            }),
+        )
+        .route(
+            "/collections/lss_test",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }).put(
+                |Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["sparse_vectors"]["bm25"]["modifier"], "idf");
+                    assert_eq!(body["vectors"]["dense"]["size"], 4);
+                    Json(serde_json::json!({ "result": true, "status": "ok" }))
+                },
+            ),
+        )
+        .route(
+            "/collections/lss_test/points",
+            axum::routing::put(move |Json(body): Json<serde_json::Value>| {
+                let st = stored_put.clone();
+                async move {
+                    if let Some(pts) = body["points"].as_array() {
+                        st.lock().unwrap().extend(pts.iter().cloned());
+                    }
+                    Json(serde_json::json!({ "result": { "status": "completed" } }))
+                }
+            }),
+        )
+        .route(
+            "/collections/lss_test/points/query",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let st = stored_query.clone();
+                async move {
+                    assert_eq!(body["query"]["fusion"], "rrf");
+                    let pts: Vec<_> = st
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "id": p["id"],
+                                "score": 0.91,
+                                "payload": p["payload"]
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({ "result": { "points": pts } }))
+                }
+            }),
+        );
+
+    let addr = start_test_server(app).await;
+
+    // 1. Verify LightOnOCR-3-4B grounding + HTML chart table -> Markdown conversion.
+    let lighton_cfg = OcrConfig {
+        base_url: Some(format!("http://{addr}")),
+        model: "lightonai/LightOnOCR-3-4B".to_string(),
+        api_key: None,
+        timeout_secs: 10,
+    };
+    let res1 = ocr_image_bytes(
+        b"\x89PNG\r\n\x1a\nFAKEPNG",
+        "image/png",
+        &lighton_cfg,
+        &OcrOptions {
+            mode: OcrMode::Grounding,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res1.engine, "vlm_lightonocr3");
+    assert_eq!(res1.regions.len(), 2);
+    assert!(res1.markdown.contains("| Throughput | 7.8 GB/s |"));
+
+    // 2. Verify GLM-OCR exact Table Recognition prompt.
+    let glm_cfg = OcrConfig {
+        base_url: Some(format!("http://{addr}")),
+        model: "zai-org/GLM-OCR".to_string(),
+        api_key: None,
+        timeout_secs: 10,
+    };
+    let res2 = ocr_image_bytes(
+        b"\x89PNG\r\n\x1a\nFAKEPNG",
+        "image/png",
+        &glm_cfg,
+        &OcrOptions {
+            mode: OcrMode::Table,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res2.engine, "vlm_glm_ocr");
+    assert!(res2.markdown.contains("94.62"));
+
+    // 3. Verify Qdrant hybrid dense + sparse BM25 RRF index & recall end-to-end.
+    let tmp = tempfile::tempdir().unwrap();
+    let doc_path = tmp.path().join("notes.md");
+    tokio::fs::write(
+        &doc_path,
+        "# OCR Benchmarks\n\nLightOnOCR-3-4B and GLM-OCR deliver state of the art table and formula parsing locally.",
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.qdrant.url = Some(format!("http://{addr}"));
+    cfg.qdrant.collection = "lss_test".to_string();
+    cfg.qdrant.embed_url = Some(format!("http://{addr}"));
+
+    let indexed = index_target_into_qdrant(
+        &doc_path.display().to_string(),
+        None,
+        &cfg,
+        None,
+        &lss_core::ingest::IngestOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(indexed.hybrid_dense);
+    assert!(indexed.points_upserted >= 1);
+
+    let recalled = recall_from_qdrant("LightOnOCR table parsing", None, None, 5, &cfg)
+        .await
+        .unwrap();
+    assert!(recalled.hybrid_dense);
+    assert_eq!(recalled.total_hits, indexed.points_upserted);
+    assert!(recalled.hits[0].text.contains("LightOnOCR-3-4B"));
+}

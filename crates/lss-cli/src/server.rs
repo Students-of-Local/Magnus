@@ -68,6 +68,9 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/media/transcript", post(api_media_transcript))
         .route("/v1/decide", post(api_decide))
         .route("/v1/ingest", post(api_ingest))
+        .route("/v1/ocr", post(api_ocr))
+        .route("/v1/index", post(api_index))
+        .route("/v1/recall", post(api_recall))
         .route("/v1/scan", post(api_scan))
         .route("/v1/debrid/resolve", post(api_debrid_resolve))
         .route("/v1/sources", get(api_sources_list).post(api_sources_add))
@@ -703,4 +706,116 @@ async fn api_sources_add(
         "source": saved.redacted(),
         "registry_path": path
     })))
+}
+
+#[derive(Deserialize)]
+struct OcrBody {
+    path: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default = "default_max_ocr_pages")]
+    max_pages: usize,
+    #[serde(default)]
+    json_schema: Option<String>,
+}
+fn default_max_ocr_pages() -> usize {
+    8
+}
+
+async fn api_ocr(
+    State(st): State<AppState>,
+    Json(body): Json<OcrBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let bytes = tokio::fs::read(&body.path).await.map_err(|e| {
+        err_resp(LssError::Io {
+            path: body.path.clone(),
+            message: e.to_string(),
+        })
+    })?;
+    let mode = match body.mode.as_deref().unwrap_or("transcribe") {
+        "grounding" | "layout" => lss_core::ocr::OcrMode::Grounding,
+        "table" => lss_core::ocr::OcrMode::Table,
+        "formula" => lss_core::ocr::OcrMode::Formula,
+        _ => lss_core::ocr::OcrMode::Transcribe,
+    };
+    let opts = lss_core::ocr::OcrOptions {
+        mode,
+        max_pages: body.max_pages,
+        json_schema: body.json_schema,
+        ..Default::default()
+    };
+    let res = if bytes.starts_with(b"%PDF-") {
+        lss_core::ocr::ocr_pdf_bytes(&bytes, &st.cfg.ocr, &opts).await
+    } else {
+        lss_core::ocr::ocr_image_bytes(&bytes, "image/png", &st.cfg.ocr, &opts).await
+    };
+    res.map(|r| Json(json!(r))).map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct IndexBody {
+    target: String,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default = "default_chunk_tokens")]
+    chunk_tokens: usize,
+    #[serde(default)]
+    private_mode: bool,
+    #[serde(default)]
+    use_tor: bool,
+    #[serde(default)]
+    use_proxy: bool,
+}
+
+async fn api_index(
+    State(st): State<AppState>,
+    Json(body): Json<IndexBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let opts = lss_core::ingest::IngestOptions {
+        chunk_tokens: body.chunk_tokens,
+        private_mode: body.private_mode,
+        use_tor: body.use_tor,
+        use_proxy: body.use_proxy,
+        ..Default::default()
+    };
+    lss_core::vector::index_target_into_qdrant(
+        &body.target,
+        body.collection.as_deref(),
+        &st.cfg,
+        Some(&st.proxies),
+        &opts,
+    )
+    .await
+    .map(|r| Json(json!(r)))
+    .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct RecallBody {
+    query: String,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    source_filter: Option<String>,
+    #[serde(default = "default_recall_limit")]
+    limit: usize,
+}
+fn default_recall_limit() -> usize {
+    8
+}
+
+async fn api_recall(
+    State(st): State<AppState>,
+    Json(body): Json<RecallBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    lss_core::vector::recall_from_qdrant(
+        &body.query,
+        body.collection.as_deref(),
+        body.source_filter.as_deref(),
+        body.limit,
+        &st.cfg,
+    )
+    .await
+    .map(|r| Json(json!(r)))
+    .map_err(err_resp)
 }

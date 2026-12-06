@@ -64,7 +64,43 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         ok: ocr_ok,
         detail: ocr_detail,
         hint: (!ocr_ok).then(|| {
-            "Optional: install tesseract + pdftoppm for image & scanned-PDF OCR".to_string()
+            "Optional: install tesseract + pdftoppm for local CPU image/scanned-PDF OCR".to_string()
+        }),
+    });
+
+    let vlm_ocr_ok = lss_core::ocr::check_vlm_health(&cfg.ocr).await;
+    checks.push(CheckItem {
+        name: "vlm_ocr".to_string(),
+        ok: vlm_ocr_ok,
+        detail: if let Some(u) = cfg.ocr.base_url.as_deref() {
+            if vlm_ocr_ok {
+                format!("reachable at {u} ({})", cfg.ocr.model)
+            } else {
+                format!("configured at {u} ({}) but not reachable", cfg.ocr.model)
+            }
+        } else {
+            "not configured (using tesseract CPU fallback)".to_string()
+        },
+        hint: (!vlm_ocr_ok).then(|| {
+            "Optional SOTA OCR: serve lightonai/LightOnOCR-3-4B (vLLM) or ggml-org/GLM-OCR-GGUF (llama-server) and set LSS_OCR_URL + LSS_OCR_MODEL".to_string()
+        }),
+    });
+
+    let qdrant_ok = lss_core::vector::check_qdrant_health(&cfg.qdrant).await;
+    checks.push(CheckItem {
+        name: "qdrant".to_string(),
+        ok: qdrant_ok,
+        detail: if let Some(u) = cfg.qdrant.url.as_deref() {
+            if qdrant_ok {
+                format!("reachable at {u} (collection: {})", cfg.qdrant.collection)
+            } else {
+                format!("configured at {u} but not reachable")
+            }
+        } else {
+            "not configured (in-memory Okapi BM25 active; Qdrant optional for persistent hybrid memory)".to_string()
+        },
+        hint: (!qdrant_ok).then(|| {
+            "Optional: run Qdrant (`docker run -p 6333:6333 qdrant/qdrant`) and set LSS_QDRANT_URL=http://127.0.0.1:6333".to_string()
         }),
     });
 

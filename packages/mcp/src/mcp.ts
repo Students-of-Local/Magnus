@@ -6,7 +6,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 16-tool MCP server for Local Studio Search.
+ * Lean, composable 18-tool MCP server for Local Studio Search.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
@@ -402,6 +402,68 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
           : JSON.stringify(res, null, 2);
       return {
         content: [{ type: "text", text }],
+      };
+    },
+  );
+
+  server.tool(
+    "ocr",
+    "SOTA document OCR over local or remote images and scanned PDFs: routes to LightOnOCR-3-4B (transcription + 0..1000 layout grounding + chart tables) or GLM-OCR (0.9B, #1 OmniDocBench, text/table/formula/JSON schema) when LSS_OCR_URL is configured, with automatic local tesseract fallback.",
+    {
+      target: z.string().min(1).describe("Local image/PDF path or HTTP/HTTPS URL"),
+      mode: z
+        .enum(["transcribe", "grounding", "table", "formula"])
+        .optional()
+        .describe("OCR mode (default 'transcribe')"),
+      maxPages: z.number().int().min(1).max(40).optional().describe("Max PDF pages to OCR (default 8)"),
+      jsonSchema: z.string().optional().describe("Optional JSON schema string for structured OCR extraction"),
+      useProxy: z.boolean().optional(),
+      privateMode: z.boolean().optional(),
+      tor: z.boolean().optional(),
+    },
+    async (args) => {
+      const res = await client.ocr(args);
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`ocr:${args.target}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "vector_memory",
+    "Optional Qdrant REST persistent document memory (zero heavy gRPC deps): action='index' ingests, scans, OCRs, and upserts chunks with native BM25 IDF sparse vectors plus optional dense embeddings; action='recall' runs hybrid dense+BM25 RRF queries.",
+    {
+      action: z.enum(["index", "recall"]).describe("'index' upserts a file/URL; 'recall' queries stored chunks"),
+      target: z.string().optional().describe("File path or URL to index (required for action='index')"),
+      query: z.string().optional().describe("Search query (required for action='recall')"),
+      collection: z.string().optional().describe("Qdrant collection name override"),
+      sourceFilter: z.string().optional().describe("Optional payload source filter for recall"),
+      limit: z.number().int().min(1).max(50).optional().describe("Max recall hits (default 8)"),
+      chunkTokens: z.number().int().min(100).max(2000).optional(),
+      useProxy: z.boolean().optional(),
+      privateMode: z.boolean().optional(),
+      tor: z.boolean().optional(),
+    },
+    async (args) => {
+      if (args.action === "index") {
+        const res = await client.vectorIndex({
+          target: args.target ?? "",
+          collection: args.collection,
+          chunkTokens: args.chunkTokens,
+          useProxy: args.useProxy,
+          privateMode: args.privateMode,
+          tor: args.tor,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+      const res = await client.vectorRecall({
+        query: args.query ?? "",
+        collection: args.collection,
+        sourceFilter: args.sourceFilter,
+        limit: args.limit,
+      });
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`recall:${args.query ?? ""}`, res) }],
       };
     },
   );

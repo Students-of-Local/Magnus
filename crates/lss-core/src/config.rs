@@ -23,6 +23,10 @@ pub struct Config {
     pub debrid: DebridConfig,
     #[serde(default)]
     pub media: MediaConfig,
+    #[serde(default)]
+    pub ocr: OcrConfig,
+    #[serde(default)]
+    pub qdrant: QdrantConfig,
 }
 
 impl fmt::Debug for Config {
@@ -38,6 +42,9 @@ impl fmt::Debug for Config {
             .field("proxy_free_enabled", &self.proxy.enable_free_proxies)
             .field("x_accounts_count", &self.x.accounts.len())
             .field("debrid_configured", &self.debrid.configured_providers())
+            .field("ocr_url", &self.ocr.base_url)
+            .field("ocr_model", &self.ocr.model)
+            .field("qdrant_url", &self.qdrant.url)
             .finish()
     }
 }
@@ -306,6 +313,76 @@ impl Default for MediaConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrConfig {
+    /// Optional OpenAI-compatible VLM OCR server URL (vLLM / llama-server / SGLang / Ollama)
+    /// serving LightOnOCR-3-4B, LightOnOCR-3-0.8B, or GLM-OCR.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Model ID (auto-selects LightOnOCR-3 or GLM-OCR exact wire prompt rules).
+    #[serde(default = "default_ocr_model")]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_ocr_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            model: default_ocr_model(),
+            api_key: None,
+            timeout_secs: default_ocr_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QdrantConfig {
+    /// Optional Qdrant REST URL (for example http://127.0.0.1:6333) for persistent hybrid dense+BM25 recall.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_qdrant_collection")]
+    pub collection: String,
+    /// Optional OpenAI-compatible `/v1/embeddings` endpoint (e.g. local llama-server --embeddings).
+    #[serde(default)]
+    pub embed_url: Option<String>,
+    #[serde(default = "default_embed_model")]
+    pub embed_model: String,
+    #[serde(default)]
+    pub embed_api_key: Option<String>,
+}
+
+impl Default for QdrantConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            api_key: None,
+            collection: default_qdrant_collection(),
+            embed_url: None,
+            embed_model: default_embed_model(),
+            embed_api_key: None,
+        }
+    }
+}
+
+fn default_ocr_model() -> String {
+    "lightonai/LightOnOCR-3-4B".to_string()
+}
+fn default_ocr_timeout_secs() -> u64 {
+    60
+}
+fn default_qdrant_collection() -> String {
+    "lss_documents".to_string()
+}
+fn default_embed_model() -> String {
+    "text-embedding-3-small".to_string()
+}
+
 fn default_timeout_secs() -> u64 {
     20
 }
@@ -489,6 +566,51 @@ impl Config {
             && !v.is_empty()
         {
             self.search.amazon_domain = v;
+        }
+        if let Ok(v) = std::env::var("LSS_OCR_URL")
+            && !v.is_empty()
+        {
+            self.ocr.base_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_OCR_MODEL")
+            && !v.is_empty()
+        {
+            self.ocr.model = v;
+        }
+        if let Ok(v) = std::env::var("LSS_OCR_API_KEY")
+            && !v.is_empty()
+        {
+            self.ocr.api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_QDRANT_URL")
+            && !v.is_empty()
+        {
+            self.qdrant.url = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_QDRANT_API_KEY")
+            && !v.is_empty()
+        {
+            self.qdrant.api_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_QDRANT_COLLECTION")
+            && !v.is_empty()
+        {
+            self.qdrant.collection = v;
+        }
+        if let Ok(v) = std::env::var("LSS_EMBED_URL")
+            && !v.is_empty()
+        {
+            self.qdrant.embed_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("LSS_EMBED_MODEL")
+            && !v.is_empty()
+        {
+            self.qdrant.embed_model = v;
+        }
+        if let Ok(v) = std::env::var("LSS_EMBED_API_KEY")
+            && !v.is_empty()
+        {
+            self.qdrant.embed_api_key = Some(v);
         }
         if let Ok(v) = std::env::var("LSS_LIQUID_URL")
             && !v.is_empty()

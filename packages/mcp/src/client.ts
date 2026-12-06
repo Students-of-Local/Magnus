@@ -631,6 +631,56 @@ export class LssClient {
     return this.execJson<Record<string, unknown>>(args);
   }
 
+  async ocr(params: {
+    target: string;
+    mode?: "transcribe" | "grounding" | "table" | "formula";
+    maxPages?: number;
+    jsonSchema?: string;
+    useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("ocr", params.target);
+    if (params.mode) args.push("--mode", params.mode);
+    if (params.maxPages) args.push("--max-pages", String(params.maxPages));
+    if (params.jsonSchema) args.push("--json-schema", params.jsonSchema);
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
+  async vectorIndex(params: {
+    target: string;
+    collection?: string;
+    chunkTokens?: number;
+    useProxy?: boolean;
+    privateMode?: boolean;
+    tor?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const args: string[] = [];
+    if (params.privateMode) args.push("--private");
+    if (params.tor) args.push("--tor");
+    args.push("index", params.target);
+    if (params.collection) args.push("--collection", params.collection);
+    if (params.chunkTokens) args.push("--chunk-tokens", String(params.chunkTokens));
+    if (params.useProxy) args.push("--proxy");
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
+  async vectorRecall(params: {
+    query: string;
+    collection?: string;
+    sourceFilter?: string;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const args = ["recall", params.query, "--limit", String(params.limit ?? 8)];
+    if (params.collection) args.push("--collection", params.collection);
+    if (params.sourceFilter) args.push("--source-filter", params.sourceFilter);
+    return this.execJson<Record<string, unknown>>(args);
+  }
+
   async doctor(): Promise<DoctorReport> {
     return this.execJson<DoctorReport>(["doctor"]);
   }

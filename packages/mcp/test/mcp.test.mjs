@@ -102,7 +102,7 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
-test("MCP server over stdio exposes all 16 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
+test("MCP server over stdio exposes all 18 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   const tmpSourcesFile = path.join(mkdtempSync(path.join(tmpdir(), "lss-mcp-src-")), "sources.json");
   const transport = new StdioClientTransport({
@@ -131,12 +131,14 @@ test("MCP server over stdio exposes all 16 tools, manages custom sources, scans 
       "extract",
       "ingest",
       "media_find",
+      "ocr",
       "research",
       "scan",
       "scrape",
       "search",
       "similar",
       "source_manage",
+      "vector_memory",
       "x_search",
     ]);
 

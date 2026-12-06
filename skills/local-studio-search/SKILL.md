@@ -55,11 +55,14 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss source test mylib --query "linear algebra" --json
    lss archive catalog "topic" --url "https://catalog.example.org" --json
    ```
-3. **Firecrawl-class scrape, zero-LLM structured extract, crawl, `llms.txt` map & unstructured ingestion** (PDF/OCR/EPUB/DOCX/CSV/RSS + BM25 chunks):
+3. **Firecrawl-class scrape, zero-LLM structured extract, SOTA VLM OCR, Qdrant hybrid memory & ingestion**:
    ```bash
    lss scrape "https://example.com/article" --json
    lss extract "https://example.com/page" --fields "title,author,date,price,license,summary" --json
+   lss ocr ./scan.pdf --mode grounding --json
    lss ingest "https://arxiv.org/pdf/1706.03762" --query "multi-head attention" --top-chunks 4 --json
+   lss index "https://arxiv.org/pdf/1706.03762" --json
+   lss recall "multi-head attention" --json
    lss crawl "https://docs.example.com" --depth 2 --max-pages 15 --json
    lss map "https://docs.example.com" --json
    ```
