@@ -176,6 +176,9 @@ enum Commands {
         max_chars: usize,
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
+        /// Include raw HTML body in JSON output (useful for archival snapshots)
+        #[arg(long)]
+        raw_html: bool,
     },
 
     /// Bounded concurrent site crawler
@@ -446,9 +449,30 @@ enum XAction {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
+        /// Chronological Latest tab instead of Top (for Scweet-style archiving)
+        #[arg(long)]
+        latest: bool,
+        /// Require configured [[x.accounts]] and fail closed instead of falling back to Nitter/web
+        #[arg(long)]
+        auth_only: bool,
+        /// Maximum GraphQL cursor pages to walk (1..=20)
+        #[arg(long, default_value_t = 1)]
+        max_pages: usize,
     },
     Tweet {
         /// Tweet URL or numeric ID
+        target: String,
+    },
+    /// Walk upward through reply parents (oldest first) via GraphQL or zero-login syndication
+    Thread {
+        /// Tweet URL or numeric ID
+        target: String,
+        #[arg(long, default_value_t = 10)]
+        max_posts: usize,
+    },
+    /// Fetch an X Article by tweet/article URL or numeric status ID
+    Article {
+        /// Article tweet URL or numeric status ID
         target: String,
     },
 }
@@ -872,6 +896,7 @@ async fn run(cli: Cli) -> Result<()> {
             proxy,
             max_chars,
             concurrency,
+            raw_html,
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
@@ -880,6 +905,7 @@ async fn run(cli: Cli) -> Result<()> {
                 private_mode: global_private,
                 use_tor: global_tor,
                 max_markdown_chars: max_chars,
+                include_raw_html: raw_html,
             };
             if urls.len() == 1 {
                 let res = scrape_url(&urls[0], &cfg, Some(&proxies), &opts).await?;
@@ -1001,7 +1027,13 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::X { action } => match action {
-            XAction::Search { query, limit } => {
+            XAction::Search {
+                query,
+                limit,
+                latest,
+                auth_only,
+                max_pages,
+            } => {
                 if global_private || global_tor {
                     // Enforce fail-closed privacy check before touching X/Nitter/index endpoints.
                     let _ = resolve_transport(
@@ -1014,7 +1046,17 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await?;
                 }
-                let res = x::search_x(&query, limit, &cfg, Some(&proxies)).await?;
+                let opts = x::XSearchOptions {
+                    limit,
+                    product: if latest {
+                        "Latest".to_string()
+                    } else {
+                        "Top".to_string()
+                    },
+                    auth_only,
+                    max_pages,
+                };
+                let res = x::search_x_with_options(&query, &opts, &cfg, Some(&proxies)).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap());
                 } else {
@@ -1046,7 +1088,15 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await?;
                 }
-                let post = x::fetch_tweet_by_id(&target, &cfg).await?;
+                let post = match x::lookup_tweet_outcome(&target, &cfg, Some(&proxies)).await? {
+                    x::XLookupOutcome::Found(p) => *p,
+                    x::XLookupOutcome::Missing { id, reason } => {
+                        return Err(LssError::Parse {
+                            source_name: "x".to_string(),
+                            message: format!("tweet {id} unavailable ({reason})"),
+                        });
+                    }
+                };
                 if cli.json {
                     println!(
                         "{}",
@@ -1059,6 +1109,83 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     let body = format!("@{} ({})\n{}", post.author_handle, post.url, post.text);
                     println!("{}", wrap_untrusted_content(&post.url, &body));
+                }
+            }
+            XAction::Thread { target, max_posts } => {
+                if global_private || global_tor {
+                    let _ = resolve_transport(
+                        global_private,
+                        global_tor,
+                        false,
+                        None,
+                        &cfg,
+                        Some(&proxies),
+                    )
+                    .await?;
+                }
+                let thread = x::fetch_thread(&target, max_posts, &cfg, Some(&proxies)).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&thread).unwrap());
+                } else {
+                    let mut body = String::new();
+                    for p in &thread.posts {
+                        body.push_str(&format!("@{} ({})\n{}\n\n", p.author_handle, p.url, p.text));
+                    }
+                    println!(
+                        "X thread ({} posts, complete={} in {}ms)\n\n{}",
+                        thread.posts.len(),
+                        thread.complete,
+                        thread.elapsed_ms,
+                        wrap_untrusted_content("x_thread", &body)
+                    );
+                }
+            }
+            XAction::Article { target } => {
+                if global_private || global_tor {
+                    let _ = resolve_transport(
+                        global_private,
+                        global_tor,
+                        false,
+                        None,
+                        &cfg,
+                        Some(&proxies),
+                    )
+                    .await?;
+                }
+                let post = match x::lookup_tweet_outcome(&target, &cfg, Some(&proxies)).await? {
+                    x::XLookupOutcome::Found(p) => *p,
+                    x::XLookupOutcome::Missing { id, reason } => {
+                        return Err(LssError::Parse {
+                            source_name: "x_article".to_string(),
+                            message: format!("article tweet {id} unavailable ({reason})"),
+                        });
+                    }
+                };
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "safety_notice": UNTRUSTED_DATA_NOTICE,
+                            "post": post,
+                            "article": post.article
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let title = post
+                        .article
+                        .as_ref()
+                        .and_then(|a| a.title.as_deref())
+                        .unwrap_or("X Article");
+                    let text = post
+                        .article
+                        .as_ref()
+                        .and_then(|a| a.plain_text.as_deref().or(a.preview_text.as_deref()))
+                        .unwrap_or(&post.text);
+                    println!(
+                        "{}",
+                        wrap_untrusted_content(&post.url, &format!("# {title}\n\n{text}"))
+                    );
                 }
             }
         },

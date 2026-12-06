@@ -454,6 +454,7 @@ async fn api_scrape(
         private_mode: body.private_mode,
         use_tor: body.use_tor,
         max_markdown_chars: body.max_markdown_chars,
+        include_raw_html: false,
     };
     scrape_url(&body.url, &st.cfg, Some(&st.proxies), &opts)
         .await
