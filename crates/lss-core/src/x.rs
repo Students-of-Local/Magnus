@@ -12,10 +12,11 @@ use crate::search::web::{search_ddg, strip_simple_html_tags};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 use crate::types::{XArticle, XMedia, XMissingPost, XPost, XSearchResponse, XThreadResponse};
 
-/// Default GraphQL query IDs (X rotates query IDs periodically; override via
-/// `LSS_X_SEARCH_QUERY_ID` and `LSS_X_TWEET_QUERY_ID` without rebuilding).
-const DEFAULT_SEARCH_TIMELINE_QID: &str = "nK1dw4oV3k4w5TdtcAdSww";
-const DEFAULT_TWEET_BY_ID_QID: &str = "xOhkmRac04YFZmOzU9PJHg";
+/// Default GraphQL query IDs from X's web client (X rotates query IDs periodically;
+/// override via `LSS_X_SEARCH_QUERY_ID` and `LSS_X_TWEET_QUERY_ID` without rebuilding).
+const DEFAULT_SEARCH_TIMELINE_QID: &str = "QpEaoQd4jrW8rPdMhYNQgA";
+const DEFAULT_SEARCH_OPERATION: &str = "SearchByRawQuery";
+const DEFAULT_TWEET_BY_ID_QID: &str = "pyHCkM-yACMjHTdPLXruSQ";
 
 #[derive(Debug, Clone)]
 pub struct XSearchOptions {
@@ -437,7 +438,31 @@ fn build_x_auth_headers(account: &XAccount, bearer_token: &str) -> Result<Header
         HeaderValue::from_static("OAuth2Session"),
     );
     headers.insert("x-twitter-active-user", HeaderValue::from_static("yes"));
+    headers.insert("x-twitter-client-language", HeaderValue::from_static("en"));
+    headers.insert("origin", HeaderValue::from_static("https://x.com"));
+    headers.insert("referer", HeaderValue::from_static("https://x.com/"));
     Ok(headers)
+}
+
+fn relay_provided_vars() -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert(
+        "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider".to_string(),
+        Value::Bool(true),
+    );
+    for k in [
+        "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider",
+        "__relay_internal__pv__replydownvoteenabledrelayprovider",
+        "__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider",
+        "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider",
+        "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider",
+        "__relay_internal__pv__liveeventpostcontextenabledrelayprovider",
+        "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
+        "__relay_internal__pv__timelineuserbioautotranslationrelayprovider",
+    ] {
+        m.insert(k.to_string(), Value::Bool(false));
+    }
+    m
 }
 
 fn graphql_features() -> Value {
@@ -471,6 +496,8 @@ async fn search_x_graphql_paginated(
     let client = build_client(net, proxy_url)?;
     let qid = std::env::var("LSS_X_SEARCH_QUERY_ID")
         .unwrap_or_else(|_| DEFAULT_SEARCH_TIMELINE_QID.to_string());
+    let op_name = std::env::var("LSS_X_SEARCH_OPERATION")
+        .unwrap_or_else(|_| DEFAULT_SEARCH_OPERATION.to_string());
     let headers = build_x_auth_headers(account, bearer_token)?;
     let features = graphql_features();
     let product_val = if product.eq_ignore_ascii_case("latest") {
@@ -488,18 +515,25 @@ async fn search_x_graphql_paginated(
             break;
         }
         let remaining = limit - all_posts.len();
-        let mut variables = json!({
-            "rawQuery": query,
-            "count": remaining.clamp(1, 40),
-            "querySource": "typed_query",
-            "product": product_val
-        });
+        let mut vars_map = relay_provided_vars();
+        vars_map.insert("rawQuery".to_string(), Value::String(query.to_string()));
+        vars_map.insert("count".to_string(), Value::from(remaining.clamp(1, 40)));
+        vars_map.insert(
+            "querySource".to_string(),
+            Value::String("typed_query".to_string()),
+        );
+        vars_map.insert(
+            "product".to_string(),
+            Value::String(product_val.to_string()),
+        );
+        vars_map.insert("withMediaGridTweet".to_string(), Value::Bool(false));
         if let Some(c) = cursor.as_deref() {
-            variables["cursor"] = Value::String(c.to_string());
+            vars_map.insert("cursor".to_string(), Value::String(c.to_string()));
         }
+        let variables = Value::Object(vars_map);
 
         let url = format!(
-            "https://x.com/i/api/graphql/{qid}/SearchTimeline?variables={}&features={}",
+            "https://x.com/i/api/graphql/{qid}/{op_name}?variables={}&features={}",
             urlencoding_component(&variables.to_string()),
             urlencoding_component(&features.to_string()),
         );
@@ -528,9 +562,16 @@ async fn search_x_graphql_paginated(
             });
         }
         if !resp.status().is_success() {
+            let body_snippet: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
             return Err(LssError::Upstream {
                 provider: "x_graphql".to_string(),
-                message: format!("HTTP {status}"),
+                message: format!("HTTP {status}: {body_snippet}"),
             });
         }
 
@@ -573,12 +614,11 @@ async fn fetch_tweet_graphql(
     let qid = std::env::var("LSS_X_TWEET_QUERY_ID")
         .unwrap_or_else(|_| DEFAULT_TWEET_BY_ID_QID.to_string());
     let headers = build_x_auth_headers(account, bearer_token)?;
-    let variables = json!({
-        "tweetId": tweet_id,
-        "withCommunity": false,
-        "includePromotedContent": false,
-        "withVoice": false
-    });
+    let mut vars_map = relay_provided_vars();
+    vars_map.insert("restId".to_string(), Value::String(tweet_id.to_string()));
+    vars_map.insert("tweetId".to_string(), Value::String(tweet_id.to_string()));
+    vars_map.insert("withFocalTweet".to_string(), Value::Bool(true));
+    let variables = Value::Object(vars_map);
     let field_toggles = json!({
         "withArticleRichContentState": true,
         "withArticlePlainText": true,
@@ -610,7 +650,10 @@ async fn fetch_tweet_graphql(
         source_name: "x_graphql".to_string(),
         message: e.to_string(),
     })?;
-    let Some(result) = val.pointer("/data/tweetResult/result") else {
+    let Some(result) = val
+        .pointer("/data/tweet_result_by_rest_id/result")
+        .or_else(|| val.pointer("/data/tweetResult/result"))
+    else {
         return Ok(XLookupOutcome::Missing {
             id: tweet_id.to_string(),
             reason: "not_found".to_string(),
@@ -662,7 +705,10 @@ pub fn parse_graphql_search_page(val: &Value, limit: usize) -> (Vec<XPost>, Opti
             if posts.len() >= limit {
                 continue;
             }
-            let Some(result) = entry.pointer("/content/itemContent/tweet_results/result") else {
+            let Some(result) = entry
+                .pointer("/content/content/tweet_results/result")
+                .or_else(|| entry.pointer("/content/itemContent/tweet_results/result"))
+            else {
                 continue;
             };
             if let Some(post) = parse_graphql_tweet_obj(result, false) {
@@ -674,9 +720,14 @@ pub fn parse_graphql_search_page(val: &Value, limit: usize) -> (Vec<XPost>, Opti
 }
 
 fn extract_bottom_cursor(entry: &Value) -> Option<String> {
-    let entry_id = entry.get("entryId").and_then(|v| v.as_str()).unwrap_or("");
+    let entry_id = entry
+        .get("entry_id")
+        .or_else(|| entry.get("entryId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let ctype = entry
-        .pointer("/content/cursorType")
+        .pointer("/content/cursor_type")
+        .or_else(|| entry.pointer("/content/cursorType"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if ctype.eq_ignore_ascii_case("bottom") || entry_id.starts_with("cursor-bottom-") {
@@ -691,8 +742,14 @@ fn extract_bottom_cursor(entry: &Value) -> Option<String> {
 
 pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
     let tweet_obj = result.get("tweet").unwrap_or(result);
-    let legacy = tweet_obj.get("legacy")?;
-    let id = legacy.get("id_str").and_then(|v| v.as_str())?.to_string();
+    let legacy = tweet_obj.get("legacy");
+    let details = tweet_obj.get("details");
+    let counts = tweet_obj.get("counts");
+    let id = tweet_obj
+        .get("rest_id")
+        .or_else(|| legacy.and_then(|l| l.get("id_str")))
+        .and_then(|v| v.as_str())?
+        .to_string();
     if id.is_empty() {
         return None;
     }
@@ -700,15 +757,28 @@ pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
     let note_text = tweet_obj
         .pointer("/note_tweet/note_tweet_results/result/text")
         .and_then(|v| v.as_str());
-    let raw_text = note_text.or_else(|| legacy.get("full_text").and_then(|v| v.as_str()))?;
+    let raw_text = note_text
+        .or_else(|| {
+            details
+                .and_then(|d| d.get("full_text"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            legacy
+                .and_then(|l| l.get("full_text"))
+                .and_then(|v| v.as_str())
+        })?;
     if raw_text.is_empty() {
         return None;
     }
 
     let url_entities = tweet_obj
         .pointer("/note_tweet/note_tweet_results/result/entity_set/urls")
-        .or_else(|| legacy.pointer("/entities/urls"));
-    let media_entities = legacy.pointer("/entities/media");
+        .or_else(|| tweet_obj.get("url_entities"))
+        .or_else(|| legacy.and_then(|l| l.pointer("/entities/urls")));
+    let media_entities = tweet_obj
+        .get("media_entities2")
+        .or_else(|| legacy.and_then(|l| l.pointer("/entities/media")));
     let (expanded_text, links) =
         expand_tweet_text_and_links(raw_text, url_entities, media_entities);
 
@@ -726,7 +796,8 @@ pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
         .and_then(|v| v.as_str())
         .map(|s| sanitize_external_text(s, 120));
     let verified = user_res
-        .and_then(|u| u.get("is_blue_verified"))
+        .and_then(|u| u.pointer("/verification/is_blue_verified"))
+        .or_else(|| user_res.and_then(|u| u.get("is_blue_verified")))
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || user_legacy
@@ -734,16 +805,33 @@ pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-    let (media, media_urls) = extract_media_list(legacy.pointer("/extended_entities/media"));
+    let (media, media_urls) = extract_media_list(
+        tweet_obj
+            .get("media_entities2")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            .or_else(|| legacy.and_then(|l| l.pointer("/extended_entities/media"))),
+    );
     let quoted = if nested {
         None
     } else {
         tweet_obj
             .pointer("/quoted_status_result/result")
+            .or_else(|| tweet_obj.pointer("/quoted_tweet_results/result"))
             .and_then(|q| parse_graphql_tweet_obj(q, true))
             .map(Box::new)
     };
     let article = parse_graphql_article(tweet_obj);
+    let created_at = legacy
+        .and_then(|l| l.get("created_at"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            details
+                .and_then(|d| d.get("created_at_ms"))
+                .and_then(|v| v.as_i64())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string())
+        });
 
     Some(XPost {
         url: format!("https://x.com/{handle}/status/{id}"),
@@ -752,12 +840,9 @@ pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
         author_name: name,
         author_verified: verified,
         text: sanitize_external_text(&expanded_text, 16_000),
-        created_at: legacy
-            .get("created_at")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        created_at,
         lang: legacy
-            .get("lang")
+            .and_then(|l| l.get("lang"))
             .and_then(|v| v.as_str())
             .map(String::from),
         truncated: false,
@@ -765,30 +850,38 @@ pub fn parse_graphql_tweet_obj(result: &Value, nested: bool) -> Option<XPost> {
             .pointer("/edit_control/edit_tweet_ids")
             .and_then(|v| v.as_array())
             .is_some_and(|a| a.len() > 1),
-        likes: legacy
-            .get("favorite_count")
+        likes: counts
+            .and_then(|c| c.get("favorite_count"))
+            .or_else(|| legacy.and_then(|l| l.get("favorite_count")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
-        reposts: legacy
-            .get("retweet_count")
+        reposts: counts
+            .and_then(|c| c.get("retweet_count"))
+            .or_else(|| legacy.and_then(|l| l.get("retweet_count")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
-        replies: legacy
-            .get("reply_count")
+        replies: counts
+            .and_then(|c| c.get("reply_count"))
+            .or_else(|| legacy.and_then(|l| l.get("reply_count")))
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
         views: tweet_obj
             .pointer("/views/count")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
             .unwrap_or(0),
-        in_reply_to_id: legacy
-            .get("in_reply_to_status_id_str")
+        in_reply_to_id: details
+            .and_then(|d| d.get("in_reply_to_status_id_str"))
+            .or_else(|| legacy.and_then(|l| l.get("in_reply_to_status_id_str")))
+            .or_else(|| tweet_obj.pointer("/reply_to_status_results/rest_id"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from),
-        in_reply_to_handle: legacy
-            .get("in_reply_to_screen_name")
+        in_reply_to_handle: details
+            .and_then(|d| d.get("in_reply_to_screen_name"))
+            .or_else(|| legacy.and_then(|l| l.get("in_reply_to_screen_name")))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from),
@@ -824,17 +917,23 @@ fn parse_graphql_article(tweet_obj: &Value) -> Option<XArticle> {
         .map(|s| sanitize_external_text(s, 200_000))
         .or_else(|| extract_article_content_state_text(art));
     let cover_image_url = art
-        .pointer("/cover_media/media_info/original_img_url")
+        .pointer("/cover_media_results/result/media_info/original_img_url")
+        .or_else(|| art.pointer("/cover_media/media_info/original_img_url"))
         .and_then(|v| v.as_str())
         .map(String::from);
     let mut media_urls = Vec::new();
     if let Some(cover) = &cover_image_url {
         media_urls.push(cover.clone());
     }
-    if let Some(entities) = art.get("media_entities").and_then(|v| v.as_array()) {
+    if let Some(entities) = art
+        .get("media_entities_results")
+        .or_else(|| art.get("media_entities"))
+        .and_then(|v| v.as_array())
+    {
         for m in entities {
             if let Some(u) = m
-                .pointer("/media_info/original_img_url")
+                .pointer("/result/media_info/original_img_url")
+                .or_else(|| m.pointer("/media_info/original_img_url"))
                 .and_then(|v| v.as_str())
                 && !media_urls.iter().any(|x| x == u)
             {
@@ -1442,6 +1541,90 @@ mod tests {
         assert_eq!(
             build_web_index_x_query("from:example since:2026-01-01 until:2026-02-01 rust"),
             "site:x.com/example/status rust"
+        );
+    }
+
+    #[test]
+    fn parses_xweb_relay_search_entry_and_article_cover() {
+        let sample: Value = serde_json::from_str(
+            r#"{
+            "data": {
+                "search_by_raw_query": {
+                    "search_timeline": {
+                        "timeline": {
+                            "instructions": [{
+                                "entries": [
+                                    {
+                                        "entry_id": "tweet-2129396755322093835",
+                                        "content": {
+                                            "content": {
+                                                "tweet_results": {
+                                                    "result": {
+                                                        "rest_id": "2129396755322093835",
+                                                        "core": {
+                                                            "user_results": {
+                                                                "result": {
+                                                                    "core": { "screen_name": "example_user", "name": "Example" },
+                                                                    "verification": { "is_blue_verified": true }
+                                                                }
+                                                            }
+                                                        },
+                                                        "details": {
+                                                            "full_text": "Read https://t.co/abc",
+                                                            "created_at_ms": 1796184496000
+                                                        },
+                                                        "counts": { "favorite_count": 11, "retweet_count": 2, "reply_count": 3 },
+                                                        "views": { "count": 400 },
+                                                        "url_entities": [{ "url": "https://t.co/abc", "expanded_url": "https://x.com/i/article/900" }],
+                                                        "legacy": { "lang": "en" },
+                                                        "article": {
+                                                            "article_results": {
+                                                                "result": {
+                                                                    "rest_id": "900",
+                                                                    "title": "Relay Article",
+                                                                    "cover_media_results": {
+                                                                        "result": { "media_info": { "original_img_url": "https://pbs.twimg.com/media/c.jpg" } }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "entry_id": "cursor-bottom-0",
+                                        "content": { "cursor_type": "Bottom", "value": "NEXT_CUR" }
+                                    }
+                                ]
+                            }]
+                        }
+                    }
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let (posts, cursor) = parse_graphql_search_page(&sample, 5);
+        assert_eq!(cursor.as_deref(), Some("NEXT_CUR"));
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].id, "2129396755322093835");
+        assert_eq!(posts[0].author_handle, "example_user");
+        assert!(posts[0].author_verified);
+        assert_eq!(
+            posts[0].created_at.as_deref(),
+            Some("2026-12-02T04:08:16.000Z")
+        );
+        assert_eq!(posts[0].likes, 11);
+        assert_eq!(posts[0].views, 400);
+        assert_eq!(posts[0].links, vec!["https://x.com/i/article/900"]);
+        assert_eq!(
+            posts[0]
+                .article
+                .as_ref()
+                .and_then(|a| a.cover_image_url.as_deref()),
+            Some("https://pbs.twimg.com/media/c.jpg")
         );
     }
 }
