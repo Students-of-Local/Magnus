@@ -18,6 +18,7 @@ use lss_core::ingest::{self, IngestOptions};
 use lss_core::liquid::{self, DecisionQuestion, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
+use lss_core::reddit;
 use lss_core::research::{ResearchOptions, deep_research};
 use lss_core::scanner::{self, CustomSigDb};
 use lss_core::search::custom_sources::{self, CustomSourceSpec};
@@ -33,7 +34,7 @@ use std::path::PathBuf;
 #[command(
     name = "lss",
     version,
-    about = "Local Studio Search: ultralightweight Rust agent search, crawl, archive, X, media, debrid, and Liquid d1 multimodal decision engine"
+    about = "Local Studio Search: single-binary Rust search, crawl, archive, social (X, Reddit, Bluesky), media, and local multimodal decision engine"
 )]
 struct Cli {
     /// Path to config.toml (defaults to ~/.config/local-studio-search/config.toml)
@@ -59,10 +60,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, HN, GitHub, Amazon, X, and media
+    /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets: web, social, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
@@ -176,6 +177,9 @@ enum Commands {
         max_chars: usize,
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
+        /// Include raw HTML body in JSON output (`raw_html`) alongside extracted Markdown
+        #[arg(long)]
+        raw_html: bool,
     },
 
     /// Bounded concurrent site crawler
@@ -200,10 +204,16 @@ enum Commands {
         limit: usize,
     },
 
-    /// X / Twitter scraping (Scweet-style GraphQL cookie+proxy pool, syndication, Nitter RSS, web fallback)
+    /// Public zero-ban X / Twitter lookup (official API v2 BYOK, FxTwitter/Syndication/oEmbed, Nitter RSS, Wayback, host-filtered index)
     X {
         #[command(subcommand)]
         action: XAction,
+    },
+
+    /// Ban-free Reddit search, subreddit listing, and thread reader (OAuth BYOK, old.reddit.com RSS, Arctic Shift, host-filtered web)
+    Reddit {
+        #[command(subcommand)]
+        action: RedditAction,
     },
 
     /// Video and audio search, inspection, download, and ffmpeg clip extraction (yt-dlp)
@@ -442,14 +452,69 @@ enum CacheAction {
 
 #[derive(Subcommand)]
 enum XAction {
+    /// Search X posts (official API v2 BYOK -> public Nitter RSS -> host-filtered web index)
     Search {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
+        /// Prefer latest/chronological ordering where supported (official API v2 recency sort)
+        #[arg(long)]
+        latest: bool,
+        /// Max pagination pages for official API v2 search (1..=10)
+        #[arg(long, default_value_t = 1)]
+        max_pages: usize,
     },
-    Tweet {
-        /// Tweet URL or numeric ID
+    /// Fetch a single post by URL or numeric ID (API v2 BYOK -> FxTwitter/Syndication/oEmbed -> Wayback)
+    #[command(visible_alias = "tweet")]
+    Post {
+        /// Post URL or numeric ID
         target: String,
+    },
+    /// Walk upward through parent replies to reconstruct a thread oldest-first
+    Thread {
+        /// Leaf post URL or numeric ID
+        target: String,
+        /// Maximum parent hops (1..=50)
+        #[arg(long, default_value_t = 20)]
+        max_depth: usize,
+    },
+    /// Extract an X Article (title, preview, full text, cover and inline media) from a post URL or ID
+    Article {
+        /// Post URL or numeric ID containing an X Article
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RedditAction {
+    /// Search Reddit posts (OAuth BYOK -> old.reddit.com RSS -> Arctic Shift -> host-filtered web)
+    Search {
+        query: String,
+        /// Optional subreddit filter (e.g. rust or r/rust)
+        #[arg(long, short = 'r')]
+        subreddit: Option<String>,
+        /// Sort order: relevance (default), new, top, comments, hot
+        #[arg(long, default_value = "relevance")]
+        sort: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    /// List posts from a subreddit via official RSS / Arctic Shift / OAuth
+    Sub {
+        /// Subreddit name (e.g. rust or r/rust)
+        subreddit: String,
+        /// Sort order: hot (default), new, top, rising
+        #[arg(long, default_value = "hot")]
+        sort: String,
+        #[arg(long, short, default_value_t = 12)]
+        limit: usize,
+    },
+    /// Read a Reddit post and its comments by URL or post ID
+    Thread {
+        /// Reddit thread URL, redd.it link, or post ID
+        target: String,
+        #[arg(long, short, default_value_t = 30)]
+        limit: usize,
     },
 }
 
@@ -872,14 +937,16 @@ async fn run(cli: Cli) -> Result<()> {
             proxy,
             max_chars,
             concurrency,
+            raw_html,
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
-                fallback_archive: !no_archive && !(global_private || global_tor),
+                fallback_archive: !(no_archive || global_private || global_tor),
                 use_proxy: proxy,
                 private_mode: global_private,
                 use_tor: global_tor,
                 max_markdown_chars: max_chars,
+                include_raw_html: raw_html,
             };
             if urls.len() == 1 {
                 let res = scrape_url(&urls[0], &cfg, Some(&proxies), &opts).await?;
@@ -1000,68 +1067,248 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::X { action } => match action {
-            XAction::Search { query, limit } => {
-                if global_private || global_tor {
-                    // Enforce fail-closed privacy check before touching X/Nitter/index endpoints.
-                    let _ = resolve_transport(
-                        global_private,
-                        global_tor,
-                        false,
-                        None,
-                        &cfg,
-                        Some(&proxies),
-                    )
-                    .await?;
-                }
-                let res = x::search_x(&query, limit, &cfg, Some(&proxies)).await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
-                } else {
-                    let mut body = String::new();
-                    for p in &res.posts {
-                        body.push_str(&format!(
-                            "@{} ({}) [likes:{} reposts:{}]\n{}\n\n",
-                            p.author_handle, p.url, p.likes, p.reposts, p.text
-                        ));
+        Commands::X { action } => {
+            if global_private || global_tor {
+                let _ = resolve_transport(
+                    global_private,
+                    global_tor,
+                    false,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+            }
+            match action {
+                XAction::Search {
+                    query,
+                    limit,
+                    latest,
+                    max_pages,
+                } => {
+                    let opts = x::XSearchOptions {
+                        limit,
+                        latest,
+                        max_pages,
+                    };
+                    let res = x::search_x_with_options(&query, &opts, &cfg, Some(&proxies)).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    } else {
+                        let mut body = String::new();
+                        for p in &res.posts {
+                            body.push_str(&format!(
+                                "@{} ({}) [likes:{} reposts:{}]\n{}\n\n",
+                                p.author_handle, p.url, p.likes, p.reposts, p.text
+                            ));
+                        }
+                        println!(
+                            "X search ({} posts via {} in {}ms)\n\n{}",
+                            res.posts.len(),
+                            res.mode,
+                            res.elapsed_ms,
+                            wrap_untrusted_content("x_posts", &body)
+                        );
                     }
-                    println!(
-                        "X search ({} posts via {} in {}ms)\n\n{}",
-                        res.posts.len(),
-                        res.mode,
-                        res.elapsed_ms,
-                        wrap_untrusted_content("x_posts", &body)
-                    );
+                }
+                XAction::Post { target } => {
+                    let post = x::fetch_post(&target, &cfg).await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "safety_notice": UNTRUSTED_DATA_NOTICE,
+                                "post": post
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        let mut body = format!(
+                            "@{} ({}) [{} | likes:{} reposts:{}]\n{}",
+                            post.author_handle,
+                            post.url,
+                            post.mode,
+                            post.likes,
+                            post.reposts,
+                            post.text
+                        );
+                        if let Some(art) = &post.article {
+                            body.push_str(&format!(
+                                "\n\nArticle: {}",
+                                art.title.as_deref().unwrap_or("(untitled)")
+                            ));
+                        }
+                        println!("{}", wrap_untrusted_content(&post.url, &body));
+                    }
+                }
+                XAction::Thread { target, max_depth } => {
+                    let thread = x::fetch_thread(&target, max_depth, &cfg).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&thread).unwrap());
+                    } else {
+                        let mut body = String::new();
+                        for (i, p) in thread.posts.iter().enumerate() {
+                            body.push_str(&format!(
+                                "{}. @{} ({}) [{}]\n{}\n\n",
+                                i + 1,
+                                p.author_handle,
+                                p.url,
+                                p.mode,
+                                p.text
+                            ));
+                        }
+                        if let Some(m) = &thread.missing {
+                            body.push_str(&format!(
+                                "[missing parent post {}: {}]\n",
+                                m.id, m.reason
+                            ));
+                        }
+                        println!(
+                            "X thread ({} posts, complete: {} in {}ms)\n\n{}",
+                            thread.posts.len(),
+                            thread.complete,
+                            thread.elapsed_ms,
+                            wrap_untrusted_content("x_thread", &body)
+                        );
+                    }
+                }
+                XAction::Article { target } => {
+                    let (post, article) = x::fetch_article(&target, &cfg).await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "safety_notice": UNTRUSTED_DATA_NOTICE,
+                                "post": post,
+                                "article": article
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        let title = article.title.as_deref().unwrap_or("(untitled)");
+                        let content = article
+                            .plain_text
+                            .as_deref()
+                            .or(article.preview_text.as_deref())
+                            .unwrap_or(&post.text);
+                        let body = format!(
+                            "# {title}\nBy @{} ({})\n\n{content}",
+                            post.author_handle, post.url
+                        );
+                        println!("{}", wrap_untrusted_content(&post.url, &body));
+                    }
                 }
             }
-            XAction::Tweet { target } => {
-                if global_private || global_tor {
-                    let _ = resolve_transport(
-                        global_private,
-                        global_tor,
-                        false,
-                        None,
-                        &cfg,
-                        Some(&proxies),
-                    )
-                    .await?;
+        }
+
+        Commands::Reddit { action } => {
+            if global_private || global_tor {
+                let _ = resolve_transport(
+                    global_private,
+                    global_tor,
+                    false,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+            }
+            match action {
+                RedditAction::Search {
+                    query,
+                    subreddit,
+                    sort,
+                    limit,
+                } => {
+                    let res =
+                        reddit::search_reddit(&query, subreddit.as_deref(), &sort, limit, &cfg)
+                            .await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    } else {
+                        let mut body = String::new();
+                        for (i, p) in res.posts.iter().enumerate() {
+                            body.push_str(&format!(
+                                "{}. [r/{}] {} ({})\n   {}\n\n",
+                                i + 1,
+                                p.subreddit,
+                                p.title,
+                                p.url,
+                                p.selftext.chars().take(280).collect::<String>()
+                            ));
+                        }
+                        println!(
+                            "Reddit search ({} posts via {} in {}ms)\n\n{}",
+                            res.posts.len(),
+                            res.mode,
+                            res.elapsed_ms,
+                            wrap_untrusted_content("reddit_posts", &body)
+                        );
+                    }
                 }
-                let post = x::fetch_tweet_by_id(&target, &cfg).await?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "safety_notice": UNTRUSTED_DATA_NOTICE,
-                            "post": post
-                        }))
-                        .unwrap()
-                    );
-                } else {
-                    let body = format!("@{} ({})\n{}", post.author_handle, post.url, post.text);
-                    println!("{}", wrap_untrusted_content(&post.url, &body));
+                RedditAction::Sub {
+                    subreddit,
+                    sort,
+                    limit,
+                } => {
+                    let res = reddit::fetch_subreddit(&subreddit, &sort, limit, &cfg).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    } else {
+                        let mut body = String::new();
+                        for (i, p) in res.posts.iter().enumerate() {
+                            body.push_str(&format!(
+                                "{}. {} ({}) [by u/{}]\n   {}\n\n",
+                                i + 1,
+                                p.title,
+                                p.url,
+                                p.author.as_deref().unwrap_or("unknown"),
+                                p.selftext.chars().take(240).collect::<String>()
+                            ));
+                        }
+                        println!(
+                            "r/{} ({} posts via {} in {}ms)\n\n{}",
+                            res.subreddit.as_deref().unwrap_or(&subreddit),
+                            res.posts.len(),
+                            res.mode,
+                            res.elapsed_ms,
+                            wrap_untrusted_content("reddit_sub", &body)
+                        );
+                    }
+                }
+                RedditAction::Thread { target, limit } => {
+                    let res = reddit::fetch_thread(&target, limit, &cfg).await?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    } else {
+                        let mut body = format!(
+                            "# [r/{}] {}\nURL: {}\nBy: u/{}\n\n{}\n\n## Comments ({})\n\n",
+                            res.post.subreddit,
+                            res.post.title,
+                            res.post.url,
+                            res.post.author.as_deref().unwrap_or("unknown"),
+                            res.post.selftext,
+                            res.comments.len()
+                        );
+                        for c in &res.comments {
+                            let indent = "  ".repeat(c.depth.min(4));
+                            body.push_str(&format!(
+                                "{}- u/{}: {}\n",
+                                indent,
+                                c.author.as_deref().unwrap_or("unknown"),
+                                c.body
+                            ));
+                        }
+                        println!(
+                            "Reddit thread via {} ({}ms)\n\n{}",
+                            res.mode,
+                            res.elapsed_ms,
+                            wrap_untrusted_content(&res.url, &body)
+                        );
+                    }
                 }
             }
-        },
+        }
 
         Commands::Media { action } => match action {
             MediaAction::Search {
@@ -1856,7 +2103,10 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::Setup { force, mcp } => {
             let path = Config::default_config_path().ok_or_else(|| {
-                LssError::Config("could not determine HOME/XDG_CONFIG_HOME".into())
+                LssError::Config(
+                    "could not determine config directory (HOME/XDG_CONFIG_HOME/APPDATA/USERPROFILE)"
+                        .into(),
+                )
             })?;
             let wrote = if !path.exists() || force {
                 if let Some(parent) = path.parent() {

@@ -464,12 +464,12 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal() {
-        let base = Path::new("/tmp/downloads");
-        assert!(safe_child_path(base, "../etc/passwd").is_err());
-        assert!(safe_child_path(base, "/etc/passwd").is_err());
+        let base = std::env::temp_dir().join("lss-downloads");
+        assert!(safe_child_path(&base, "../etc/passwd").is_err());
+        assert!(safe_child_path(&base, "/etc/passwd").is_err());
         assert_eq!(
-            safe_child_path(base, "sub/video.mp4").unwrap(),
-            PathBuf::from("/tmp/downloads/sub/video.mp4")
+            safe_child_path(&base, "sub/video.mp4").unwrap(),
+            base.join("sub").join("video.mp4")
         );
     }
 

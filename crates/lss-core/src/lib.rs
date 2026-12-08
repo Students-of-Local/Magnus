@@ -12,6 +12,7 @@ pub mod liquid;
 pub mod media;
 pub mod ocr;
 pub mod proxy;
+pub mod reddit;
 pub mod research;
 pub mod scanner;
 pub mod search;

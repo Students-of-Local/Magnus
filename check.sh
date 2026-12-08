@@ -16,7 +16,12 @@ cargo test --workspace
 echo "==> Build lss binary"
 cargo build --bin lss
 
+LSS_BIN_PATH="$ROOT_DIR/target/debug/lss"
+if [ -f "$ROOT_DIR/target/debug/lss.exe" ]; then
+  LSS_BIN_PATH="$ROOT_DIR/target/debug/lss.exe"
+fi
+
 echo "==> TypeScript MCP typecheck, build & integration tests"
-(cd packages/mcp && LSS_BIN="$ROOT_DIR/target/debug/lss" npm run typecheck && LSS_BIN="$ROOT_DIR/target/debug/lss" npm test)
+(cd packages/mcp && LSS_BIN="$LSS_BIN_PATH" npm run typecheck && LSS_BIN="$LSS_BIN_PATH" npm test)
 
 echo "All Local Studio Search checks passed."

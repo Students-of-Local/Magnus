@@ -408,83 +408,140 @@ pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec
     Ok(hits)
 }
 
-/// Reddit public JSON search — great for first-hand human reports and obscure finds.
-pub async fn search_reddit(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://www.reddit.com/search.json?q={}&limit={}&sort=relevance",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
+/// Official open zero-auth Bluesky AppView search (`api.bsky.app` / `public.api.bsky.app`, zero ban risk).
+/// Races both official AppView hosts concurrently so regional CDN blocks never stall or fail search.
+pub async fn search_bluesky(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let encoded = urlencoding_component(query);
+    let capped = limit.clamp(1, 25);
+    let primary_url =
+        format!("https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit={capped}");
+    let public_url = format!(
+        "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit={capped}"
     );
+
+    let (primary_res, public_res) = tokio::join!(
+        fetch_bluesky_endpoint(client, "api.bsky.app", &primary_url, capped),
+        fetch_bluesky_endpoint(client, "public.api.bsky.app", &public_url, capped),
+    );
+    match primary_res {
+        Ok(hits) if !hits.is_empty() => Ok(hits),
+        Ok(_) => match public_res {
+            Ok(hits) => Ok(hits),
+            Err(_) => Ok(Vec::new()),
+        },
+        Err(primary_err) => match public_res {
+            Ok(hits) => Ok(hits),
+            Err(_) => Err(primary_err),
+        },
+    }
+}
+
+async fn fetch_bluesky_endpoint(
+    client: &Client,
+    host: &str,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    crate::http::pace_host(
+        host,
+        std::time::Duration::from_millis(250),
+        std::time::Duration::from_secs(3),
+    )
+    .await?;
     let resp = client
-        .get(&url)
+        .get(url)
         .header("Accept", "application/json")
-        .header("User-Agent", "local-studio-search/0.1 (research cli)")
         .send()
         .await
         .map_err(|e| LssError::Upstream {
-            provider: "reddit".to_string(),
+            provider: "bluesky".to_string(),
             message: e.to_string(),
         })?;
+    if resp.status().as_u16() == 429 {
+        let delay = crate::http::note_retry_after_headers(host, resp.headers())
+            .unwrap_or(std::time::Duration::from_secs(5));
+        crate::http::note_retry_after(host, delay);
+        return Err(LssError::RateLimited {
+            provider: "bluesky".to_string(),
+            reason: format!("HTTP 429 from {host}"),
+        });
+    }
     if !resp.status().is_success() {
         return Err(LssError::Upstream {
-            provider: "reddit".to_string(),
+            provider: "bluesky".to_string(),
             message: format!("HTTP {}", resp.status()),
         });
     }
     let val: Value = resp.json().await.map_err(|e| LssError::Parse {
-        source_name: "reddit".to_string(),
+        source_name: "bluesky".to_string(),
         message: e.to_string(),
     })?;
+    Ok(parse_bluesky_posts(&val, limit))
+}
+
+pub fn parse_bluesky_posts(val: &Value, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
-    if let Some(children) = val
-        .get("data")
-        .and_then(|d| d.get("children"))
-        .and_then(|c| c.as_array())
-    {
-        for child in children.iter().take(limit) {
-            let Some(data) = child.get("data") else {
-                continue;
-            };
-            let Some(title) = data.get("title").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let permalink = data.get("permalink").and_then(|v| v.as_str()).unwrap_or("");
-            let full_url = format!("https://www.reddit.com{permalink}");
-            let selftext = data.get("selftext").and_then(|v| v.as_str()).unwrap_or("");
-            let sub = data
-                .get("subreddit_name_prefixed")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let mut meta = BTreeMap::new();
-            if !sub.is_empty() {
-                meta.insert("subreddit".to_string(), Value::from(sub));
-            }
-            if let Some(ups) = data.get("score").and_then(|v| v.as_i64()) {
-                meta.insert("upvotes".to_string(), Value::from(ups));
-            }
-            let snippet = if selftext.trim().is_empty() {
-                format!("{sub} thread")
-            } else {
-                selftext.to_string()
-            };
-            hits.push(SearchHit {
-                title: sanitize_external_text(title, 240),
-                url: full_url,
-                snippet: sanitize_external_text(&snippet, 500),
-                source: "reddit".to_string(),
-                category: "community".to_string(),
-                published_at: None,
-                author: data
-                    .get("author")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                score: 0.0,
-                decisions: BTreeMap::new(),
-                meta,
-            });
+    let Some(posts) = val.get("posts").and_then(|v| v.as_array()) else {
+        return hits;
+    };
+    for post in posts.iter().take(limit) {
+        let handle = post
+            .pointer("/author/handle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let display_name = post
+            .pointer("/author/displayName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let text = post
+            .pointer("/record/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if handle.is_empty() || text.trim().is_empty() {
+            continue;
         }
+        let uri = post.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+        let rkey = uri.rsplit('/').next().unwrap_or("");
+        let web_url = if !rkey.is_empty() {
+            format!("https://bsky.app/profile/{handle}/post/{rkey}")
+        } else {
+            format!("https://bsky.app/profile/{handle}")
+        };
+        let mut meta = BTreeMap::new();
+        if let Some(likes) = post.get("likeCount").and_then(|v| v.as_u64()) {
+            meta.insert("likes".to_string(), Value::from(likes));
+        }
+        if let Some(reposts) = post.get("repostCount").and_then(|v| v.as_u64()) {
+            meta.insert("reposts".to_string(), Value::from(reposts));
+        }
+        if let Some(replies) = post.get("replyCount").and_then(|v| v.as_u64()) {
+            meta.insert("replies".to_string(), Value::from(replies));
+        }
+        if !uri.is_empty() {
+            meta.insert("at_uri".to_string(), Value::from(uri));
+        }
+        let title = match display_name {
+            Some(dn) => format!("{dn} (@{handle}) on Bluesky"),
+            None => format!("@{handle} on Bluesky"),
+        };
+        hits.push(SearchHit {
+            title: sanitize_external_text(&title, 200),
+            url: web_url,
+            snippet: sanitize_external_text(text.trim(), 500),
+            source: "bluesky".to_string(),
+            category: "social".to_string(),
+            published_at: post
+                .pointer("/record/createdAt")
+                .or_else(|| post.get("indexedAt"))
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            author: Some(handle.to_string()),
+            score: 0.0,
+            decisions: BTreeMap::new(),
+            meta,
+        });
     }
-    Ok(hits)
+    hits
 }
 
 /// GitHub public repository search (zero token required for moderate rates).
@@ -759,4 +816,41 @@ pub fn strip_simple_html_tags(input: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_bluesky_appview_posts() {
+        let sample = json!({
+            "posts": [{
+                "uri": "at://did:plc:abc123/app.bsky.feed.post/3lbxyz99",
+                "author": {
+                    "handle": "localstudio.bsky.social",
+                    "displayName": "Local Studio"
+                },
+                "record": {
+                    "text": "Zero-auth Bluesky search over public AppView API!",
+                    "createdAt": "2026-12-01T14:00:00.000Z"
+                },
+                "likeCount": 84,
+                "repostCount": 19,
+                "replyCount": 6
+            }]
+        });
+        let hits = parse_bluesky_posts(&sample, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].url,
+            "https://bsky.app/profile/localstudio.bsky.social/post/3lbxyz99"
+        );
+        assert_eq!(hits[0].source, "bluesky");
+        assert_eq!(hits[0].category, "social");
+        assert_eq!(hits[0].author.as_deref(), Some("localstudio.bsky.social"));
+        assert_eq!(hits[0].meta.get("likes").and_then(|v| v.as_u64()), Some(84));
+        assert!(hits[0].snippet.contains("public AppView API"));
+    }
 }

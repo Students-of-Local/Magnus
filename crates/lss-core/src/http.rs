@@ -1,11 +1,11 @@
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, Proxy, redirect};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, NetworkConfig};
 use crate::download::detect_local_tor;
@@ -260,6 +260,149 @@ pub fn build_client_with_privacy(
     Ok(client)
 }
 
+const MAX_PACED_HOSTS: usize = 512;
+const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
+
+/// Lightweight in-memory per-host rate limiter and `Retry-After` backoff guard
+/// so LSS never bursts or triggers IP bans on public endpoints.
+#[derive(Default)]
+pub struct HostRateLimiter {
+    next_allowed: Mutex<HashMap<String, Instant>>,
+}
+
+impl HostRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wait politely until the next slot for `host` opens, advancing the host schedule
+    /// by `min_interval`. Fails fast with `LssError::RateLimited` if an active backoff
+    /// exceeds `max_wait`.
+    pub async fn acquire(
+        &self,
+        host: &str,
+        min_interval: Duration,
+        max_wait: Duration,
+    ) -> Result<()> {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "localhost" || key == "127.0.0.1" || key == "::1" {
+            return Ok(());
+        }
+
+        let wait = {
+            let mut guard = self
+                .next_allowed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            if guard.len() >= MAX_PACED_HOSTS {
+                guard.retain(|_, &mut next| next > now);
+                if guard.len() >= MAX_PACED_HOSTS {
+                    guard.clear();
+                }
+            }
+            let next = guard.get(&key).copied().unwrap_or(now);
+            if next > now {
+                let needed = next.saturating_duration_since(now);
+                if needed > max_wait {
+                    return Err(LssError::RateLimited {
+                        provider: key,
+                        reason: format!(
+                            "host in Retry-After cooldown ({}ms remaining, cap {}ms)",
+                            needed.as_millis(),
+                            max_wait.as_millis()
+                        ),
+                    });
+                }
+                guard.insert(key, next + min_interval);
+                needed
+            } else {
+                guard.insert(key, now + min_interval);
+                Duration::ZERO
+            }
+        };
+
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        Ok(())
+    }
+
+    /// Record a server-requested cooldown (`Retry-After`) for `host`.
+    pub fn record_retry_after(&self, host: &str, delay: Duration) {
+        let key = host.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let capped = delay.min(MAX_RETRY_AFTER_CAP);
+        let until = Instant::now() + capped;
+        let mut guard = self
+            .next_allowed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(key).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+    }
+}
+
+fn global_rate_limiter() -> &'static HostRateLimiter {
+    static LIMITER: OnceLock<HostRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(HostRateLimiter::new)
+}
+
+/// Parse an HTTP `Retry-After` header value (delta-seconds or RFC 2822 HTTP-date).
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER_CAP));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let now = chrono::Utc::now();
+        let target = dt.with_timezone(&chrono::Utc);
+        let diff = (target - now).num_seconds();
+        if diff <= 0 {
+            return Some(Duration::ZERO);
+        }
+        return Some(Duration::from_secs(diff as u64).min(MAX_RETRY_AFTER_CAP));
+    }
+    None
+}
+
+/// Politely pace requests to a specific host using the process-wide limiter.
+pub async fn pace_host(host: &str, min_interval: Duration, max_wait: Duration) -> Result<()> {
+    global_rate_limiter()
+        .acquire(host, min_interval, max_wait)
+        .await
+}
+
+/// Politely pace requests for a URL's host.
+pub async fn pace_url(url_str: &str, min_interval: Duration, max_wait: Duration) -> Result<()> {
+    if let Ok(u) = url::Url::parse(url_str)
+        && let Some(host) = u.host_str()
+    {
+        pace_host(host, min_interval, max_wait).await?;
+    }
+    Ok(())
+}
+
+/// Record a `Retry-After` delay from HTTP response headers for `host`.
+pub fn note_retry_after_headers(host: &str, headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    let delay = parse_retry_after(raw)?;
+    global_rate_limiter().record_retry_after(host, delay);
+    Some(delay)
+}
+
+/// Record a `Retry-After` delay directly for `host`.
+pub fn note_retry_after(host: &str, delay: Duration) {
+    global_rate_limiter().record_retry_after(host, delay);
+}
+
 #[derive(Debug, Clone)]
 pub struct FetchedBody {
     pub final_url: String,
@@ -294,6 +437,10 @@ pub async fn fetch_bounded_with_transport(
         validated
     };
 
+    if let Some(host) = target.host_str() {
+        pace_host(host, Duration::from_millis(100), Duration::from_secs(5)).await?;
+    }
+
     let mut req = client.get(target.clone());
     if let Some(mut h) = extra_headers {
         if private_mode {
@@ -321,6 +468,13 @@ pub async fn fetch_bounded_with_transport(
     }
 
     let status = resp.status().as_u16();
+    if matches!(status, 429 | 503)
+        && let Some(host) = resp.url().host_str().or_else(|| target.host_str())
+        && note_retry_after_headers(host, resp.headers()).is_none()
+        && status == 429
+    {
+        note_retry_after(host, Duration::from_secs(2));
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -355,4 +509,62 @@ pub async fn fetch_bounded_with_transport(
         content_type,
         bytes: buf,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_retry_after_seconds_and_http_date() {
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 999 "), Some(MAX_RETRY_AFTER_CAP));
+        assert_eq!(parse_retry_after("not-a-date"), None);
+        assert_eq!(parse_retry_after(""), None);
+
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(15)).to_rfc2822();
+        let parsed = parse_retry_after(&future).expect("RFC 2822 date should parse");
+        assert!(parsed.as_secs() >= 10 && parsed.as_secs() <= 20);
+
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc2822();
+        assert_eq!(parse_retry_after(&past), Some(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_paces_and_honors_retry_after_cap() {
+        let limiter = HostRateLimiter::new();
+        let t0 = Instant::now();
+        limiter
+            .acquire(
+                "example.org",
+                Duration::from_millis(40),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        limiter
+            .acquire(
+                "example.org",
+                Duration::from_millis(40),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(30),
+            "second request to same host should wait for pacing slot"
+        );
+
+        // Recording a long Retry-After causes acquire with smaller max_wait to fail fast.
+        limiter.record_retry_after("rate-limited.example", Duration::from_secs(10));
+        let err = limiter
+            .acquire(
+                "rate-limited.example",
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "rate_limited");
+    }
 }

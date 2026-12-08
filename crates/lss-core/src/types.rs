@@ -108,6 +108,9 @@ pub struct ScrapeResult {
     pub elapsed_ms: u64,
     /// Explicit prompt-injection boundary tag for agents consuming untrusted web data.
     pub untrusted_source: bool,
+    /// Optional raw HTML body returned only when explicitly requested (`--raw-html`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_html: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,15 +134,49 @@ pub struct MapResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XMedia {
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XArticle {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct XPost {
     pub id: String,
     pub url: String,
     pub author_handle: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_verified: bool,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub edited: bool,
     #[serde(default)]
     pub likes: u64,
     #[serde(default)]
@@ -148,9 +185,38 @@ pub struct XPost {
     pub replies: u64,
     #[serde(default)]
     pub views: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<XMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<Box<XPost>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article: Option<XArticle>,
     pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XMissingPost {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XThreadResponse {
+    pub safety_notice: String,
+    pub start: String,
+    pub posts: Vec<XPost>,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<XMissingPost>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +226,68 @@ pub struct XSearchResponse {
     pub mode: String,
     pub elapsed_ms: u64,
     pub posts: Vec<XPost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RedditPost {
+    pub id: String,
+    pub url: String,
+    pub subreddit: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selftext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub score: i64,
+    #[serde(default)]
+    pub num_comments: u64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RedditComment {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub score: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedditSearchResponse {
+    pub safety_notice: String,
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subreddit: Option<String>,
+    pub mode: String,
+    pub elapsed_ms: u64,
+    pub posts: Vec<RedditPost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedditThreadResponse {
+    pub safety_notice: String,
+    pub url: String,
+    pub mode: String,
+    pub elapsed_ms: u64,
+    pub post: RedditPost,
+    pub comments: Vec<RedditComment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

@@ -6,7 +6,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 18-tool MCP server for Local Studio Search.
+ * Lean, composable 19-tool MCP server for Local Studio Search.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
@@ -20,14 +20,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "search",
-    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/code (Hacker News, Reddit, GitHub), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), Amazon products, and X. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, ban-free Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, public X), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Search query string"),
       sources: z
         .array(z.string())
         .optional()
         .describe(
-          "Source list or presets: web, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Source list or presets: web, social, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -180,6 +180,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .optional()
         .describe("Route scrape over Tor SOCKS5h (supports .onion safely without DNS leaks)"),
       maxChars: z.number().int().min(500).max(120000).optional().describe("Max Markdown characters (default 32000)"),
+      rawHtml: z.boolean().optional().describe("Include raw HTML body in the JSON payload alongside extracted Markdown"),
     },
     async (args) => {
       const res = await client.scrape(args);
@@ -217,22 +218,85 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "x_search",
-    "Scweet-inspired X/Twitter search or single-tweet lookup. Uses authenticated GraphQL cookie+proxy rotation when configured, or falls back seamlessly to zero-login syndication, Nitter RSS, and web index.",
+    "Zero-ban public X/Twitter search, single-post lookup, thread reconstruction, and X Article extraction. Uses official X API v2 when X_BEARER_TOKEN is configured, and public zero-auth FxTwitter/Syndication/oEmbed, Nitter RSS, Wayback recovery, and strict host-filtered web search otherwise (no cookie scraping).",
     {
-      queryOrTweet: z.string().min(1).describe("Search query, tweet URL, or numeric tweet ID"),
-      mode: z.enum(["search", "tweet"]).optional().describe("'search' queries posts; 'tweet' fetches a single post via zero-login syndication"),
-      limit: z.number().int().min(1).max(40).optional().describe("Max posts for search (default 12)"),
+      queryOrTweet: z.string().min(1).describe("Search query, post URL, or numeric post ID"),
+      mode: z
+        .enum(["search", "post", "tweet", "thread", "article"])
+        .optional()
+        .describe("'search' queries posts; 'post'/'tweet' fetches a single post; 'thread' walks parent replies oldest-first; 'article' extracts an attached X Article"),
+      limit: z.number().int().min(1).max(100).optional().describe("Max posts for search (default 12)"),
+      latest: z.boolean().optional().describe("Prefer latest/recency ordering where supported"),
+      maxPages: z.number().int().min(1).max(10).optional().describe("Max official API v2 pagination pages (default 1)"),
+      maxDepth: z.number().int().min(1).max(50).optional().describe("Max parent hops for mode='thread' (default 20)"),
     },
     async (args) => {
-      if (args.mode === "tweet") {
-        const post = await client.xTweet(args.queryOrTweet);
+      if (args.mode === "post" || args.mode === "tweet") {
+        const post = await client.xPost(args.queryOrTweet);
         return {
-          content: [{ type: "text", text: wrapUntrustedPayload(`x_tweet:${args.queryOrTweet}`, post) }],
+          content: [{ type: "text", text: wrapUntrustedPayload(`x_post:${args.queryOrTweet}`, post) }],
         };
       }
-      const res = await client.xSearch(args.queryOrTweet, args.limit ?? 12);
+      if (args.mode === "thread") {
+        const thread = await client.xThread(args.queryOrTweet, args.maxDepth ?? 20);
+        return {
+          content: [{ type: "text", text: wrapUntrustedPayload(`x_thread:${args.queryOrTweet}`, thread) }],
+        };
+      }
+      if (args.mode === "article") {
+        const art = await client.xArticle(args.queryOrTweet);
+        return {
+          content: [{ type: "text", text: wrapUntrustedPayload(`x_article:${args.queryOrTweet}`, art) }],
+        };
+      }
+      const res = await client.xSearch(args.queryOrTweet, args.limit ?? 12, {
+        latest: args.latest,
+        maxPages: args.maxPages,
+      });
       return {
         content: [{ type: "text", text: wrapUntrustedPayload(`x_search:${args.queryOrTweet}`, res) }],
+      };
+    },
+  );
+
+  server.tool(
+    "reddit",
+    "Ban-free Reddit search, subreddit browsing, and thread/comment reading via official Reddit OAuth BYOK -> official old.reddit.com Atom/RSS feeds -> Arctic Shift archival JSON -> host-filtered web search.",
+    {
+      mode: z
+        .enum(["search", "sub", "thread"])
+        .optional()
+        .describe("'search' queries Reddit; 'sub' lists a subreddit; 'thread' fetches a post and comments"),
+      queryOrTarget: z.string().min(1).describe("Search query, subreddit name (e.g. 'rust'), or thread URL/post ID"),
+      subreddit: z.string().optional().describe("Optional subreddit filter for mode='search'"),
+      sort: z.string().optional().describe("Sort order (search: relevance|new|top|comments|hot; sub: hot|new|top|rising)"),
+      limit: z.number().int().min(1).max(100).optional().describe("Max posts or comments (default 12 for search/sub, 30 for thread)"),
+    },
+    async (args) => {
+      if (args.mode === "sub") {
+        const res = await client.redditSub({
+          subreddit: args.queryOrTarget,
+          sort: args.sort,
+          limit: args.limit ?? 12,
+        });
+        return {
+          content: [{ type: "text", text: wrapUntrustedPayload(`reddit_sub:${args.queryOrTarget}`, res) }],
+        };
+      }
+      if (args.mode === "thread") {
+        const res = await client.redditThread(args.queryOrTarget, args.limit ?? 30);
+        return {
+          content: [{ type: "text", text: wrapUntrustedPayload(`reddit_thread:${args.queryOrTarget}`, res) }],
+        };
+      }
+      const res = await client.redditSearch({
+        query: args.queryOrTarget,
+        subreddit: args.subreddit,
+        sort: args.sort,
+        limit: args.limit ?? 12,
+      });
+      return {
+        content: [{ type: "text", text: wrapUntrustedPayload(`reddit_search:${args.queryOrTarget}`, res) }],
       };
     },
   );
@@ -470,7 +534,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "doctor",
-    "Check local availability of yt-dlp, ffmpeg, pdftotext, tesseract OCR, Liquid d1-Omni-2B llama-server, SearXNG, Browserless/Local Studio Use, proxy pool, X accounts, Tor, and Debrid keys.",
+    "Check local availability of yt-dlp, ffmpeg, pdftotext, tesseract OCR, Liquid d1-Omni-2B llama-server, SearXNG, Browserless/Local Studio Use, proxy pool, X/Reddit/Bluesky lookup connectors, Tor, and Debrid keys.",
     {},
     async () => {
       const report = await client.doctor();

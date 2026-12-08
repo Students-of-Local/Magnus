@@ -159,6 +159,7 @@ pub async fn deep_research(
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
         max_markdown_chars: opts.max_markdown_chars,
+        include_raw_html: false,
     };
 
     let crawled_pages = stream::iter(to_crawl)

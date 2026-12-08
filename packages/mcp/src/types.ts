@@ -64,6 +64,7 @@ export interface ScrapeResult {
   injection_warnings?: string[];
   elapsed_ms: number;
   untrusted_source: boolean;
+  raw_html?: string;
 }
 
 export interface CrawlResponse {
@@ -95,19 +96,59 @@ export interface ResearchDossier {
   diagnostics: SourceDiagnostic[];
 }
 
+export interface XMedia {
+  type: string;
+  url: string;
+  video_url?: string;
+  alt?: string;
+}
+
+export interface XArticle {
+  id: string;
+  title?: string;
+  preview_text?: string;
+  plain_text?: string;
+  cover_image_url?: string;
+  media_urls?: string[];
+}
+
 export interface XPost {
   id: string;
   url: string;
   author_handle: string;
   author_name?: string;
+  author_verified?: boolean;
   text: string;
   created_at?: string;
+  lang?: string;
+  truncated?: boolean;
+  edited?: boolean;
   likes: number;
   reposts: number;
   replies: number;
   views: number;
+  in_reply_to_id?: string;
+  in_reply_to_handle?: string;
+  links?: string[];
   media_urls?: string[];
+  media?: XMedia[];
+  quoted?: XPost;
+  article?: XArticle;
   mode: string;
+}
+
+export interface XMissingPost {
+  id: string;
+  reason: string;
+}
+
+export interface XThreadResponse {
+  safety_notice: string;
+  start: string;
+  posts: XPost[];
+  complete: boolean;
+  missing?: XMissingPost;
+  elapsed_ms: number;
 }
 
 export interface XSearchResponse {
@@ -116,6 +157,50 @@ export interface XSearchResponse {
   mode: string;
   elapsed_ms: number;
   posts: XPost[];
+  notes?: string[];
+}
+
+export interface RedditPost {
+  id: string;
+  url: string;
+  subreddit: string;
+  title: string;
+  author?: string;
+  selftext?: string;
+  external_url?: string;
+  created_at?: string;
+  score: number;
+  num_comments: number;
+  mode: string;
+}
+
+export interface RedditComment {
+  id: string;
+  author?: string;
+  body: string;
+  created_at?: string;
+  score: number;
+  parent_id?: string;
+  depth: number;
+}
+
+export interface RedditSearchResponse {
+  safety_notice: string;
+  query: string;
+  subreddit?: string;
+  mode: string;
+  elapsed_ms: number;
+  posts: RedditPost[];
+  notes?: string[];
+}
+
+export interface RedditThreadResponse {
+  safety_notice: string;
+  url: string;
+  mode: string;
+  elapsed_ms: number;
+  post: RedditPost;
+  comments: RedditComment[];
   notes?: string[];
 }
 

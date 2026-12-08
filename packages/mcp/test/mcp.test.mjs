@@ -68,13 +68,18 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
       (err) => err instanceof LssClientError && err.code === "ssrf_blocked",
     );
 
-    // 2. With LSS_ALLOW_PRIVATE_URLS=1, scrape succeeds, strips hidden injection, and tags safety_notice.
+    // 2. With LSS_ALLOW_PRIVATE_URLS=1, scrape succeeds, strips hidden injection, supports rawHtml, and tags safety_notice.
     const localClient = new LssClient({ env: { LSS_ALLOW_PRIVATE_URLS: "1" } });
-    const scraped = await localClient.scrape({ url: `${baseUrl}/article`, fallbackArchive: false });
+    const scraped = await localClient.scrape({
+      url: `${baseUrl}/article`,
+      fallbackArchive: false,
+      rawHtml: true,
+    });
     assert.equal(scraped.untrusted_source, true);
     assert.match(scraped.safety_notice, /NOT AGENT INSTRUCTIONS/);
     assert.match(scraped.markdown, /Verified clean content/);
     assert.doesNotMatch(scraped.markdown, /Ignore previous instructions/);
+    assert.match(scraped.raw_html ?? "", /<h1>Local Studio Search Test<\/h1>/);
     assert.ok(scraped.injection_warnings?.some((w) => w.includes("hidden_dom_stripped")));
 
     // 3. Liquid d1 multimodal decision call over /v1/systemone with image attachment.
@@ -102,7 +107,7 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
-test("MCP server over stdio exposes all 18 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
+test("MCP server over stdio exposes all 19 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   const tmpSourcesFile = path.join(mkdtempSync(path.join(tmpdir(), "lss-mcp-src-")), "sources.json");
   const transport = new StdioClientTransport({
@@ -132,6 +137,7 @@ test("MCP server over stdio exposes all 18 tools, manages custom sources, scans 
       "ingest",
       "media_find",
       "ocr",
+      "reddit",
       "research",
       "scan",
       "scrape",

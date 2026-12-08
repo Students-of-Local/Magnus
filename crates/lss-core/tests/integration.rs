@@ -938,3 +938,137 @@ async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
     assert_eq!(recalled.total_hits, indexed.points_upserted);
     assert!(recalled.hits[0].text.contains("LightOnOCR-3-4B"));
 }
+
+#[tokio::test]
+async fn x_public_embed_thread_cycle_safe_article_and_raw_html_work_end_to_end() {
+    use axum::extract::Path;
+
+    let app = Router::new()
+        .route(
+            "/raw-page",
+            get(|| async {
+                Html("<html><head><title>Archive Page</title></head><body><main><h1>Raw HTML Check</h1><p>Preserved verbatim.</p></main></body></html>")
+            }),
+        )
+        .route(
+            "/{user}/status/{id}",
+            get(|Path((_user, id)): Path<(String, String)>| async move {
+                match id.as_str() {
+                    "1900000000000000001" => Json(serde_json::json!({
+                        "code": 200,
+                        "tweet": {
+                            "id": "1900000000000000001",
+                            "text": "Root post introducing the spec",
+                            "author": { "screen_name": "localstudio", "name": "Local Studio", "verified": true },
+                            "likes": 100,
+                            "retweets": 20,
+                            "article": {
+                                "id": "art-1",
+                                "title": "Local Studio Spec",
+                                "preview_text": "Zero-ban architecture summary",
+                                "content": {
+                                    "blocks": [
+                                        { "type": "header-one", "text": "Design" },
+                                        { "type": "unstyled", "text": "No cookies or private GraphQL required." }
+                                    ]
+                                }
+                            }
+                        }
+                    })),
+                    "1900000000000000002" => Json(serde_json::json!({
+                        "code": 200,
+                        "tweet": {
+                            "id": "1900000000000000002",
+                            "text": "Follow-up reply with benchmarks",
+                            "author": { "screen_name": "localstudio", "name": "Local Studio", "verified": true },
+                            "replying_to": "localstudio",
+                            "replying_to_status": "1900000000000000001",
+                            "likes": 45
+                        }
+                    })),
+                    "1900000000000000009" => Json(serde_json::json!({
+                        "code": 200,
+                        "tweet": {
+                            "id": "1900000000000000009",
+                            "text": "Cycle node A",
+                            "author": { "screen_name": "cycle", "name": "Cycle" },
+                            "replying_to": "cycle",
+                            "replying_to_status": "1900000000000000010"
+                        }
+                    })),
+                    "1900000000000000010" => Json(serde_json::json!({
+                        "code": 200,
+                        "tweet": {
+                            "id": "1900000000000000010",
+                            "text": "Cycle node B",
+                            "author": { "screen_name": "cycle", "name": "Cycle" },
+                            "replying_to": "cycle",
+                            "replying_to_status": "1900000000000000009"
+                        }
+                    })),
+                    _ => Json(serde_json::json!({ "code": 404, "message": "NOT_FOUND" })),
+                }
+            }),
+        );
+
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.x.embed_api_bases = vec![format!("http://{addr}")];
+    cfg.x.nitter_instances.clear();
+
+    // 1. Thread walks oldest-first from leaf -> root.
+    let thread = lss_core::x::fetch_thread(
+        "https://x.com/localstudio/status/1900000000000000002",
+        10,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert!(thread.complete);
+    assert_eq!(thread.posts.len(), 2);
+    assert_eq!(thread.posts[0].id, "1900000000000000001");
+    assert_eq!(thread.posts[1].id, "1900000000000000002");
+
+    // 2. Cycle-safe thread termination (A <-> B terminates at 2 posts).
+    let cycle = lss_core::x::fetch_thread("1900000000000000009", 10, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(cycle.posts.len(), 2);
+
+    // 3. Article extraction from public embed API.
+    let (post, article) = lss_core::x::fetch_article("1900000000000000001", &cfg)
+        .await
+        .unwrap();
+    assert_eq!(post.mode, "fxtwitter");
+    assert_eq!(article.title.as_deref(), Some("Local Studio Spec"));
+    assert!(
+        article
+            .plain_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("# Design")
+    );
+
+    // 4. Raw HTML preservation when include_raw_html is enabled on scrape_url.
+    let raw_scraped = scrape_url(
+        &format!("http://{addr}/raw-page"),
+        &cfg,
+        None,
+        &ScrapeOptions {
+            fallback_archive: false,
+            include_raw_html: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        raw_scraped
+            .raw_html
+            .as_deref()
+            .unwrap_or("")
+            .contains("<h1>Raw HTML Check</h1>")
+    );
+    assert!(raw_scraped.markdown.contains("Preserved verbatim."));
+}

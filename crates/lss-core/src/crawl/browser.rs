@@ -68,27 +68,50 @@ pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTi
     None
 }
 
-/// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH.
+/// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH or standard OS install paths.
 /// Explicitly avoids touching Helium or user-specific default profiles.
 pub fn find_local_chromium_binary() -> Option<String> {
-    for candidate in [
-        "chromium",
-        "chromium-browser",
-        "google-chrome-stable",
-        "brave-browser",
-        "brave",
-        "microsoft-edge",
-        "/usr/bin/chromium",
-        "/usr/bin/google-chrome-stable",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ] {
-        if candidate.starts_with('/') {
-            if std::path::Path::new(candidate).exists() {
-                return Some(candidate.to_string());
+    #[allow(unused_mut)]
+    let mut candidates: Vec<String> = vec![
+        "chromium".into(),
+        "chromium-browser".into(),
+        "google-chrome-stable".into(),
+        "google-chrome".into(),
+        "chrome".into(),
+        "brave-browser".into(),
+        "brave".into(),
+        "microsoft-edge".into(),
+        "msedge".into(),
+        "/usr/bin/chromium".into(),
+        "/usr/bin/google-chrome-stable".into(),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
+        "/Applications/Chromium.app/Contents/MacOS/Chromium".into(),
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser".into(),
+    ];
+
+    #[cfg(windows)]
+    {
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let base = PathBuf::from(root);
+                for rel in [
+                    r"Google\Chrome\Application\chrome.exe",
+                    r"Microsoft\Edge\Application\msedge.exe",
+                    r"BraveSoftware\Brave-Browser\Application\brave.exe",
+                ] {
+                    candidates.push(base.join(rel).to_string_lossy().into_owned());
+                }
             }
-        } else if let Some(found) = find_in_path(candidate) {
+        }
+    }
+
+    for candidate in candidates {
+        let p = std::path::Path::new(&candidate);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(candidate);
+            }
+        } else if let Some(found) = find_in_path(&candidate) {
             // Ensure symlink doesn't point at Helium personal browser.
             let resolved = std::fs::canonicalize(&found)
                 .map(|p| p.to_string_lossy().to_ascii_lowercase())
@@ -107,6 +130,15 @@ fn find_in_path(bin: &str) -> Option<String> {
         let candidate = dir.join(bin);
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().to_string());
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{bin}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext.to_string_lossy().to_string());
+                }
+            }
         }
     }
     None
