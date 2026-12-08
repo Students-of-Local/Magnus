@@ -661,11 +661,33 @@ enum DebridAction {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
+    // with an 8 MiB stack so deep async command graphs never overflow on Windows.
+    const STACK_BYTES: usize = 8 * 1024 * 1024;
+    let code = std::thread::Builder::new()
+        .name("lss-main".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_BYTES)
+                .build()
+                .expect("failed to initialize Tokio runtime");
+            rt.block_on(async_main())
+        })
+        .expect("failed to spawn lss main thread")
+        .join()
+        .expect("lss main thread panicked");
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+async fn async_main() -> i32 {
     let cli = Cli::parse();
     let json_mode = cli.json;
-    if let Err(err) = run(cli).await {
+    if let Err(err) = Box::pin(run(cli)).await {
         if json_mode {
             println!(
                 "{}",
@@ -678,8 +700,9 @@ async fn main() {
         } else {
             eprintln!("error [{}]: {err}", err.code());
         }
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
 
 async fn run(cli: Cli) -> Result<()> {
