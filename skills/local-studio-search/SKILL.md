@@ -75,6 +75,7 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    ```bash
    # Local edit points from filenames and sidecars. MCP media_find takes queryOrUrl and paths.
    # Match a still. Use frame on the first video stream. Check warnings for partial coverage.
+   lss media find --like excerpt.wav take.wav other.flac --json
    lss media find --like still.png shot.mov other.jpg --json
    lss media find "ocean spray" surf.jpg take.mov sound.wav --json
    lss media search "topic" --platform ytsearch --limit 5 --json

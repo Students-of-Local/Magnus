@@ -457,7 +457,7 @@ enum XAction {
 enum MediaAction {
     /// Find local images, video and audio by name or caption. Return edit points in ms.
     Find {
-        /// Treat the query as a reference still and compare decoded images and frames.
+        /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
         query: String,

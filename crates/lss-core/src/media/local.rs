@@ -1,3 +1,4 @@
+mod sound;
 mod visual;
 pub use visual::similar;
 

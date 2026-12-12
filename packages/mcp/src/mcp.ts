@@ -242,7 +242,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
     "Find local photos and timed video or audio edits by name or caption with paths. Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
-      like: z.boolean().optional().describe("Match a reference still in queryOrUrl against local photos and exact video frames."),
+      like: z.boolean().optional().describe("Use queryOrUrl as a reference still for photos or video frames, or an excerpt for audio recordings."),
       paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
       mode: z
         .enum(["local", "search", "info", "transcript"])

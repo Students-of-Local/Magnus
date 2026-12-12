@@ -135,10 +135,10 @@ pub async fn similar(
 ) -> Result<(Vec<Hit>, Vec<String>)> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
-        || checked_kind(query)? != "image"
+        || checked_kind(query)? == "video"
     {
         return Err(invalid(
-            "expected a reference image, 1 to 64 files and limit 1 to 25",
+            "expected a still or audio excerpt, 1 to 64 files and limit 1 to 25",
         ));
     }
     let kinds = paths
@@ -146,6 +146,9 @@ pub async fn similar(
         .map(|p| checked_kind(p))
         .collect::<Result<Vec<_>>>()?;
     let until = Instant::now() + Duration::from_secs(12);
+    if super::kind(query) == Some("audio") {
+        return super::sound::search(query, paths, kinds, limit, bin, until).await;
+    }
     let (reference, _) = frames(bin, query, 1, until).await.ok_or_else(|| {
         invalid(
             "cannot decode reference. Check the file and ffmpeg with fd and stats_mux_pre support",

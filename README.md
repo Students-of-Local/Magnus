@@ -157,6 +157,14 @@ Search checks the first image or up to 1,800 frames of the first video stream wi
 for the cut. `pts_us` is its presentation time in microseconds relative to the file start.
 Run `python3 scripts/check-frames.py` after `./check.sh` for the decoded CLI and MCP fixture.
 
+Use `lss media find --like excerpt.wav take.wav other.flac --json` to locate an excerpt of
+0.25 to 5 seconds in audio files. Search compares the first 60 seconds of each first audio stream
+at 8 kHz mono under the same 12 second budget. It checks up to 32 candidate offsets against the
+full excerpt and accepts waveform correlation of at least 0.95. Positive gain changes can match.
+Repeated sounds may have multiple valid offsets. Speed changes, edits and compression can hide a match.
+Times are rounded to milliseconds from the first decoded sample. Run `python3 scripts/check-audio.py`
+to check CLI and MCP against the original samples.
+
 ### 4. X/Twitter (Scweet-style), media (`yt-dlp`), books/archives, Tor/proxies, and BYOK Debrid
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.
