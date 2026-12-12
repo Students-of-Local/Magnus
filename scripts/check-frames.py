@@ -10,16 +10,24 @@ BIN = os.environ.get("LSS_BIN", "target/debug/lss")
 
 
 def ff(*args):
-    return sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-n", "-threads", "1", *args])
+    # Keep the report canary on the product under test, never on the independent decoder.
+    env = os.environ.copy()
+    env.pop("FFREPORT", None)
+    return sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-n", "-threads", "1", *args], env=env)
 
 
-def search(query, paths, flag="like", limit=10, reject=None):
+def search(query, paths, flag="like", limit=10, reject=None, *, start_frame=None, start_ms=None):
     args = ["--" + flag] if flag else []
+    options = {flag: True} if flag else {}
+    for key, option, value in [("startFrame", "--start-frame", start_frame), ("startMs", "--start-ms", start_ms)]:
+        if value is not None:
+            args.extend([option, str(value)])
+            options[key] = value
     cmd = [BIN, "--json", "media", "find", *args, query, *paths, "--limit", str(limit)]
     run = sp.run(cmd, capture_output=True)
-    direct = json.loads(run.stdout)
+    direct = json.loads(run.stdout) if run.stdout else {}
     if reject:
-        assert run.returncode and reject in direct["error"]
+        assert run.returncode and reject in direct.get("error", run.stderr.decode()), run
     else:
         run.check_returncode()
     with sp.Popen(["node", "packages/mcp/dist/cli.js"], stdin=sp.PIPE, stdout=sp.PIPE,
@@ -34,7 +42,6 @@ def search(query, paths, flag="like", limit=10, reject=None):
         rpc("initialize", dict(protocolVersion="2025-03-26", capabilities={},
                                clientInfo=dict(name="fixture", version="1")), 1)
         rpc("notifications/initialized", {})
-        options = {flag: True} if flag else {}
         result = rpc("tools/call", dict(name="media_find", arguments=dict(
             queryOrUrl=str(query), paths=list(map(str, paths)), limit=limit, **options)), 2)
         proc.stdin.close()
@@ -98,7 +105,39 @@ def check(d):
     assert partial["warnings"] == ["Input 0 limited to 1800 frames"]
     assert partial["items"][0]["frame"] == 1799
     assert not search(red, [long])["items"]
+    late, = search(red, [long], start_frame=1800)["items"]
+    assert (late["frame"], late["pts_us"]) == (1800, 60000000)
+    assert ff("-i", long, "-vf", rf"select=eq(n\,{late['frame']})", "-frames:v", "1", *raw) == ff("-i", red, *raw)
+    assert search(still, [clip], start_frame=6)["items"] == [video]
+    assert not search(blue, [long], start_frame=1800)["items"]
+    past = search(red, [long], start_frame=2147483647)
+    assert not past["items"] and past["warnings"]
+    assert search(still, [photo], start_frame=0)["warnings"]
+    search(red, [long], start_ms=0, reject="still expects")
+    search(red, [long], start_frame=0, start_ms=0, reject="--start-ms")
+    search(red, [long], start_frame=2147483648, reject="offset exceeds")
+    search(red, [long], start_frame=0, flag=None, reject="--like")
+    for offset in ({"start_frame": 0}, {"start_ms": 0}):
+        search(red, [long], flag="d1", reject="--d1", **offset)
     assert before == hashes()
+    # Decoding a new resolution used to restart trim and lose the second scene.
+    stream = d / "switch.h264"
+    movie = d / "switch.mkv"
+    with stream.open("wb") as out:
+        for size, color in [("64x64", "black"), ("128x96", "blue")]:
+            out.write(ff("-f", "lavfi", "-i", f"color={color}:s={size}:r=10:d=1",
+                         "-vf", r"drawbox=c=red:t=fill:enable=eq(n\,2)",
+                         "-c:v", "libx264", "-bf", "0", "-preset", "ultrafast", "-f", "h264", "-"))
+    ff("-framerate", "10", "-i", stream, "-c:v", "copy", movie)
+    switched, = search(red, [movie], start_frame=12)["items"]
+    assert (switched["frame"], switched["pts_us"]) == (12, 1200000)
+    decoded = ff("-reinit_filter", "0", "-i", movie, "-vf", "scale=32:32", *raw)
+    # The H.264 color conversion differs from the lossless red reference by 2/255.
+    pixels = ff("-i", red, *raw)
+    assert len(decoded) == 20 * len(pixels)
+    for n in (11, 12, 13):
+        frame = decoded[n * len(pixels):(n + 1) * len(pixels)]
+        assert (max(abs(a - b) for a, b in zip(frame, pixels)) <= 2) == (n == 12)
     missing = sp.run([str(Path(BIN).resolve()), "--json", "media", "find", "--like", still, clip],
                      env=dict(os.environ, PATH=str(d)), capture_output=True)
     assert missing.returncode and "ffmpeg" in json.loads(missing.stdout)["error"]

@@ -23,6 +23,17 @@ pub(super) async fn decode(
     bytes: usize,
     deadline: Instant,
 ) -> Option<(Vec<u8>, String)> {
+    decode_window(bin, path, args, bytes, deadline, false).await
+}
+
+pub(super) async fn decode_window(
+    bin: &str,
+    path: &Path,
+    args: &[&str],
+    bytes: usize,
+    deadline: Instant,
+    shifted: bool,
+) -> Option<(Vec<u8>, String)> {
     // Never interpret a renamed movie as an untimed photograph or vice versa.
     let formats = match super::kind(path)? {
         "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
@@ -45,9 +56,14 @@ pub(super) async fn decode(
             "fd",
             "-format_whitelist",
             formats,
-            "-i",
-            "fd:",
         ])
+        // A format change must not reset trim's decoded frame or sample counter.
+        .args(if shifted {
+            &["-reinit_filter", "0"][..]
+        } else {
+            &[]
+        })
+        .args(["-i", "fd:"])
         .args(args)
         .arg("pipe:1")
         .stdin(File::open(path).ok()?)
@@ -76,16 +92,24 @@ async fn frames(
     bin: &str,
     path: &Path,
     count: usize,
+    skip: u32,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    let (data, log) = decode(
+    let scale = "format=rgb24,scale=16:16:flags=area,format=rgb24";
+    // trim keeps the original PTS, including gaps in variable-rate recordings.
+    let filter = if skip == 0 {
+        scale.into()
+    } else {
+        format!("trim=start_frame={skip},{scale}")
+    };
+    let (data, log) = decode_window(
         bin,
         path,
         &[
             "-map",
             "0:V:0",
             "-vf",
-            "format=rgb24,scale=16:16:flags=area,format=rgb24",
+            &filter,
             "-fps_mode",
             "passthrough",
             "-enc_time_base",
@@ -103,6 +127,7 @@ async fn frames(
         ],
         PIXELS * count,
         until,
+        skip != 0,
     )
     .await?;
     let mut pts = vec![];
@@ -128,11 +153,27 @@ fn similarity(reference: &[u8], frame: &[u8]) -> f64 {
     1.0 - (squared / PIXELS as f64).sqrt() / 255.
 }
 
+#[derive(Clone, Copy)]
+pub enum Start {
+    Frame(u32),
+    Millisecond(u32),
+}
+
 pub async fn similar(
     query: &Path,
     paths: &[PathBuf],
     limit: usize,
     bin: &str,
+) -> Result<(Vec<Hit>, Vec<String>)> {
+    similar_from(query, paths, limit, bin, None).await
+}
+
+pub async fn similar_from(
+    query: &Path,
+    paths: &[PathBuf],
+    limit: usize,
+    bin: &str,
+    start: Option<Start>,
 ) -> Result<(Vec<Hit>, Vec<String>)> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
@@ -147,10 +188,24 @@ pub async fn similar(
         .map(|p| checked_kind(p))
         .collect::<Result<Vec<_>>>()?;
     let until = Instant::now() + Duration::from_secs(12);
-    if super::kind(query) == Some("audio") {
-        return super::sound::search(query, paths, kinds, limit, bin, until).await;
-    }
-    let (reference, _) = frames(bin, query, 1, until).await.ok_or_else(|| {
+    let skip = match (super::kind(query), start) {
+        (_, Some(Start::Frame(n) | Start::Millisecond(n))) if n > i32::MAX as u32 => {
+            return Err(invalid("offset exceeds 2147483647"));
+        }
+        (Some("audio"), Some(Start::Frame(_))) => return Err(invalid("audio expects --start-ms")),
+        (Some("audio"), offset) => {
+            let ms = if let Some(Start::Millisecond(ms)) = offset {
+                ms
+            } else {
+                0
+            };
+            return super::sound::search(query, paths, kinds, limit, bin, until, ms).await;
+        }
+        (_, Some(Start::Millisecond(_))) => return Err(invalid("still expects --start-frame")),
+        (_, Some(Start::Frame(n))) => n,
+        (_, None) => 0,
+    };
+    let (reference, _) = frames(bin, query, 1, 0, until).await.ok_or_else(|| {
         invalid(
             "cannot decode reference. Check the file and ffmpeg with fd and stats_mux_pre support",
         )
@@ -172,7 +227,12 @@ pub async fn similar(
             continue;
         }
         let video = kind == "video";
-        let Some((data, pts)) = frames(bin, path, if video { FRAMES + 1 } else { 1 }, until).await
+        if start.is_some() && !video {
+            warnings.push(format!("Input {i} is not a video"));
+            continue;
+        }
+        let Some((data, pts)) =
+            frames(bin, path, if video { FRAMES + 1 } else { 1 }, skip, until).await
         else {
             warnings.push(format!("Input {i} could not be decoded within budget"));
             continue;
@@ -193,7 +253,7 @@ pub async fn similar(
         if best >= 0.94 {
             hits.push(Hit {
                 similarity: Some(best),
-                frame: video.then_some(index),
+                frame: video.then_some(skip as usize + index),
                 pts_us: video.then_some(pts[index]),
                 ..Hit::measured(path, kind, "16x16 RGB similarity to reference")
             });

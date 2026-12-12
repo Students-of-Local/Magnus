@@ -79,6 +79,9 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json
    lss media find --like excerpt.wav take.wav other.flac --json
    lss media find --like still.png shot.mov other.jpg --json
+   # Continue a truncated search. Video advances 1800 frames, audio 55000 ms with 5 seconds of overlap.
+   lss media find --like still.png shot.mov --start-frame 1800 --json
+   lss media find --like excerpt.wav take.wav --start-ms 55000 --json
    lss media find "ocean spray" surf.jpg take.mov sound.wav --json
    lss media search "topic" --platform ytsearch --limit 5 --json
    lss media search "topic" --platform rumble --limit 5 --json

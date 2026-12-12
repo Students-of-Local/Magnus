@@ -243,6 +243,8 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
       d1: z.boolean().optional().describe("Opt in to local d1-Omni decisions on sampled images and sound. Requires paths."),
+      startFrame: z.number().int().min(0).max(2147483647).optional().describe("First video frame, zero-based. Use with like and a still."),
+      startMs: z.number().int().min(0).max(2147483647).optional().describe("First audio millisecond. Use with like and an audio excerpt. Overlap windows by 5000 ms."),
       like: z.boolean().optional().describe("Use queryOrUrl as a reference still for photos or video frames, or an excerpt for audio recordings."),
       paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
       mode: z
@@ -257,9 +259,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
+      const { startFrame, startMs } = args;
+      if (startFrame !== undefined || startMs !== undefined) {
+        if (!args.like || args.d1 || (startFrame !== undefined && startMs !== undefined))
+          throw new Error("Use one local offset with like");
+      }
       if (args.paths || args.like || args.d1 || args.mode === "local") {
         if (!args.paths || (args.mode && args.mode !== "local")) throw new Error("Local mode requires paths and no remote mode");
-        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit, args.like, args.d1);
+        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit, args.like, args.d1, { startFrame, startMs });
         return { content: [{ type: "text", text: wrapUntrustedPayload("media_find", result) }] };
       }
       if (args.mode === "info") {

@@ -460,8 +460,14 @@ enum MediaAction {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
+        /// First video frame to compare (zero-based, with a still reference).
+        #[arg(long, requires = "like", conflicts_with = "start_ms")]
+        start_frame: Option<u32>,
+        /// First millisecond to compare (from the first decoded audio sample).
+        #[arg(long, requires = "like")]
+        start_ms: Option<u32>,
         /// Ask a compatible local d1-Omni server to score decoded samples.
-        #[arg(long, conflicts_with = "like")]
+        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
         d1: bool,
         query: String,
         #[arg(required = true)]
@@ -1080,6 +1086,8 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Media { action } => match action {
             MediaAction::Find {
                 like,
+                start_frame,
+                start_ms,
                 d1,
                 query,
                 paths,
@@ -1088,8 +1096,17 @@ async fn run(cli: Cli) -> Result<()> {
                 let (items, warnings) = if d1 {
                     media::local::rank(&query, &paths, limit, &cfg).await?
                 } else if like {
-                    media::local::similar(query.as_ref(), &paths, limit, &cfg.media.ffmpeg_bin)
-                        .await?
+                    let start = start_frame
+                        .map(media::local::Start::Frame)
+                        .or_else(|| start_ms.map(media::local::Start::Millisecond));
+                    media::local::similar_from(
+                        query.as_ref(),
+                        &paths,
+                        limit,
+                        &cfg.media.ffmpeg_bin,
+                        start,
+                    )
+                    .await?
                 } else {
                     (media::local::find(&query, &paths, limit)?, vec![])
                 };

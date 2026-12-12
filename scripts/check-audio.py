@@ -44,6 +44,31 @@ def check(d):
     over = write(d / "c.wav", [0] * 480000 + original)
     partial = search(ref, [over])
     assert partial["warnings"] == ["Input 0 limited to 60 seconds"] and not partial["items"]
+    for at in [59713, 71347]:
+        late = write(d / "later.wav", [0] * (8 * at) + original + [0] * 1000)
+        before = late.read_bytes()
+        assert not search(ref, [late])["items"]
+        found, = search(ref, [late], start_ms=55000)["items"]
+        assert (found["start_ms"], found["end_ms"]) == (at, at + end - start)
+        with wave.open(found["path"]) as stream:
+            stream.setpos(found["start_ms"] * 8)
+            assert stream.readframes(len(original)) == clip
+        assert late.read_bytes() == before
+    short = search(ref, [late], start_ms=71500)
+    assert not short["items"] and short["warnings"]
+    for shift in (0, 1):
+        at = 115000 - (end - start) + shift
+        edge = write(d / "edge.wav", [0] * (at * 8) + original + [0] * 1000)
+        window = search(ref, [edge], start_ms=55000)
+        assert window["warnings"] == ["Input 0 limited to 60 seconds"]
+        assert [x["end_ms"] for x in window["items"]] == ([] if shift else [115000])
+    past = search(ref, [late], start_ms=2147483647)
+    assert not past["items"] and past["warnings"]
+    search(ref, [late], start_frame=0, reject="audio expects")
+    cd = write(d / "cd.wav", [0] * 44100 + samples, 44100)
+    part = write(d / "part.wav", samples, 44100)
+    found, = search(part, [cd], start_ms=997)["items"]
+    assert (found["start_ms"], found["end_ms"]) == (1000, 1726)
     for invalid in [[0] * 8000, samples[:1999], samples + samples]:
         q = write(d / "invalid.wav", invalid)
         search(q, [source], reject="non-silent audio reference")

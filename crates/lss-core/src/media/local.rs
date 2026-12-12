@@ -2,7 +2,7 @@ mod omni;
 pub use omni::rank;
 mod sound;
 mod visual;
-pub use visual::similar;
+pub use visual::{Start, similar, similar_from};
 
 use crate::error::{LssError, Result};
 use crate::search::web::strip_simple_html_tags;
