@@ -239,11 +239,12 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "media_find",
-    "Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
+    "Find local photos and timed video or audio edits by name or caption with paths. Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
+      paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
       mode: z
-        .enum(["search", "info", "transcript"])
+        .enum(["local", "search", "info", "transcript"])
         .optional()
         .describe("'search' finds videos/audio; 'info' inspects streams/chapters/subtitles; 'transcript' extracts clean spoken text via yt-dlp subtitles"),
       platform: z
@@ -254,6 +255,11 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
+      if (args.paths || args.mode === "local") {
+        if (!args.paths || (args.mode && args.mode !== "local")) throw new Error("Local mode requires paths and no remote mode");
+        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit);
+        return { content: [{ type: "text", text: wrapUntrustedPayload("media_find", result) }] };
+      }
       if (args.mode === "info") {
         const info = await client.mediaInfo(args.queryOrUrl);
         return {

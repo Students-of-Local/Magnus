@@ -131,6 +131,23 @@ lss decide --file clip.mp4 --noul relevant="Does this video show the reported in
 lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 ```
 
+### Find an edit in local media
+
+```bash
+lss media find "ocean spray" surf.jpg take.mov sound.wav --json
+```
+
+Pass the same terms as `queryOrUrl` and files as `paths` to MCP `media_find` (local mode), or call
+`client.mediaFind(query, paths, limit)`. Paths always stay local. Supply 1 to 64 regular files,
+up to 512 query bytes and a limit of 1 to 25 (default 8). All words must match in one filename
+stem, photo caption (`surf.jpg.txt`) or cue. The first 1,024 characters of each are searched.
+For audio and video, append `.vtt` or `.srt` to the filename or use `take.vtt` or `take.srt`
+if the stem is unique among inputs. Use UTF-8 sidecars up to 512 KiB. Links are skipped.
+
+Timed hits come first, then whole assets, in input order. Use `path` with inclusive `start_ms`
+and exclusive `end_ms` in the editor. These are caption times from `source`. Check `evidence`
+before cutting. Whole assets omit times. Search writes no files.
+
 ### 4. X/Twitter (Scweet-style), media (`yt-dlp`), books/archives, Tor/proxies, and BYOK Debrid
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.

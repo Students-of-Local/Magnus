@@ -73,6 +73,8 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    ```
 5. **Video, livestreams, transcripts & audio (`yt-dlp` + Rumble/Twitch/Odysee/Podcasts)**:
    ```bash
+   # Local edit points from filenames and sidecars. MCP media_find takes queryOrUrl and paths.
+   lss media find "ocean spray" surf.jpg take.mov sound.wav --json
    lss media search "topic" --platform ytsearch --limit 5 --json
    lss media search "topic" --platform rumble --limit 5 --json
    lss media info "https://www.youtube.com/watch?v=..." --json

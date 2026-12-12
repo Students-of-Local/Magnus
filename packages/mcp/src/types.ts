@@ -119,6 +119,19 @@ export interface XSearchResponse {
   notes?: string[];
 }
 
+export interface LocalMediaResult {
+  safety_notice: string;
+  untrusted_source: true;
+  items: Array<{
+    path: string;
+    kind: "image" | "video" | "audio";
+    source: string;
+    evidence: string;
+    start_ms?: number;
+    end_ms?: number;
+  }>;
+}
+
 export interface MediaTranscript {
   safety_notice: string;
   url: string;

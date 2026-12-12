@@ -455,6 +455,14 @@ enum XAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Find local images, video and audio by name or caption. Return edit points in ms.
+    Find {
+        query: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, short, default_value_t = 8)]
+        limit: usize,
+    },
     Search {
         query: String,
         /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
@@ -1064,6 +1072,22 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Media { action } => match action {
+            MediaAction::Find {
+                query,
+                paths,
+                limit,
+            } => {
+                let items = media::local::find(&query, &paths, limit)?;
+                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items});
+                if cli.json {
+                    println!("{body}");
+                } else {
+                    println!(
+                        "{}",
+                        wrap_untrusted_content("media_find", &body.to_string())
+                    );
+                }
+            }
             MediaAction::Search {
                 query,
                 platform,
