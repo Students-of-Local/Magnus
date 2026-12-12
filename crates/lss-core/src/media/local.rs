@@ -1,3 +1,6 @@
+mod visual;
+pub use visual::similar;
+
 use crate::error::{LssError, Result};
 use crate::search::web::strip_simple_html_tags;
 use crate::security::sanitize_external_text;
@@ -16,6 +19,12 @@ pub struct Hit {
     pub start_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pts_us: Option<i64>,
 }
 
 fn regular(path: &Path) -> bool {
@@ -122,11 +131,23 @@ fn sidecar(path: &Path, image: bool, unique: impl Fn(&Path) -> bool) -> Option<(
     candidates.into_iter().filter(|p| regular(p)).find_map(read)
 }
 
-pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
-    let invalid = |message: &str| LssError::InvalidArgument {
+fn invalid(message: &str) -> LssError {
+    LssError::InvalidArgument {
         field: "media find".into(),
         message: message.into(),
-    };
+    }
+}
+
+fn checked_kind(path: &Path) -> Result<&'static str> {
+    let safe = path
+        .to_str()
+        .is_some_and(|s| sanitize_external_text(s, 4096) == s);
+    kind(path)
+        .filter(|_| safe && regular(path))
+        .ok_or_else(|| invalid("expected regular local image, video or audio files"))
+}
+
+pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
         || query.len() > 512
@@ -140,14 +161,7 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
     let mut seen = std::collections::HashSet::new();
     let mut owners = std::collections::HashMap::new();
     for path in paths {
-        let safe = path
-            .to_str()
-            .is_some_and(|s| sanitize_external_text(s, 4096) == s);
-        let Some(kind) = kind(path).filter(|_| safe && regular(path)) else {
-            return Err(invalid(
-                "expected regular local image, video or audio files",
-            ));
-        };
+        let kind = checked_kind(path)?;
         let id = identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
         if !seen.insert(id) {
             continue;
@@ -177,6 +191,9 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 evidence,
                 start_ms,
                 end_ms,
+                similarity: None,
+                frame: None,
+                pts_us: None,
             })
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));

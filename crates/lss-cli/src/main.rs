@@ -457,6 +457,9 @@ enum XAction {
 enum MediaAction {
     /// Find local images, video and audio by name or caption. Return edit points in ms.
     Find {
+        /// Treat the query as a reference still and compare decoded images and frames.
+        #[arg(long)]
+        like: bool,
         query: String,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -1073,12 +1076,18 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::Media { action } => match action {
             MediaAction::Find {
+                like,
                 query,
                 paths,
                 limit,
             } => {
-                let items = media::local::find(&query, &paths, limit)?;
-                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items});
+                let (items, warnings) = if like {
+                    media::local::similar(query.as_ref(), &paths, limit, &cfg.media.ffmpeg_bin)
+                        .await?
+                } else {
+                    (media::local::find(&query, &paths, limit)?, vec![])
+                };
+                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
                 if cli.json {
                     println!("{body}");
                 } else {

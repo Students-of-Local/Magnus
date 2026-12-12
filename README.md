@@ -148,6 +148,15 @@ Timed hits come first, then whole assets, in input order. Use `path` with inclus
 and exclusive `end_ms` in the editor. These are caption times from `source`. Check `evidence`
 before cutting. Whole assets omit times. Search writes no files.
 
+To locate a close copy of a still, run `lss media find --like still.png shot.mov other.jpg --json`.
+MCP takes `like: true` with the reference path in `queryOrUrl`. This requires ffmpeg with
+`fd` input and `-stats_mux_pre`. It compares 16 by 16 RGB grids and returns the closest match
+per file when similarity (one minus normalized RMS error) reaches 0.94. Similar shots can tie.
+Search checks the first image or up to 1,800 frames of the first video stream within a shared
+12 seconds. Check `warnings` for incomplete coverage. Use zero-based `frame` on that stream
+for the cut. `pts_us` is its presentation time in microseconds relative to the file start.
+Run `python3 scripts/check-frames.py` after `./check.sh` for the decoded CLI and MCP fixture.
+
 ### 4. X/Twitter (Scweet-style), media (`yt-dlp`), books/archives, Tor/proxies, and BYOK Debrid
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.

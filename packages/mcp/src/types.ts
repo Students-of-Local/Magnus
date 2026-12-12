@@ -120,6 +120,7 @@ export interface XSearchResponse {
 }
 
 export interface LocalMediaResult {
+  warnings: string[];
   safety_notice: string;
   untrusted_source: true;
   items: Array<{
@@ -129,6 +130,9 @@ export interface LocalMediaResult {
     evidence: string;
     start_ms?: number;
     end_ms?: number;
+    similarity?: number;
+    frame?: number;
+    pts_us?: number;
   }>;
 }
 

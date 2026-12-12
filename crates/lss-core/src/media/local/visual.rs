@@ -1,0 +1,195 @@
+use super::{Hit, checked_kind, invalid};
+use crate::error::Result;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    time::{Instant, timeout_at},
+};
+
+const PIXELS: usize = 16 * 16 * 3;
+const FRAMES: usize = 1800;
+
+/// Pass only an open, seekable local descriptor. No filename expansion, URL or playlist input.
+pub(super) async fn decode(
+    bin: &str,
+    path: &Path,
+    args: &[&str],
+    bytes: usize,
+    deadline: Instant,
+) -> Option<(Vec<u8>, String)> {
+    let mut child = Command::new(bin)
+        .args([
+            "-v",
+            "quiet",
+            "-nostdin",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-protocol_whitelist",
+            "fd",
+            "-format_whitelist",
+            "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+            "-i",
+            "fd:",
+        ])
+        .args(args)
+        .arg("pipe:1")
+        .stdin(File::open(path).ok()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?.take(bytes as u64 + 1);
+    let mut log = child.stderr.take()?.take(131073);
+    let mut data = Vec::new();
+    let mut timings = String::new();
+    timeout_at(deadline, async {
+        let (a, b) =
+            tokio::try_join!(out.read_to_end(&mut data), log.read_to_string(&mut timings)).ok()?;
+        if a == 0 || a > bytes || b > 131072 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        Some((data, timings))
+    })
+    .await
+    .ok()?
+}
+
+async fn frames(
+    bin: &str,
+    path: &Path,
+    count: usize,
+    until: Instant,
+) -> Option<(Vec<u8>, Vec<i64>)> {
+    let (data, log) = decode(
+        bin,
+        path,
+        &[
+            "-map",
+            "0:v:0",
+            "-vf",
+            "format=rgb24,scale=16:16:flags=area,format=rgb24",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1:1000000",
+            "-threads",
+            "1",
+            "-stats_mux_pre",
+            "pipe:2",
+            "-stats_mux_pre_fmt",
+            "{n} {pts} {tb}",
+            "-frames:v",
+            &count.to_string(),
+            "-f",
+            "rawvideo",
+        ],
+        PIXELS * count,
+        until,
+    )
+    .await?;
+    let mut pts = vec![];
+    for line in log.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next()?.parse::<usize>().ok()? != pts.len() {
+            return None;
+        }
+        pts.push(fields.next()?.parse().ok()?);
+        if fields.next()? != "1/1000000" {
+            return None;
+        }
+    }
+    (pts.len() * PIXELS == data.len()).then_some((data, pts))
+}
+
+fn similarity(reference: &[u8], frame: &[u8]) -> f64 {
+    let squared: f64 = reference
+        .iter()
+        .zip(frame)
+        .map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2))
+        .sum();
+    1.0 - (squared / PIXELS as f64).sqrt() / 255.
+}
+
+pub async fn similar(
+    query: &Path,
+    paths: &[PathBuf],
+    limit: usize,
+    bin: &str,
+) -> Result<(Vec<Hit>, Vec<String>)> {
+    if !(1..=64).contains(&paths.len())
+        || !(1..=25).contains(&limit)
+        || checked_kind(query)? != "image"
+    {
+        return Err(invalid(
+            "expected a reference image, 1 to 64 files and limit 1 to 25",
+        ));
+    }
+    let kinds = paths
+        .iter()
+        .map(|p| checked_kind(p))
+        .collect::<Result<Vec<_>>>()?;
+    let until = Instant::now() + Duration::from_secs(12);
+    let (reference, _) = frames(bin, query, 1, until).await.ok_or_else(|| {
+        invalid(
+            "cannot decode reference. Check the file and ffmpeg with fd and stats_mux_pre support",
+        )
+    })?;
+    let mut hits = vec![];
+    let mut warnings = vec![];
+    for (i, (path, kind)) in paths.iter().zip(kinds).enumerate() {
+        if Instant::now() >= until {
+            warnings.push("Search stopped at the time limit".into());
+            break;
+        }
+        if paths[..i].contains(path) {
+            continue;
+        }
+        if kind == "audio" {
+            warnings.push(format!("Input {i} has no searchable image"));
+            continue;
+        }
+        let video = kind == "video";
+        let Some((data, pts)) = frames(bin, path, if video { FRAMES + 1 } else { 1 }, until).await
+        else {
+            warnings.push(format!("Input {i} could not be decoded within budget"));
+            continue;
+        };
+        if pts.len() > FRAMES {
+            warnings.push(format!("Input {i} limited to {FRAMES} frames"));
+        }
+        let mut best = 0.;
+        let mut index = 0;
+        for (n, frame) in data.chunks_exact(PIXELS).take(FRAMES).enumerate() {
+            let score = similarity(&reference, frame);
+            if score > best {
+                best = score;
+                index = n;
+            }
+        }
+        if best >= 0.94 {
+            hits.push(Hit {
+                path: path.clone(),
+                kind,
+                source: path.clone(),
+                evidence: "16x16 RGB similarity to reference".into(),
+                start_ms: None,
+                end_ms: None,
+                similarity: Some(best),
+                frame: video.then_some(index),
+                pts_us: video.then_some(pts[index]),
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap());
+    hits.truncate(limit);
+    Ok((hits, warnings))
+}
