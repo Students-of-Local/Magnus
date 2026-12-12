@@ -98,7 +98,8 @@ def test_short_video(d):
 def test_limits(photo, alias, video):
     single = search("surf", [photo], "d1", limit=1)["items"]
     assert single[0]["d1_probability"] > .7
-    assert search("surf", [photo, alias], "d1", limit=1)["items"] == single
+    repeated = search("surf", [photo, alias], "d1", limit=1)
+    assert repeated["items"] == single and "1 duplicate" in repeated["warnings"][0], repeated
     videos = [video.with_name(f"copy{i}.mkv") for i in range(5)]
     for path in videos:
         path.write_bytes(video.read_bytes())

@@ -280,7 +280,7 @@ pub async fn rank(
         vec![format!(
             "d1-Omni scored {count} samples from {} of {distinct} files. {} duplicate paths, {unsupported} unsupported paths, {unscanned} outside budget, {failed} failed decisions, {skipped} skipped samples. Times identify samples only.",
             files.len(),
-            paths.len()
+            paths.len() - distinct
         )],
     ))
 }
