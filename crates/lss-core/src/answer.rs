@@ -161,9 +161,8 @@ pub async fn answer_query(
     }
 
     // Score every candidate passage against the query with Okapi BM25.
-    let q_terms = tokenize_terms(query);
     let scored_indices = rank_passages_bm25(
-        &q_terms,
+        query,
         &pool.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
     );
 
@@ -378,8 +377,7 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
         return Vec::new();
     }
     let refs: Vec<&str> = passages.iter().map(String::as_str).collect();
-    let q_terms = tokenize_terms(query);
-    let ranked = rank_passages_bm25(&q_terms, &refs);
+    let ranked = rank_passages_bm25(query, &refs);
     ranked
         .into_iter()
         .take(max_highlights.clamp(1, 5))
@@ -423,11 +421,23 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
     out
 }
 
-fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)> {
+fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     if docs.is_empty() {
         return Vec::new();
     }
-    let tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize_terms(d)).collect();
+    // Keep normal ranking unchanged. A query like "AI" or "東京" otherwise loses
+    // every term, so match whole words on both sides before declining to cite.
+    let mut query_terms = tokenize_terms(query);
+    let tokenize = if query_terms.is_empty() {
+        query_terms = short_query_terms(query);
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+        short_query_terms
+    } else {
+        tokenize_terms
+    };
+    let tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
     let n = docs.len() as f64;
     let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
 
@@ -451,7 +461,7 @@ fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)
                 *tf_map.entry(t.as_str()).or_insert(0) += 1;
             }
             let mut score = 0.0;
-            for qt in query_terms {
+            for qt in &query_terms {
                 let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
                 if tf > 0.0 {
                     let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
@@ -463,6 +473,7 @@ fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)
             }
             (idx, score)
         })
+        .filter(|(_, score)| *score > 0.0)
         .collect();
 
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -487,6 +498,14 @@ fn build_similarity_query(title: &str, markdown: &str) -> String {
         .map(|(w, _)| w)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn short_query_terms(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .filter(|term| !is_stopword(term))
+        .collect()
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {

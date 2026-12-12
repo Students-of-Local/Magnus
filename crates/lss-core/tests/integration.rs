@@ -1032,3 +1032,55 @@ async fn search_highlights_stay_with_their_hit_when_another_url_fails() {
     );
     assert!(!result.hits[1].meta.contains_key("highlights"));
 }
+
+#[tokio::test]
+async fn answer_excludes_unrelated_passages_and_keeps_source_ids() {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(|| async {
+            Json(json!({"results": [
+                {"title": "Travel", "url": "invalid-bus", "content": "Pick up a bus schedule at the front desk in the visitor center."},
+                {"title": "West", "url": "invalid-west", "content": "The station measured snowpack at the western end of the trail in April."},
+                {"title": "Events", "url": "invalid-events", "content": "Try our weekly updates on the latest programming events."},
+                {"title": "East", "url": "invalid-east", "content": "Snowpack survey. Snowpack depth and snowpack trends."}
+            ]}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        ..Default::default()
+    };
+    let answer = answer_query("snowpack", &cfg, None, &opts).await.unwrap();
+    let sources: Vec<_> = answer
+        .citations
+        .iter()
+        .map(|c| (c.citation_id, c.url.as_str()))
+        .collect();
+    assert_eq!(sources, [(1, "invalid-east"), (2, "invalid-west")]);
+    assert!(answer.citations[0].bm25_score > answer.citations[1].bm25_score);
+    assert!(!answer.summary_markdown.contains("bus schedule"));
+    let none = answer_query("glacier", &cfg, None, &opts).await.unwrap();
+    assert!(none.citations.is_empty());
+    assert!(none.summary_markdown.contains("No verifiable evidence"));
+}
+
+#[test]
+fn highlights_require_an_actual_term_match() {
+    use lss_core::answer::extract_bm25_highlights;
+    let rain = "This page tracks daily measurements for rain in the northern suburbs.";
+    let lab = "The lab uses AI to index a collection of reports on local weather.";
+    let weather = "The archive includes an index of the historical reports for 東京 stations.";
+    let text = format!("{rain}\n\n{lab}\n\n{weather}");
+    for (query, expected) in [("AI", lab), ("東京", weather), ("rain", rain)] {
+        assert_eq!(extract_bm25_highlights(query, &text, 5), [expected]);
+    }
+    for query in ["", "   ", "the", "snowpack"] {
+        assert!(extract_bm25_highlights(query, &text, 5).is_empty());
+    }
+}
