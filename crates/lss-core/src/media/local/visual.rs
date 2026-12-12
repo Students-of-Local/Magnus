@@ -27,6 +27,7 @@ pub(super) async fn decode(
     let formats = match super::kind(path)? {
         "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
         "video" => "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+        "audio" => "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2",
         _ => return None,
     };
     let mut child = Command::new(bin)
@@ -135,10 +136,10 @@ pub async fn similar(
 ) -> Result<(Vec<Hit>, Vec<String>)> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
-        || checked_kind(query)? != "image"
+        || checked_kind(query)? == "video"
     {
         return Err(invalid(
-            "expected a reference image, 1 to 64 files and limit 1 to 25",
+            "expected a still or audio excerpt, 1 to 64 files and limit 1 to 25",
         ));
     }
     let kinds = paths
@@ -146,6 +147,9 @@ pub async fn similar(
         .map(|p| checked_kind(p))
         .collect::<Result<Vec<_>>>()?;
     let until = Instant::now() + Duration::from_secs(12);
+    if super::kind(query) == Some("audio") {
+        return super::sound::search(query, paths, kinds, limit, bin, until).await;
+    }
     let (reference, _) = frames(bin, query, 1, until).await.ok_or_else(|| {
         invalid(
             "cannot decode reference. Check the file and ffmpeg with fd and stats_mux_pre support",
@@ -188,15 +192,10 @@ pub async fn similar(
         }
         if best >= 0.94 {
             hits.push(Hit {
-                path: path.clone(),
-                kind,
-                source: path.clone(),
-                evidence: "16x16 RGB similarity to reference".into(),
-                start_ms: None,
-                end_ms: None,
                 similarity: Some(best),
                 frame: video.then_some(index),
                 pts_us: video.then_some(pts[index]),
+                ..Hit::measured(path, kind, "16x16 RGB similarity to reference")
             });
         }
     }

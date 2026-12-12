@@ -13,9 +13,15 @@ def ff(*args):
     return sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-n", "-threads", "1", *args])
 
 
-def search(query, paths, flag="like", limit=10):
+def search(query, paths, flag="like", limit=10, reject=None):
     args = ["--" + flag] if flag else []
-    direct = json.loads(sp.check_output([BIN, "--json", "media", "find", *args, query, *paths, "--limit", str(limit)]))
+    cmd = [BIN, "--json", "media", "find", *args, query, *paths, "--limit", str(limit)]
+    run = sp.run(cmd, capture_output=True)
+    direct = json.loads(run.stdout)
+    if reject:
+        assert run.returncode and reject in direct["error"]
+    else:
+        run.check_returncode()
     with sp.Popen(["node", "packages/mcp/dist/cli.js"], stdin=sp.PIPE, stdout=sp.PIPE,
                   text=True, env=dict(os.environ, LSS_BIN=BIN)) as proc:
         def rpc(method, params, rid=None):
@@ -32,6 +38,9 @@ def search(query, paths, flag="like", limit=10):
         result = rpc("tools/call", dict(name="media_find", arguments=dict(
             queryOrUrl=str(query), paths=list(map(str, paths)), limit=limit, **options)), 2)
         proc.stdin.close()
+        if reject:
+            assert result.get("isError") is True, result
+            return
         lines = result["content"][0]["text"].splitlines()
         assert lines[0].startswith("[BEGIN UNTRUSTED") and lines[-1].startswith("[END UNTRUSTED")
         assert json.loads("\n".join(lines[1:-1])) == direct

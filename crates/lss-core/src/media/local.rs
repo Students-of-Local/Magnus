@@ -1,3 +1,4 @@
+mod sound;
 mod visual;
 pub use visual::similar;
 
@@ -25,6 +26,22 @@ pub struct Hit {
     pub frame: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pts_us: Option<i64>,
+}
+
+impl Hit {
+    fn measured(path: &Path, kind: &'static str, evidence: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind,
+            source: path.to_owned(),
+            evidence: evidence.into(),
+            start_ms: None,
+            end_ms: None,
+            similarity: None,
+            frame: None,
+            pts_us: None,
+        }
+    }
 }
 
 fn regular(path: &Path) -> bool {
