@@ -18,7 +18,7 @@ def write(path, samples, rate=8000, channels=1):
     return path
 
 
-def check(d):
+def test_audio_edits(d):
     rng = random.Random(294)
     samples = [rng.randrange(-8000, 8000) for _ in range(32000)]
     start, end = 1379, 2084
@@ -85,9 +85,10 @@ def check(d):
     q, unrelated = stereo("left.wav"), stereo("right.wav")
     exact.write_bytes(q.read_bytes())
     assert [x["path"] for x in search(q, [unrelated, exact])["items"]] == [str(exact)]
-    print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
+    assert search(q, [unrelated, exact], limit=1)["items"][0]["path"] == str(exact)
+    print("CLI and MCP selected 1379 to 2084 ms. All 5640 original samples, alignment and stereo checks passed.")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        check(Path(tmp))
+        test_audio_edits(Path(tmp))
