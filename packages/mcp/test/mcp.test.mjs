@@ -225,3 +225,43 @@ test("MCP server over stdio exposes all 18 tools, manages custom sources, scans 
     server.close();
   }
 });
+
+test("local media stays off the daemon and hands off only supported edits", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lss-local-"));
+  const mcp = new Client({ name: "edits", version: "1" });
+  const { server, baseUrl } = await startMockHttpServer();
+  let calls = 0;
+  server.on("request", () => calls++);
+  try {
+    const paths = ["surf.jpg", "take.mov", "sound.wav", "other.mp4"].map(name => path.join(dir, name));
+    for (const p of paths) writeFileSync(p, "fixture");
+    writeFileSync(paths[0] + ".txt", "Ocean spray");
+    writeFileSync(paths[1] + ".vtt", "WEBVTT\n\n00:01.125 --> 00:02.750 align:start\n<c>Ocean</c>\nspray\n\n00:04.000 --> 00:05.000\nocean spray");
+    writeFileSync(path.join(dir, "sound.srt"), "1\r\n00:00:03,025 --> 00:00:03,555\r\nOcean spray");
+    writeFileSync(paths[3] + ".vtt", "00:04.000 --> 00:01.000\nocean spray\n\n00:01.000 --> 00:03.000\nocean");
+    const sdk = new LssClient({ serverUrl: baseUrl });
+    const result = await sdk.mediaFind("ocean spray", paths);
+    assert.deepEqual(result.items.map(x => [x.kind, x.start_ms, x.end_ms]), [
+      ["video", 1125, 2750], ["video", 4000, 5000], ["audio", 3025, 3555], ["image", undefined, undefined],
+    ]);
+    assert.equal(result.items[0].evidence, "Ocean spray");
+    assert.equal(result.items[2].path, paths[2]);
+    assert.deepEqual((await sdk.mediaFind("inland", paths)).items, []);
+    assert.equal((await sdk.mediaFind("surf", paths)).items[0].path, paths[0]);
+    await assert.rejects(sdk.mediaFind("surf", Array(65).fill(paths[0])));
+    await assert.rejects(sdk.mediaFind("surf", [path.join(dir, "missing.jpg")]));
+    await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
+      env: { ...process.env, LSS_BIN: resolveLssBinary(), LSS_SERVER_URL: baseUrl } }));
+    for (const mode of ["local", undefined]) {
+      const res = await mcp.callTool({ name: "media_find", arguments: { mode, paths, queryOrUrl: "ocean spray" } });
+      const text = res.content[0].text;
+      assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+      assert.deepEqual(JSON.parse(text.split("\n").slice(1, -1).join("\n")), result);
+    }
+    assert.equal(calls, 0);
+  } finally {
+    await mcp.close();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

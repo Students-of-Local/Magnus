@@ -1,3 +1,5 @@
+pub mod local;
+
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;

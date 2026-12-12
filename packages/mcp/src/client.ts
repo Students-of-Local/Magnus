@@ -13,6 +13,7 @@ import type {
   IngestResult,
   MapResponse,
   MediaItem,
+  LocalMediaResult,
   MediaTranscript,
   ResearchDossier,
   ScanReport,
@@ -460,6 +461,10 @@ export class LssClient {
 
   async xTweet(target: string): Promise<{ safety_notice: string; post: XPost }> {
     return this.execJson<{ safety_notice: string; post: XPost }>(["x", "tweet", target]);
+  }
+
+  async mediaFind(query: string, paths: string[], limit = 8): Promise<LocalMediaResult> {
+    return this.execJson(["media", "find", "--limit", String(limit), "--", query, ...paths]);
   }
 
   async mediaSearch(
