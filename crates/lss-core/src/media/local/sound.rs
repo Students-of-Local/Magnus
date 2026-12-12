@@ -37,64 +37,122 @@ async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<V
     )
 }
 
-// Pearson correlation ignores constant offsets and positive gain changes.
-fn correlation(pairs: impl Iterator<Item = (i16, i16)>) -> f64 {
-    let (mut x, mut y, mut xy, mut xx, mut yy, mut n) = (0., 0., 0., 0., 0., 0.);
-    for (a, b) in pairs {
-        let (a, b) = (f64::from(a), f64::from(b));
-        x += a;
-        y += b;
-        xy += a * b;
-        xx += a * a;
-        yy += b * b;
-        n += 1.;
-    }
-    let (vx, vy) = (xx - x * x / n, yy - y * y / n);
-    if vx <= 0. || vy <= 0. {
-        return 0.;
-    }
-    ((xy - x * y / n) / (vx * vy).sqrt()).min(1.)
+type Complex = (f64, f64);
+
+fn mul((a, b): Complex, (c, d): Complex) -> Complex {
+    (a * c - b * d, a * d + b * c)
 }
 
-fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option<(usize, f64)>> {
-    if recording.len() < reference.len() || recording.iter().all(|&x| x == recording[0]) {
-        return Ok(None);
+// In-place radix-2 transform. The caller folds inverse scaling into normalization.
+fn fft(buf: &mut [Complex], sign: f64) {
+    let bits = buf.len().ilog2();
+    for i in 0..buf.len() {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if j > i {
+            buf.swap(i, j);
+        }
     }
-    // Preserve the grid of 48 kHz editing sources. Include both extrema so
-    // repeated peaks cannot hide quieter variations between them.
-    let stride = reference.len().div_ceil(16);
-    let mut probes = vec![0, reference.len() - 1];
-    for (i, chunk) in reference.chunks(stride).enumerate() {
-        let start = i * stride;
-        let indices = chunk.iter().enumerate();
-        probes.push(start + indices.clone().min_by_key(|&(_, x)| x).unwrap().0);
-        probes.push(start + indices.max_by_key(|&(_, x)| x).unwrap().0);
-        probes.push(start + chunk.len() / 2);
-    }
-    // Verify each plausible offset while the clock allows. Equal probe scores
-    // can hide a unique match late in a recording.
-    let mut best = None;
-    for (offset, window) in recording.windows(reference.len()).enumerate() {
-        if offset % 4096 == 0 && Instant::now() >= until {
-            break;
-        }
-        if correlation(probes.iter().map(|&i| (reference[i], window[i]))) < 0.85 {
-            continue;
-        }
-        if Instant::now() >= until {
-            break;
-        }
-        let score = correlation(reference.iter().copied().zip(window.iter().copied()));
-        if score >= 0.95 && best.is_none_or(|(_, prev)| score > prev) {
-            best = Some((offset, score));
-            if score >= 1. - 1e-12 {
-                break;
+    for stage in 1..=bits {
+        let size = 1 << stage;
+        let (s, c) = (sign * std::f64::consts::TAU / size as f64).sin_cos();
+        for block in buf.chunks_exact_mut(size) {
+            let (left, right) = block.split_at_mut(size / 2);
+            let mut w = (1., 0.);
+            for (a, b) in left.iter_mut().zip(right) {
+                let t = mul(w, *b);
+                *b = (a.0 - t.0, a.1 - t.1);
+                *a = (a.0 + t.0, a.1 + t.1);
+                w = mul(w, (c, s));
             }
         }
     }
-    if Instant::now() >= until {
-        return Err(invalid("audio search exceeded time budget"));
+}
+
+fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option<(usize, f64)>> {
+    let m = reference.len();
+    if recording.len() < m {
+        return Ok(None);
     }
+    // Overlap-save correlation gives a whole-waveform score at every offset.
+    let n = m as f64;
+    let size = (m * 2).next_power_of_two();
+    let mean = reference.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let mut kernel = vec![(0., 0.); size];
+    let mut energy = 0.;
+    for (v, &x) in kernel.iter_mut().zip(reference.iter().rev()) {
+        v.0 = f64::from(x) - mean;
+        energy += v.0 * v.0;
+    }
+    fft(&mut kernel, 1.);
+    let scale = size as f64 * energy.sqrt();
+    let mut buf = vec![(0., 0.); size];
+    let mut best = None;
+    let check = || {
+        if Instant::now() >= until {
+            Err(invalid("audio search exceeded time budget"))
+        } else {
+            Ok(())
+        }
+    };
+    for start in (0..=recording.len() - m).step_by(size - m) {
+        check()?;
+        let data = &recording[start..recording.len().min(start + size)];
+        if data.iter().all(|&x| x == data[0]) {
+            continue;
+        }
+        buf.fill((0., 0.));
+        for (v, &x) in buf.iter_mut().zip(data) {
+            v.0 = f64::from(x);
+        }
+        fft(&mut buf, 1.);
+        for (v, &k) in buf.iter_mut().zip(&kernel) {
+            *v = mul(*v, k);
+        }
+        fft(&mut buf, -1.);
+        let (mut sum, mut squares, mut cross) = (0., 0., 0.);
+        let (mut prev, mut norm) = (0., 0.);
+        let at = |i: usize| f64::from(data[i]);
+        for (i, &(dot, _)) in buf[..data.len()].iter().enumerate() {
+            if i % 4096 == 0 {
+                check()?;
+            }
+            let x = at(i);
+            let old = if i < m { 0. } else { at(i - m) };
+            let prior_sum = sum;
+            sum += x - old;
+            squares += x * x - old * old;
+            if i > 0 {
+                cross += x * at(i - 1);
+            }
+            if i + 1 < m {
+                continue;
+            }
+            let next = (squares - sum * sum / n).max(0.).sqrt();
+            let current = if next > 0. { dot / (scale * next) } else { 0. };
+            let mut score = current;
+            // Maximize correlation over linear blends of neighboring windows.
+            // The projection lies between samples only when both weights are positive.
+            if norm > 0. && next > 0. {
+                let r: f64 = (cross - prior_sum * sum / n) / (norm * next);
+                if r.abs() < 1. - 1e-10 && current > r * prev && prev > r * current {
+                    score = ((prev * prev + current * current - 2. * r * prev * current)
+                        / (1. - r * r))
+                        .sqrt();
+                }
+            }
+            if i >= m {
+                cross -= old * at(i - m + 1);
+            }
+            if score >= 0.95 && best.is_none_or(|(_, old)| score > old + 1e-9) {
+                best = Some((
+                    start + i + 1 - m - usize::from(prev > current),
+                    score.min(1.),
+                ));
+            }
+            (prev, norm) = (current, next);
+        }
+    }
+    check()?;
     Ok(best)
 }
 

@@ -49,7 +49,8 @@ def check(d):
         search(q, [source], reject="non-silent audio reference")
     tone = [int(14000 * math.sin(i * math.pi / 12)) for i in range(24000)]
     peaks = [10000 if i % 100 == 0 else rng.randrange(-3000, 3000) for i in range(2400)]
-    for rate, at, signal in [(48000, 48003, tone), (8000, 1232, peaks)]:
+    high = [round(14000 * math.sin(i * math.pi / 4)) for i in range(48000)]
+    for rate, at, signal in [(48000, 48003, tone), (8000, 1232, peaks), (96000, 96001, high)]:
         q = write(d / "q.wav", signal, rate)
         track = write(d / "track.wav", [0] * at + signal + [0] * rate, rate)
         hit, = search(q, [track])["items"]
@@ -66,6 +67,16 @@ def check(d):
     track = write(d / "repeating.wav", decoy * 32 + pattern)
     hit, = search(q, [track])["items"]
     assert (hit["start_ms"], hit["end_ms"]) == (9600, 9900)
+    signal = []
+    for _ in range(16):
+        values = [5000, -5000] * 372
+        rng.shuffle(values)
+        signal.extend([0, 6000] + values[:373] + [0] + values[373:] + [-6000, 0, 0])
+    q = write(d / "full.wav", signal, 48000)
+    weaker = write(d / "weaker.wav", [x if abs(x) < 6000 else 0 for x in signal], 48000)
+    assert search(q, [weaker])["items"][0]["similarity"] > .996
+    exact = write(d / "exact.wav", signal, 48000)
+    assert search(q, [weaker, exact], limit=1)["items"][0]["path"] == str(exact)
     print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
 
 
