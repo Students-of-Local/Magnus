@@ -244,7 +244,7 @@ test("local media stays off the daemon and hands off only supported edits", asyn
     assert.deepEqual(result.items.map(x => [x.kind, x.start_ms, x.end_ms]), [
       ["video", 1125, 2750], ["video", 4000, 5000], ["audio", 3025, 3555], ["image", undefined, undefined],
     ]);
-    assert.equal(result.items[0].evidence, "Ocean spray");
+    assert.equal(result.items[0].evidence, "Ocean\nspray");
     assert.equal(result.items[2].path, paths[2]);
     assert.deepEqual((await sdk.mediaFind("inland", paths)).items, []);
     assert.equal((await sdk.mediaFind("surf", paths)).items[0].path, paths[0]);
@@ -258,7 +258,18 @@ test("local media stays off the daemon and hands off only supported edits", asyn
       assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
       assert.deepEqual(JSON.parse(text.split("\n").slice(1, -1).join("\n")), result);
     }
+    for (const args of [{ mode: "local" }, { mode: "search", paths }]) {
+      const failed = await mcp.callTool({ name: "media_find", arguments: { queryOrUrl: "private", ...args } });
+      assert.equal(failed.isError, true);
+    }
     assert.equal(calls, 0);
+    const nested = paths[1] + ".mov";
+    writeFileSync(nested, "fixture");
+    const cue = "00:01.000 --> 00:02.000\nspray\n\n";
+    writeFileSync(paths[1] + ".vtt", cue + cue + "00:02.000 --> 00:03.000 --> 00:04.000\nspray\n\n00:04.000 --> 00:05.000\nspray");
+    const matches = await sdk.mediaFind("spray", [nested, paths[1]], 2);
+    assert.deepEqual(matches.items.map(x => [x.path, x.start_ms]), [[paths[1], 1000], [paths[1], 4000]]);
+    await assert.rejects(sdk.mediaFind("spray", [paths[1], path.join(dir, "missing.jpg")], 1), /regular local/);
   } finally {
     await mcp.close();
     server.close();

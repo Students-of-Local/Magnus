@@ -65,8 +65,12 @@ fn cue(block: &str) -> Option<(u64, u64, String)> {
     };
     let (a, b) = timing.split_once("-->")?;
     let start = timestamp(a.trim())?;
-    let end = timestamp(b.split_whitespace().next()?)?;
-    let text = lines.collect::<Vec<_>>().join(" ");
+    let mut fields = b.split_whitespace();
+    let end = timestamp(fields.next()?)?;
+    if b.contains("-->") || !fields.all(|f| matches!(f.split_once(':'),Some(("align"|"line"|"position"|"size"|"vertical"|"region", v)) if !v.is_empty())) {
+        return None;
+    }
+    let text = lines.collect::<Vec<_>>().join("\n");
     if start >= end || text.contains("-->") {
         return None;
     }
@@ -115,14 +119,8 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
             "expected search terms (up to 512 bytes), 1 to 64 paths and limit 1 to 25",
         ));
     }
-    let lower = query.to_lowercase();
-    let terms: Vec<_> = words(&lower).collect();
-    let mut timed = vec![];
-    let mut assets = vec![];
-    for (index, path) in paths.iter().enumerate() {
-        if paths[..index].contains(path) {
-            continue;
-        }
+    let mut files = vec![];
+    for path in paths {
         let safe = path
             .to_str()
             .is_some_and(|s| sanitize_external_text(s, 4096) == s);
@@ -131,11 +129,20 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 "expected regular local image, video or audio files",
             ));
         };
+        let id = path
+            .canonicalize()
+            .map_err(|_| invalid("cannot resolve local file"))?;
+        if !files.iter().any(|(_, _, p)| p == &id) {
+            files.push((path, kind, id));
+        }
+    }
+    let lower = query.to_lowercase();
+    let terms: Vec<_> = words(&lower).collect();
+    let mut timed = vec![];
+    let mut assets = vec![];
+    for &(path, kind, ref id) in &files {
         let hit = |source: &Path, text: &str, start_ms, end_ms| {
-            let evidence = sanitize_external_text(text, 1024)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let evidence = sanitize_external_text(text, 1024).trim().to_owned();
             let folded = evidence.to_lowercase();
             let tokens: std::collections::HashSet<_> = words(&folded).collect();
             terms.iter().all(|t| tokens.contains(t)).then(|| Hit {
@@ -147,9 +154,10 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 end_ms,
             })
         };
-        let unique = !paths
+        let stem = id.with_extension("");
+        let unique = !files
             .iter()
-            .any(|p| p != path && p.with_extension("") == path.with_extension(""));
+            .any(|(_, _, p)| p != id && (p == &stem || p.with_extension("") == stem));
         let mut found = false;
         if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
             if kind == "image" {
@@ -159,7 +167,11 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 }
             } else {
                 for (a, b, text) in raw.replace("\r\n", "\n").split("\n\n").filter_map(cue) {
-                    if let Some(item) = hit(&source, &text, Some(a), Some(b)) {
+                    if let Some(item) = hit(&source, &text, Some(a), Some(b))
+                        && !timed.iter().any(|h: &Hit| {
+                            h.path == *path && h.start_ms == Some(a) && h.end_ms == Some(b)
+                        })
+                    {
                         timed.push(item);
                         found = true;
                         if timed.len() == limit {
