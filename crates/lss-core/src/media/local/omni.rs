@@ -192,12 +192,13 @@ pub async fn rank(
     };
     let until = Instant::now() + Duration::from_secs(15);
     let mut candidates = vec![];
-    for (i, path) in paths.iter().take(8).enumerate() {
+    let mut seen = std::collections::HashSet::new();
+    for path in paths.iter().take(8) {
         let Some(kind) = kind(path) else {
             continue;
         };
         let mode = if kind == "audio" { "audio" } else { "image" };
-        if paths[..i].contains(path)
+        if !super::identity(path).is_some_and(|id| seen.insert(id))
             || !inputs
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x == mode))
@@ -231,6 +232,9 @@ pub async fn rank(
         else {
             continue;
         };
+        if raw["answers"]["match"]["type"] != "noul" {
+            continue;
+        }
         if let Some(p) = raw
             .pointer("/answers/match/noul")
             .and_then(Value::as_f64)

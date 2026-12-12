@@ -52,23 +52,25 @@ class Fixture(BaseHTTPRequestHandler):
             assert kind == "data:image/jpeg;base64" and raw.startswith(b"\xff\xd8")
         calls.append(audio)
         score = {"normal": .91 if audio else .78, "flip": .77 if audio else .94,
-                 "negative": .2, "bad": 1.3}[self.mode]
-        self.reply(dict(answers=dict(match=dict(type="noul", noul=score))))
+                 "negative": .2, "bad": 1.3, "badtype": .92}[self.mode]
+        kind = "other" if self.mode == "badtype" else "noul"
+        self.reply(dict(answers=dict(match=dict(type=kind, noul=score))))
 
 
 def check(d, server):
     photo, video, audio = [d / name for name in ["surf.jpg", "b.mkv", "c.wav"]]
-    for src, path in [("color=red:s=64x64:d=0.04", photo), ("testsrc2=s=80x80:r=5:d=3", video),
+    for src, path in [("color=red:s=64x64:d=0.04", photo), ("color=blue:s=80x80:r=5:d=3", video),
                       ("sine=duration=1", audio)]:
         ff("-f", "lavfi", "-i", src, path)
     os.environ["LSS_LIQUID_URL"] = f"http://127.0.0.1:{server.server_port}"
-    for mode in ["normal", "flip", "bad", "negative", "redirect", "wrong"]:
+    for mode in ["normal", "flip", "bad", "badtype", "negative", "redirect", "wrong"]:
         Fixture.mode = mode
         calls.clear()
         items = search("waves", [photo, video, audio], "d1")["items"]
         if mode in ["normal", "flip"]:
             assert items[0]["kind"] == ("audio" if mode == "normal" else "image"), items
             assert any(x.get("frame") == 0 and x["pts_us"] == 0 for x in items)
+            assert any(x.get("frame") == 10 and x["pts_us"] == 2000000 for x in items)
             assert any(x.get("end_ms") == 500 and x["start_ms"] == 0 for x in items)
             assert 0 < len(calls) <= 16
         else:
@@ -77,6 +79,9 @@ def check(d, server):
                 assert not calls
                 assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo)
     Fixture.mode = "normal"
+    alias = d / "alias.jpg"
+    os.link(photo, alias)
+    assert len(search("waves", [photo, alias], "d1")["items"]) == 1
     extra = [d / f"{n}.jpg" for n in range(9)]
     for p in extra:
         p.write_bytes(photo.read_bytes())
