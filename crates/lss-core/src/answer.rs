@@ -385,19 +385,32 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
 // Short readings can be the whole report. Require a subject before the
 // number and a unit or explanatory text after it. Skip markup and links.
 fn is_short_reading(text: &str) -> bool {
-    let Some((_, rest)) = text.split_once(char::is_numeric) else {
-        return false;
-    };
     if !text.starts_with(char::is_alphabetic)
         || text.contains(['[', ']', '<', '>', '#', '@'])
         || text.split_whitespace().any(|word| {
+            // A label and value like "Depth:32" also parse as a URL.
             word.to_ascii_lowercase().starts_with("www.")
-                || (!word.ends_with(':') && Url::parse(word).is_ok())
+                || Url::parse(word).is_ok_and(|url| {
+                    !url.path().is_empty()
+                        && (url.has_host()
+                            || !url.path().starts_with(char::is_numeric)
+                            || matches!(url.scheme(), "tel" | "sms" | "mailto"))
+                })
         })
     {
         return false;
     }
-    let suffix = rest.trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','));
+    // A station number can come before a measurement. In a range the
+    // second endpoint carries the unit, just like a standalone reading.
+    text.match_indices(char::is_numeric).any(|(i, _)| {
+        text[..i].ends_with(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '+' | '-'))
+            && has_reading_unit(&text[i..])
+    })
+}
+
+fn has_reading_unit(number_and_unit: &str) -> bool {
+    let suffix =
+        number_and_unit.trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','));
     let Some(unit) = suffix.split_whitespace().next() else {
         return false;
     };
@@ -409,7 +422,8 @@ fn is_short_reading(text: &str) -> bool {
             "%" | "°C" | "°F" | "cm" | "mm" | "m" | "km" | "m/s" | "kg"
         );
     }
-    unit != "of" && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
+    !unit.eq_ignore_ascii_case("of")
+        && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
 }
 
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
@@ -424,7 +438,12 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ");
         if cleaned.len() < 45 {
-            if out.is_empty() && readings.len() < LIMIT && is_short_reading(&cleaned) {
+            // Check the original lines before a Setext heading flattens to prose.
+            let heading = block.lines().skip(1).map(str::trim).any(|line| {
+                !line.is_empty()
+                    && (line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
+            });
+            if out.is_empty() && readings.len() < LIMIT && !heading && is_short_reading(&cleaned) {
                 readings.push(cleaned);
             }
             continue;

@@ -1150,6 +1150,7 @@ async fn cited_documents(query: &str, docs: &[&'static str]) -> Vec<(usize, Stri
     let opts = AnswerOptions {
         sources: vec!["searxng".into()],
         hidden_gems: false,
+        max_sources: count,
         // Separate cache entries across runs with different loopback servers.
         exclude_domains: vec![format!("{}.invalid", pages.port())],
         ..Default::default()
@@ -1251,6 +1252,37 @@ async fn evidence_distinguishes_readings_from_labels_and_links() {
         assert_eq!(
             extract_bm25_highlights("snowpack", text, 5).len(),
             usize::from(i < 2),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_reads_measurements_after_labels_and_skips_navigation() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack:32 cm.",
+        "Station 2: Snowpack is 32 cm.",
+        "Snowpack is 32-48 cm.",
+        "Snowpack 2 OF 10",
+        "Snowpack 32 cm\n==============",
+        "Snowpack 32 cm\n--------------",
+        "Snowpack 2 Of 10",
+        "Snowpack 2 of 10",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(
+        cited,
+        [
+            (0, docs[0].into()),
+            (1, docs[1].into()),
+            (2, docs[2].into())
+        ]
+    );
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 3),
             "{text}"
         );
     }
