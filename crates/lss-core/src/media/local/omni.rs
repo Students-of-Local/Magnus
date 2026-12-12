@@ -51,18 +51,23 @@ async fn probe(base: &str) -> Option<(Client, Url, Value)> {
     let [model] = info["data"].as_array()?.as_slice() else {
         return None;
     };
-    let name = model["id"]
-        .as_str()?
-        .rsplit('/')
-        .next()?
-        .to_ascii_lowercase();
+    let id = model["id"].as_str()?.to_ascii_lowercase();
+    let name = id.strip_prefix("liquidai/").unwrap_or(&id);
     let suffix = name.strip_prefix("d1-omni-2b")?;
     let arch = &model["architecture"];
-    if !(suffix.is_empty() || suffix.starts_with(['-', ':', '.']))
-        || !arch["output_modalities"]
-            .as_array()?
-            .iter()
-            .any(|x| x == "decisions")
+    if !matches!(
+        suffix,
+        "" | "-gguf"
+            | "-gguf:q8_0"
+            | "-gguf:bf16"
+            | "-gguf:f16"
+            | "-q8_0.gguf"
+            | "-bf16.gguf"
+            | "-f16.gguf"
+    ) || !arch["output_modalities"]
+        .as_array()?
+        .iter()
+        .any(|x| x == "decisions")
     {
         return None;
     }
@@ -123,8 +128,10 @@ async fn samples(
             ));
         }
     } else {
-        let filter = "select='eq(n,0)+gt(scene,0.20)+gte(t-prev_selected_t,2)',scale=384:384:force_original_aspect_ratio=decrease";
-        let count = if kind == "image" { "1" } else { "3" };
+        // Decode frame 1 solely to prove at least one frame stays out of the request.
+        // Measure the first sampling gap from frame 0 even though we decoded frame 1.
+        let filter = "select='lt(n,2)+gt(scene,0.20)+gte(t-if(eq(selected_n,2),start_t,prev_selected_t),2)',scale=384:384:force_original_aspect_ratio=decrease";
+        let count = if kind == "image" { "1" } else { "4" };
         let args = [
             "-map",
             "0:V:0",
@@ -149,7 +156,7 @@ async fn samples(
         ];
         let (data, log) = decode(bin, path, &args, 1048576, until).await?;
         let mut bytes = &data[..];
-        for line in log.lines().take(3) {
+        for line in log.lines().take(4) {
             let mut fields = line.split_whitespace();
             let frame = fields.next()?.parse().ok()?;
             let pts = fields.next()?.parse().ok()?;
@@ -171,6 +178,12 @@ async fn samples(
         if !bytes.is_empty() {
             return None;
         }
+        if kind == "video" {
+            if out.get(1)?.0.frame != Some(1) {
+                return None;
+            }
+            out.remove(1);
+        }
     }
     Some(out)
 }
@@ -191,19 +204,25 @@ pub async fn rank(
     let until = Instant::now() + Duration::from_secs(15);
     let mut candidates = vec![];
     let mut seen = std::collections::HashSet::new();
-    for path in paths.iter().take(8) {
+    let mut unsupported = 0;
+    let mut unscanned = paths.len().saturating_sub(8);
+    for (index, path) in paths.iter().take(8).enumerate() {
         let Some((kind, id)) = kind(path).zip(super::identity(path)) else {
             continue;
         };
         let mode = if kind == "audio" { "audio" } else { "image" };
-        if seen.contains(&id)
-            || !inputs
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x == mode))
+        if seen.contains(&id) {
+            continue;
+        }
+        if !inputs
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == mode))
         {
+            unsupported += 1;
             continue;
         }
         if Instant::now() >= until {
+            unscanned = paths.len() - index;
             break;
         }
         if let Some(items) = samples(&cfg.media.ffmpeg_bin, path, kind, until).await {
@@ -215,7 +234,9 @@ pub async fn rank(
     }
     candidates.sort_by_key(|(round, _)| *round);
     let mut scored = vec![];
-    let mut count = 0;
+    let available = candidates.len();
+    let mut files = std::collections::HashSet::new();
+    let (mut sent, mut count) = (0, 0);
     for (_, (mut hit, data)) in candidates.into_iter().take(8) {
         if data.len() > cfg.liquid.max_media_bytes || Instant::now() >= until {
             continue;
@@ -227,6 +248,7 @@ pub async fn rank(
         };
         let body = json!({"state":null,(field):[format!("data:{mime};base64,{}",STANDARD.encode(data))],
             "questions":{"match":DecisionQuestion::noul(format!("Does this sample match the description: {query}?"))}});
+        sent += 1;
         let Ok(Some(raw)) = timeout_at(until, read(client.post(url.clone()).json(&body))).await
         else {
             continue;
@@ -238,6 +260,7 @@ pub async fn rank(
             .filter(|p| (0.0..=1.0).contains(p))
         {
             count += 1;
+            files.insert(hit.path.clone());
             if p >= 0.7 {
                 hit.d1_probability = Some(p);
                 scored.push(hit);
@@ -245,12 +268,18 @@ pub async fn rank(
         }
     }
     scored.sort_by(|a, b| b.d1_probability.partial_cmp(&a.d1_probability).unwrap());
+    let failed = sent - count;
+    let skipped = available - sent;
+    if count < available || files.len() < paths.len() {
+        scored.truncate(limit.saturating_sub(text.len()));
+    }
     scored.extend(text);
     scored.truncate(limit);
     Ok((
         scored,
         vec![format!(
-            "d1-Omni scored {count} samples across {} requested files. Coverage is partial. Times identify samples only.",
+            "d1-Omni scored {count} samples from {} of {} paths. {unsupported} unsupported paths, {unscanned} outside budget, {failed} failed decisions, {skipped} skipped samples. Times identify samples only.",
+            files.len(),
             paths.len()
         )],
     ))

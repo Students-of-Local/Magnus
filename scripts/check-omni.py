@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import tempfile
 from threading import Thread
 import wave
@@ -32,8 +33,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
             return
         outputs = ["text"] if self.mode == "wrong" else ["decisions"]
-        self.reply(dict(data=[dict(id="LiquidAI/d1-Omni-2B-GGUF:Q8_0", architecture=dict(
-            input_modalities=["image", "audio"], output_modalities=outputs))]))
+        inputs = [self.mode] if self.mode in ("image", "audio") else ["image", "audio"]
+        model = self.mode if self.mode.startswith("d1-") else "LiquidAI/d1-Omni-2B-GGUF:Q8_0"
+        info = dict(id=model, architecture=dict(input_modalities=inputs, output_modalities=outputs))
+        self.reply(dict(data=[info] * {"empty": 0, "multiple": 2}.get(self.mode, 1)))
 
     def do_POST(self):
         visits.append(self.path)
@@ -51,10 +54,45 @@ class Fixture(BaseHTTPRequestHandler):
         else:
             assert kind == "data:image/jpeg;base64" and raw.startswith(b"\xff\xd8")
         calls.append(audio)
-        score = {"normal": .91 if audio else .78, "flip": .77 if audio else .94,
-                 "negative": .2, "bad": 1.3, "badtype": .92}[self.mode]
+        if self.mode == "partial" and audio:
+            self.send_error(503)
+            return
+        score = {"flip": .77 if audio else .94,
+                 "negative": .2, "bad": 1.3, "badtype": .92}.get(self.mode, .91 if audio else .78)
         kind = "other" if self.mode == "badtype" else "noul"
         self.reply(dict(answers=dict(match=dict(type=kind, noul=score))))
+
+
+def test_models(photo, audio):
+    for Fixture.mode in ("empty", "multiple", "d1-Omni-2B-distilled", "d1-Omni-2B:unknown"):
+        calls.clear()
+        assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo) and not calls
+    for Fixture.mode in ("image", "audio"):
+        calls.clear()
+        result = search("waves", [photo, audio], "d1")
+        assert calls == [Fixture.mode == "audio"] * 2 and "1 unsupported" in result["warnings"][0]
+
+
+def test_partial(video, audio):
+    Fixture.mode = "partial"
+    cue = audio.with_name(audio.name + ".vtt")
+    cue.write_text("WEBVTT\n\n00:00.100 --> 00:00.300\nwaves")
+    result = search("waves", [video, audio], "d1", limit=2)
+    assert [x["source"] for x in result["items"]] == [str(video), str(cue)], result
+    assert "1 of 2" in result["warnings"][0] and "1 failed" in result["warnings"][0]
+
+
+def test_short_video(d):
+    Fixture.mode = "d1-Omni-2B-Q8_0.gguf"
+    for n in (1, 2, 3):
+        video = d / f"short{n}.mkv"
+        ff("-f", "lavfi", "-i", "color=black:s=64x64:r=5:d=1", "-vf",
+           r"negate=enable=eq(n\,1)", "-frames:v", str(n), "-c:v", "ffv1", video)
+        calls.clear()
+        items = search("waves", [video], "d1")["items"]
+        assert len(items) < n and len(calls) == 2 * len(items), (n, items, calls)
+        if n > 1:
+            assert items[0]["frame"] == 0
 
 
 def check(d, server):
@@ -89,11 +127,19 @@ def check(d, server):
     for p in extra:
         p.write_bytes(photo.read_bytes())
     calls.clear()
-    assert len(search("waves", extra, "d1")["items"]) == 8 and len(calls) == 16
+    capped = search("waves", extra, "d1")
+    assert len(capped["items"]) == 8 and len(calls) == 16 and "1 outside budget" in capped["warnings"][0]
+    test_models(photo, audio)
+    test_short_video(d)
+    test_partial(video, audio)
     assert set(visits) == {"/v1/models", "/v1/systemone"}
     os.environ["LSS_LIQUID_URL"] += "/not-an-origin"
     visits.clear()
     assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo) and not visits
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        os.environ["LSS_LIQUID_URL"] = f"http://127.0.0.1:{unavailable.getsockname()[1]}"
+        assert "text only" in search("surf", [photo], "d1")["warnings"][0]
     print("Loopback double passed CLI and MCP ranking, timing, rejection and fallback.")
 
 
