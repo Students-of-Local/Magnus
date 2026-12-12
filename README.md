@@ -159,7 +159,7 @@ Run `python3 scripts/check-frames.py` after `./check.sh` for the decoded CLI and
 
 Use `lss media find --like excerpt.wav take.wav other.flac --json` to locate an excerpt of
 0.25 to 5 seconds in audio files. Search compares the first 60 seconds of each first audio stream
-at 48 kHz mono under the same 12 second budget. It correlates the whole excerpt at each offset
+at 48 kHz stereo under the same 12 second budget. It correlates the whole excerpt at each offset
 and between adjacent samples. Scores of 0.95 or higher qualify. Positive gain changes can match.
 Repeated sounds may have multiple valid offsets. Speed changes, edits and compression can hide a match.
 Times are rounded to milliseconds from the first decoded sample. Run `python3 scripts/check-audio.py`

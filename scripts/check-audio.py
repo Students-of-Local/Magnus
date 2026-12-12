@@ -11,9 +11,9 @@ import wave
 search = runpy.run_path("scripts/check-frames.py")["search"]
 
 
-def write(path, samples, rate=8000):
+def write(path, samples, rate=8000, channels=1):
     with wave.open(str(path), "wb") as out:
-        out.setparams((1, 2, rate, 0, "NONE", ""))
+        out.setparams((channels, 2, rate, 0, "NONE", ""))
         out.writeframes(struct.pack(f"<{len(samples)}h", *samples))
     return path
 
@@ -77,6 +77,14 @@ def check(d):
     assert search(q, [weaker])["items"][0]["similarity"] > .996
     exact = write(d / "exact.wav", signal, 48000)
     assert search(q, [weaker, exact], limit=1)["items"][0]["path"] == str(exact)
+    common = [rng.randrange(-500, 500) for _ in range(24000)]
+    def stereo(name):
+        channel = (rng.randrange(-12000, 12000) for _ in common)
+        pcm = [x for a, c in zip(channel, common) for x in (a + c, -a + c)]
+        return write(d / name, pcm, 48000, 2)
+    q, unrelated = stereo("left.wav"), stereo("right.wav")
+    exact.write_bytes(q.read_bytes())
+    assert [x["path"] for x in search(q, [unrelated, exact])["items"]] == [str(exact)]
     print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
 
 

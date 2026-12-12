@@ -6,7 +6,9 @@ use tokio::time::Instant;
 const HZ: usize = 48000;
 const MAX: usize = 60 * HZ;
 
-async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<Vec<i16>> {
+type Frame = [i16; 2];
+
+async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<Vec<Frame>> {
     let (bytes, _) = decode(
         bin,
         path,
@@ -16,23 +18,22 @@ async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<V
             "-af",
             &format!("aresample={HZ},atrim=end_sample={samples}"),
             "-ac",
-            "1",
+            "2",
             "-ar",
             &HZ.to_string(),
             "-f",
             "s16le",
         ],
-        samples * 2,
+        samples * 4,
         until,
     )
     .await?;
     Some(
         bytes
-            .as_chunks::<2>()
+            .as_chunks::<4>()
             .0
             .iter()
-            .copied()
-            .map(i16::from_le_bytes)
+            .map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])])
             .collect(),
     )
 }
@@ -68,72 +69,69 @@ fn fft(buf: &mut [Complex], sign: f64) {
     }
 }
 
-fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option<(usize, f64)>> {
-    let m = reference.len();
-    if recording.len() < m {
+fn locate(query: &[Frame], source: &[Frame], until: Instant) -> Result<Option<(usize, f64)>> {
+    let m = query.len();
+    if source.len() < m {
         return Ok(None);
     }
     // Overlap-save correlation gives a whole-waveform score at every offset.
     let n = m as f64;
     let size = (m * 2).next_power_of_two();
-    let mean = reference.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let mean = |ch: usize| query.iter().map(|x| f64::from(x[ch])).sum::<f64>() / n;
+    let (left, right) = (mean(0), mean(1));
+    let inner = |(l, r): Complex, (x, y): Complex| l * x + r * y;
+    // Packing channels as a complex pair and conjugating the query
+    // sums the two channel correlations without cancelling opposite phases.
     let mut kernel = vec![(0., 0.); size];
     let mut energy = 0.;
-    for (v, &x) in kernel.iter_mut().zip(reference.iter().rev()) {
-        v.0 = f64::from(x) - mean;
-        energy += v.0 * v.0;
+    for (v, &x) in kernel.iter_mut().zip(query.iter().rev()) {
+        *v = (f64::from(x[0]) - left, right - f64::from(x[1]));
+        energy += inner(*v, *v);
     }
     fft(&mut kernel, 1.);
     let scale = size as f64 * energy.sqrt();
     let mut buf = vec![(0., 0.); size];
     let mut best = None;
-    let check = || {
+    for start in (0..=source.len() - m).step_by(size - m) {
         if Instant::now() >= until {
-            Err(invalid("audio search exceeded time budget"))
-        } else {
-            Ok(())
+            break;
         }
-    };
-    for start in (0..=recording.len() - m).step_by(size - m) {
-        check()?;
-        let data = &recording[start..recording.len().min(start + size)];
+        let data = &source[start..source.len().min(start + size)];
         if data.iter().all(|&x| x == data[0]) {
             continue;
         }
+        let at = |i: usize| (f64::from(data[i][0]), f64::from(data[i][1]));
         buf.fill((0., 0.));
-        for (v, &x) in buf.iter_mut().zip(data) {
-            v.0 = f64::from(x);
+        for (i, v) in buf[..data.len()].iter_mut().enumerate() {
+            *v = at(i);
         }
         fft(&mut buf, 1.);
         for (v, &k) in buf.iter_mut().zip(&kernel) {
             *v = mul(*v, k);
         }
         fft(&mut buf, -1.);
-        let (mut sum, mut squares, mut cross) = (0., 0., 0.);
+        let (mut sum, mut squares, mut cross) = ((0., 0.), 0., 0.);
         let (mut prev, mut norm) = (0., 0.);
-        let at = |i: usize| f64::from(data[i]);
         for (i, &(dot, _)) in buf[..data.len()].iter().enumerate() {
-            if i % 4096 == 0 {
-                check()?;
-            }
             let x = at(i);
-            let old = if i < m { 0. } else { at(i - m) };
+            let old = if i < m { (0., 0.) } else { at(i - m) };
             let prior_sum = sum;
-            sum += x - old;
-            squares += x * x - old * old;
+            sum.0 += x.0 - old.0;
+            sum.1 += x.1 - old.1;
+            squares += inner(x, x) - inner(old, old);
             if i > 0 {
-                cross += x * at(i - 1);
+                cross += inner(x, at(i - 1));
             }
             if i + 1 < m {
                 continue;
             }
-            let next = (squares - sum * sum / n).max(0.).sqrt();
+            let next = (squares - inner(sum, sum) / n).max(0.).sqrt();
             let current = if next > 0. { dot / (scale * next) } else { 0. };
             let mut score = current;
             // Maximize correlation over linear blends of neighboring windows.
             // The projection lies between samples only when both weights are positive.
             if norm > 0. && next > 0. {
-                let r: f64 = (cross - prior_sum * sum / n) / (norm * next);
+                let r: f64 = (cross - inner(prior_sum, sum) / n) / (norm * next);
                 if r.abs() < 1. - 1e-10 && current > r * prev && prev > r * current {
                     score = ((prev * prev + current * current - 2. * r * prev * current)
                         / (1. - r * r))
@@ -141,18 +139,18 @@ fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option
                 }
             }
             if i >= m {
-                cross -= old * at(i - m + 1);
+                cross -= inner(old, at(i - m + 1));
             }
             if score >= 0.95 && best.is_none_or(|(_, old)| score > old + 1e-9) {
-                best = Some((
-                    start + i + 1 - m - usize::from(prev > current),
-                    score.min(1.),
-                ));
+                let index = start + i + 1 - m - usize::from(prev > current);
+                best = Some((index, score.min(1.)));
             }
             (prev, norm) = (current, next);
         }
     }
-    check()?;
+    if Instant::now() >= until {
+        return Err(invalid("audio search exceeded time budget"));
+    }
     Ok(best)
 }
 
@@ -206,7 +204,7 @@ pub(super) async fn search(
                 start_ms: ms(offset),
                 end_ms: ms(offset + reference.len()),
                 similarity: Some(score),
-                ..Hit::measured(path, kind, "48 kHz mono waveform correlation")
+                ..Hit::measured(path, kind, "48 kHz stereo waveform correlation")
             });
         }
     }
@@ -215,7 +213,7 @@ pub(super) async fn search(
     Ok((hits, warnings))
 }
 
-fn valid(samples: &[i16]) -> bool {
+fn valid(samples: &[Frame]) -> bool {
     (HZ / 4..=5 * HZ).contains(&samples.len()) && samples.iter().any(|v| *v != samples[0])
 }
 
@@ -224,13 +222,13 @@ mod tests {
     use super::*;
     #[test]
     fn boundaries_silence_and_gain() {
-        let samples: Vec<i16> = (0..5 * HZ + 1).map(|i| ((i * 131) % 211) as i16).collect();
+        let samples: Vec<Frame> = (0..=5 * HZ).map(|i| [(i % 211) as i16; 2]).collect();
         for n in [HZ / 4 - 1, HZ / 4, 5 * HZ, 5 * HZ + 1] {
             assert_eq!(valid(&samples[..n]), n == HZ / 4 || n == 5 * HZ);
         }
-        assert!(!valid(&[0; HZ / 4]));
-        let mut recording = vec![0; 1234];
-        recording.extend(samples[..2000].iter().map(|v| 2 * v));
+        assert!(!valid(&[[0; 2]; HZ / 4]));
+        let mut recording = vec![[0; 2]; 1234];
+        recording.extend(samples[..2000].iter().map(|v| [2 * v[0]; 2]));
         let until = Instant::now() + std::time::Duration::from_secs(5);
         assert_eq!(
             locate(&samples[..2000], &recording, until)
@@ -240,7 +238,7 @@ mod tests {
             1234
         );
         assert!(
-            locate(&samples[..2000], &[0; 2500], until)
+            locate(&samples[..2000], &[[0; 2]; 2500], until)
                 .unwrap()
                 .is_none()
         );
