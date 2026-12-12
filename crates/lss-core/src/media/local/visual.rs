@@ -23,6 +23,17 @@ pub(super) async fn decode(
     bytes: usize,
     deadline: Instant,
 ) -> Option<(Vec<u8>, String)> {
+    decode_window(bin, path, args, bytes, deadline, false).await
+}
+
+pub(super) async fn decode_window(
+    bin: &str,
+    path: &Path,
+    args: &[&str],
+    bytes: usize,
+    deadline: Instant,
+    shifted: bool,
+) -> Option<(Vec<u8>, String)> {
     // Never interpret a renamed movie as an untimed photograph or vice versa.
     let formats = match super::kind(path)? {
         "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
@@ -45,9 +56,14 @@ pub(super) async fn decode(
             "fd",
             "-format_whitelist",
             formats,
-            "-i",
-            "fd:",
         ])
+        // A format change must not reset trim's decoded frame or sample counter.
+        .args(if shifted {
+            &["-reinit_filter", "0"][..]
+        } else {
+            &[]
+        })
+        .args(["-i", "fd:"])
         .args(args)
         .arg("pipe:1")
         .stdin(File::open(path).ok()?)
@@ -86,7 +102,7 @@ async fn frames(
     } else {
         format!("trim=start_frame={skip},{scale}")
     };
-    let (data, log) = decode(
+    let (data, log) = decode_window(
         bin,
         path,
         &[
@@ -111,6 +127,7 @@ async fn frames(
         ],
         PIXELS * count,
         until,
+        skip != 0,
     )
     .await?;
     let mut pts = vec![];

@@ -1,4 +1,4 @@
-use super::{Hit, invalid, visual::decode};
+use super::{Hit, invalid, visual::decode_window};
 use crate::error::Result;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -18,7 +18,7 @@ async fn pcm(
     // Every millisecond is exactly 48 samples on the resampled timeline.
     let lo = u64::from(start_ms) * (HZ / 1000) as u64;
     let hi = lo + samples as u64;
-    let (bytes, _) = decode(
+    let (bytes, _) = decode_window(
         bin,
         path,
         &[
@@ -35,6 +35,7 @@ async fn pcm(
         ],
         samples * 4,
         until,
+        start_ms != 0,
     )
     .await?;
     Some(
@@ -201,6 +202,10 @@ pub(super) async fn search(
             continue;
         };
         seen.insert(id);
+        if start_ms != 0 && samples.len() < reference.len() {
+            warnings.push(format!("Input {i} ends before the excerpt fits"));
+            continue;
+        }
         if samples.len() > MAX {
             warnings.push(format!("Input {i} limited to 60 seconds"));
         }

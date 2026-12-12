@@ -54,7 +54,14 @@ def check(d):
             stream.setpos(found["start_ms"] * 8)
             assert stream.readframes(len(original)) == clip
         assert late.read_bytes() == before
-    assert not search(ref, [late], start_ms=71500)["items"]
+    short = search(ref, [late], start_ms=71500)
+    assert not short["items"] and short["warnings"]
+    for shift in (0, 1):
+        at = 115000 - (end - start) + shift
+        edge = write(d / "edge.wav", [0] * (at * 8) + original + [0] * 1000)
+        window = search(ref, [edge], start_ms=55000)
+        assert window["warnings"] == ["Input 0 limited to 60 seconds"]
+        assert [x["end_ms"] for x in window["items"]] == ([] if shift else [115000])
     past = search(ref, [late], start_ms=2147483647)
     assert not past["items"] and past["warnings"]
     search(ref, [late], start_frame=0, reject="audio expects")

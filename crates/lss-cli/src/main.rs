@@ -467,7 +467,7 @@ enum MediaAction {
         #[arg(long, requires = "like")]
         start_ms: Option<u32>,
         /// Ask a compatible local d1-Omni server to score decoded samples.
-        #[arg(long, conflicts_with = "like")]
+        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
         d1: bool,
         query: String,
         #[arg(required = true)]

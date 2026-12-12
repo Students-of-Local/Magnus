@@ -117,7 +117,27 @@ def check(d):
     search(red, [long], start_frame=0, start_ms=0, reject="--start-ms")
     search(red, [long], start_frame=2147483648, reject="offset exceeds")
     search(red, [long], start_frame=0, flag=None, reject="--like")
+    for offset in ({"start_frame": 0}, {"start_ms": 0}):
+        search(red, [long], flag="d1", reject="--d1", **offset)
     assert before == hashes()
+    # Decoding a new resolution used to restart trim and lose the second scene.
+    stream = d / "switch.h264"
+    movie = d / "switch.mkv"
+    with stream.open("wb") as out:
+        for size, color in [("64x64", "black"), ("128x96", "blue")]:
+            out.write(ff("-f", "lavfi", "-i", f"color={color}:s={size}:r=10:d=1",
+                         "-vf", r"drawbox=c=red:t=fill:enable=eq(n\,2)",
+                         "-c:v", "libx264", "-bf", "0", "-preset", "ultrafast", "-f", "h264", "-"))
+    ff("-framerate", "10", "-i", stream, "-c:v", "copy", movie)
+    switched, = search(red, [movie], start_frame=12)["items"]
+    assert (switched["frame"], switched["pts_us"]) == (12, 1200000)
+    decoded = ff("-reinit_filter", "0", "-i", movie, "-vf", "scale=32:32", *raw)
+    # The H.264 color conversion differs from the lossless red reference by 2/255.
+    pixels = ff("-i", red, *raw)
+    assert len(decoded) == 20 * len(pixels)
+    for n in (11, 12, 13):
+        frame = decoded[n * len(pixels):(n + 1) * len(pixels)]
+        assert (max(abs(a - b) for a, b in zip(frame, pixels)) <= 2) == (n == 12)
     missing = sp.run([str(Path(BIN).resolve()), "--json", "media", "find", "--like", still, clip],
                      env=dict(os.environ, PATH=str(d)), capture_output=True)
     assert missing.returncode and "ffmpeg" in json.loads(missing.stdout)["error"]
