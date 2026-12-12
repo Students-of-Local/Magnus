@@ -487,11 +487,90 @@ pub async fn search_reddit(client: &Client, query: &str, limit: usize) -> Result
     Ok(hits)
 }
 
+enum GithubQuery<'a> {
+    Exact(&'a str),
+    Pair(&'a str, &'a str),
+    Other(&'a str),
+}
+
+impl<'a> GithubQuery<'a> {
+    fn parse(query: &'a str) -> Self {
+        // Leave quoted phrases, qualifiers, exclusions and longer queries to GitHub.
+        static REPO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})([/ ])([A-Za-z0-9._][A-Za-z0-9._-]{0,99})$",
+            )
+            .expect("valid GitHub repository syntax")
+        });
+        let Some(captures) = REPO.captures(query) else {
+            return Self::Other(query);
+        };
+        let (_, [owner, separator, name]) = captures.extract();
+        let exact = separator == "/";
+        if owner.ends_with('-')
+            || matches!(name, "." | "..")
+            || (!exact
+                && [owner, name]
+                    .iter()
+                    .any(|s| matches!(*s, "AND" | "OR" | "NOT")))
+        {
+            Self::Other(query)
+        } else if exact {
+            Self::Exact(query)
+        } else {
+            Self::Pair(owner, name)
+        }
+    }
+
+    fn upstream(&self) -> String {
+        match self {
+            Self::Exact(full) => format!("repo:{full}"),
+            // GitHub's default search can miss the owner. Ask for both readings in one request.
+            Self::Pair(owner, name) => format!(r#"{owner} {name} OR "{owner}/{name}""#),
+            Self::Other(query) => query.to_string(),
+        }
+    }
+
+    fn accepts(&self, item: &Value) -> bool {
+        let full = item["full_name"].as_str().unwrap_or_default();
+        match self {
+            Self::Exact(expected) => full.eq_ignore_ascii_case(expected),
+            Self::Pair(first, second) => {
+                // OR can admit every project from the same owner. Keep ordinary topic searches too.
+                let fields = [
+                    Some(full),
+                    item["description"].as_str(),
+                    item["language"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(
+                    item["topics"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
+                [first, second].into_iter().all(|term| {
+                    fields.clone().any(|field| {
+                        field
+                            .as_bytes()
+                            .windows(term.len())
+                            .any(|part| part.eq_ignore_ascii_case(term.as_bytes()))
+                    })
+                })
+            }
+            Self::Other(_) => true,
+        }
+    }
+}
+
 /// GitHub public repository search (zero token required for moderate rates).
 pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let query = GithubQuery::parse(query);
     let url = format!(
         "https://api.github.com/search/repositories?q={}&per_page={}",
-        urlencoding_component(query),
+        urlencoding_component(&query.upstream()),
         limit.clamp(1, 20)
     );
     let resp = client
@@ -516,7 +595,7 @@ pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result
     })?;
     let mut hits = Vec::new();
     if let Some(items) = val.get("items").and_then(|i| i.as_array()) {
-        for item in items.iter().take(limit) {
+        for item in items.iter().filter(|item| query.accepts(item)).take(limit) {
             let Some(html_url) = item.get("html_url").and_then(|v| v.as_str()) else {
                 continue;
             };
@@ -759,4 +838,58 @@ pub fn strip_simple_html_tags(input: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GithubQuery;
+    use serde_json::json;
+
+    #[test]
+    fn github_repository_queries_respect_owner_and_name() {
+        let exact = GithubQuery::parse("example-org/hill.climb");
+        assert_eq!(exact.upstream(), "repo:example-org/hill.climb");
+        assert!(exact.accepts(&json!({"full_name": "Example-Org/Hill.Climb"})));
+        assert!(!exact.accepts(&json!({"full_name": "example-org/hill.climb-docs"})));
+        assert!(!exact.accepts(&json!({"full_name": "other/hill.climb"})));
+
+        let pair = GithubQuery::parse("example-org hill.climb");
+        assert_eq!(
+            pair.upstream(),
+            r#"example-org hill.climb OR "example-org/hill.climb""#
+        );
+        assert!(pair.accepts(&json!({"full_name": "Example-Org/Hill.Climb"})));
+        assert!(!pair.accepts(&json!({"full_name": "example-org/unrelated"})));
+        assert!(!pair.accepts(&json!({"full_name": "other/hill.climb"})));
+    }
+
+    #[test]
+    fn github_preserves_topic_searches_and_operators() {
+        let broad = GithubQuery::parse("rust parser");
+        assert!(
+            broad.accepts(&json!({"full_name": "tools/rust-url", "description": "URL parser"}))
+        );
+        assert!(
+            broad.accepts(
+                &json!({"full_name": "tools/nom", "language": "Rust", "topics": ["parser"]})
+            )
+        );
+        for query in [
+            "parser",
+            "language:Rust parser",
+            "user:org project",
+            "repo:org/project",
+            "rust -parser",
+            "rust parser library",
+            r#""rust parser""#,
+            "project/repo docs",
+            "Rust C++",
+            "NOT parser",
+            "rust OR",
+        ] {
+            let parsed = GithubQuery::parse(query);
+            assert_eq!(parsed.upstream(), query);
+            assert!(parsed.accepts(&json!({})));
+        }
+    }
 }
