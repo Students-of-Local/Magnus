@@ -54,6 +54,10 @@ def check(d):
     for n, dest in [(1799, blue), (1800, red)]:
         ff("-i", long, "-vf", rf"select=eq(n\,{n})", "-frames:v", "1", dest)
     alias, copy = d / "alias.png", d / "copy.png"
+    cover, wrong = d / "cover.mp4", d / "audio.wav"
+    ff("-f", "lavfi", "-i", "sine=duration=1", "-i", other, "-map", "0:a", "-map", "1:v",
+       "-c:v", "copy", "-disposition:v", "attached_pic", cover)
+    os.link(photo, wrong)
     os.link(photo, alias)
     copy.write_bytes(photo.read_bytes())
     bad_image, bad_video = d / "false.png", d / "false.mp4"
@@ -71,7 +75,9 @@ def check(d):
     assert ff("-i", clip, "-vf", rf"select=eq(n\,{video['frame']})", "-frames:v", "1", *raw) == ff("-i", still, *raw)
     assert not search(other, [clip, photo])["items"]
     os.environ["FFREPORT"] = "file=" + str(d / "report.log")
-    matches = search(still, [photo, alias, copy], limit=2)
+    art = search(other, [cover])
+    assert art["warnings"] and not art["items"]
+    matches = search(still, [wrong, photo, alias, copy], limit=2)
     assert [x["path"] for x in matches["items"]] == [str(photo), str(copy)]
     mismatches = search(still, [bad_image, bad_video])
     assert not mismatches["items"] and len(mismatches["warnings"]) == 2

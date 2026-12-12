@@ -82,7 +82,7 @@ async fn frames(
         path,
         &[
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-vf",
             "format=rgb24,scale=16:16:flags=area,format=rgb24",
             "-fps_mode",
@@ -160,7 +160,7 @@ pub async fn similar(
             break;
         }
         let id = super::identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
-        if !seen.insert(id) {
+        if seen.contains(&id) {
             continue;
         }
         if kind == "audio" {
@@ -173,12 +173,13 @@ pub async fn similar(
             warnings.push(format!("Input {i} could not be decoded within budget"));
             continue;
         };
+        seen.insert(id);
         if pts.len() > FRAMES {
             warnings.push(format!("Input {i} limited to {FRAMES} frames"));
         }
         let mut best = 0.;
         let mut index = 0;
-        for (n, frame) in data.chunks_exact(PIXELS).take(FRAMES).enumerate() {
+        for (n, frame) in data.as_chunks::<PIXELS>().0.iter().take(FRAMES).enumerate() {
             let score = similarity(&reference, frame);
             if score > best {
                 best = score;

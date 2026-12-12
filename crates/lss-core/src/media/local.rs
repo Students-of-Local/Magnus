@@ -104,7 +104,28 @@ fn identity(path: &Path) -> Option<impl Eq + std::hash::Hash + use<>> {
         let meta = path.symlink_metadata().ok()?;
         Some((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                h: RawHandle,
+                class: i32,
+                buf: *mut u64,
+                len: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let file = File::open(path).ok()?;
+        let mut id = [0u64; 3];
+        // SAFETY: the live handle and aligned buffer cover the volume serial and 128-bit file ID.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, id.as_mut_ptr(), 24)
+        };
+        (ok != 0).then_some(id)
+    }
+    #[cfg(not(any(unix, windows)))]
     path.canonicalize().ok()
 }
 
