@@ -497,10 +497,8 @@ impl<'a> GithubQuery<'a> {
     fn parse(query: &'a str) -> Self {
         // Leave quoted phrases, qualifiers, exclusions and longer queries to GitHub.
         static REPO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})([/ ])([A-Za-z0-9._][A-Za-z0-9._-]{0,99})$",
-            )
-            .expect("valid GitHub repository syntax")
+            regex::Regex::new(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})([/ ])([A-Za-z0-9._-]{1,100})$")
+                .expect("valid GitHub repository syntax")
         });
         let Some(captures) = REPO.captures(query) else {
             return Self::Other(query);
@@ -508,6 +506,7 @@ impl<'a> GithubQuery<'a> {
         let (_, [owner, separator, name]) = captures.extract();
         let exact = separator == "/";
         if owner.ends_with('-')
+            || (!exact && name.starts_with('-'))
             || matches!(name, "." | "..")
             || (!exact
                 && [owner, name]
@@ -553,10 +552,14 @@ impl<'a> GithubQuery<'a> {
                 );
                 [first, second].into_iter().all(|term| {
                     fields.clone().any(|field| {
-                        field
-                            .as_bytes()
-                            .windows(term.len())
-                            .any(|part| part.eq_ignore_ascii_case(term.as_bytes()))
+                        let bytes = field.as_bytes();
+                        bytes.windows(term.len()).enumerate().any(|(i, part)| {
+                            part.eq_ignore_ascii_case(term.as_bytes())
+                                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                                && !bytes
+                                    .get(i + part.len())
+                                    .is_some_and(u8::is_ascii_alphanumeric)
+                        })
                     })
                 })
             }
@@ -593,6 +596,10 @@ pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result
         source_name: "github".to_string(),
         message: e.to_string(),
     })?;
+    Ok(github_hits(&query, &val, limit))
+}
+
+fn github_hits(query: &GithubQuery<'_>, val: &Value, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(items) = val.get("items").and_then(|i| i.as_array()) {
         for item in items.iter().filter(|item| query.accepts(item)).take(limit) {
@@ -635,7 +642,7 @@ pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result
             });
         }
     }
-    Ok(hits)
+    hits
 }
 
 /// Marginalia Search public API — independent non-commercial web index built for hidden gems.
@@ -847,6 +854,10 @@ mod tests {
 
     #[test]
     fn github_repository_queries_respect_owner_and_name() {
+        assert_eq!(
+            GithubQuery::parse("org/-project").upstream(),
+            "repo:org/-project"
+        );
         let exact = GithubQuery::parse("example-org/hill.climb");
         assert_eq!(exact.upstream(), "repo:example-org/hill.climb");
         assert!(exact.accepts(&json!({"full_name": "Example-Org/Hill.Climb"})));
@@ -861,6 +872,17 @@ mod tests {
         assert!(pair.accepts(&json!({"full_name": "Example-Org/Hill.Climb"})));
         assert!(!pair.accepts(&json!({"full_name": "example-org/unrelated"})));
         assert!(!pair.accepts(&json!({"full_name": "other/hill.climb"})));
+    }
+
+    #[test]
+    fn github_requires_whole_terms_before_taking_the_limit() {
+        let page = json!({"items": [
+            {"full_name": "golang/tools", "html_url": "https://github.com/golang/tools"},
+            {"full_name": "golang/go", "html_url": "https://github.com/golang/go"}
+        ]});
+        let hits = super::github_hits(&GithubQuery::parse("golang go"), &page, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "golang/go");
     }
 
     #[test]
