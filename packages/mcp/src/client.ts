@@ -463,8 +463,8 @@ export class LssClient {
     return this.execJson<{ safety_notice: string; post: XPost }>(["x", "tweet", target]);
   }
 
-  async mediaFind(query: string, paths: string[], limit = 8): Promise<LocalMediaResult> {
-    return this.execJson(["media", "find", "--limit", String(limit), "--", query, ...paths]);
+  async mediaFind(query: string, paths: string[], limit = 8, like = false): Promise<LocalMediaResult> {
+    return this.execJson(["media", "find", ...(like ? ["--like"] : []), "--limit", String(limit), "--", query, ...paths]);
   }
 
   async mediaSearch(
