@@ -437,7 +437,19 @@ fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     } else {
         tokenize_terms
     };
-    let tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
+    let mut tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
+    // Han and kana runs need not have spaces between words.
+    for q in &query_terms {
+        if q.chars()
+            .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+        {
+            for terms in &mut tokenized {
+                if !terms.contains(q) && terms.iter().any(|t| t.contains(q)) {
+                    terms.push(q.clone());
+                }
+            }
+        }
+    }
     let n = docs.len() as f64;
     let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
 
@@ -501,10 +513,14 @@ fn build_similarity_query(title: &str, markdown: &str) -> String {
 }
 
 fn short_query_terms(text: &str) -> Vec<String> {
+    const COMMON: &[&str] = &[
+        "a", "i", "is", "an", "as", "at", "be", "by", "do", "he", "if", "in", "it", "of", "on",
+        "or", "to", "we",
+    ];
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty())
         .map(str::to_lowercase)
-        .filter(|term| !is_stopword(term))
+        .filter(|term| !is_stopword(term) && !COMMON.contains(&term.as_str()))
         .collect()
 }
 

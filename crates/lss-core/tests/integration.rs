@@ -1080,7 +1080,14 @@ fn highlights_require_an_actual_term_match() {
     for (query, expected) in [("AI", lab), ("東京", weather), ("rain", rain)] {
         assert_eq!(extract_bm25_highlights(query, &text, 5), [expected]);
     }
+    let bus = "The bus schedule is available at the visitor center every morning.";
+    let articles = format!("{bus}\n\n{lab}");
+    assert_eq!(extract_bm25_highlights("What is AI?", &articles, 5), [lab]);
     for query in ["", "   ", "the", "snowpack"] {
         assert!(extract_bm25_highlights(query, &text, 5).is_empty());
     }
+    let local = "東京都の今日の天気は晴れで、午後から雨が降る予報です。";
+    let remote = "大阪の今日の天気は晴れで、午後から雨が降る予報です。";
+    let news = format!("{remote}\n\n{local}");
+    assert_eq!(extract_bm25_highlights("東京", &news, 5), [local]);
 }
