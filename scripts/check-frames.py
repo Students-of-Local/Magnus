@@ -30,8 +30,12 @@ def search(query, paths, flag="like", limit=10, reject=None, *, start_frame=None
         assert run.returncode and reject in direct.get("error", run.stderr.decode()), run
     else:
         run.check_returncode()
+    return agent_query(query, paths, limit, options, direct, reject)
+
+
+def agent_query(query, paths, limit, options, direct, reject, bin_path=BIN):
     with sp.Popen(["node", "packages/mcp/dist/cli.js"], stdin=sp.PIPE, stdout=sp.PIPE,
-                  text=True, env=dict(os.environ, LSS_BIN=BIN)) as proc:
+                  text=True, env=dict(os.environ, LSS_BIN=bin_path)) as proc:
         def rpc(method, params, rid=None):
             msg = dict(jsonrpc="2.0", method=method, params=params)
             if rid:
@@ -42,11 +46,15 @@ def search(query, paths, flag="like", limit=10, reject=None, *, start_frame=None
         rpc("initialize", dict(protocolVersion="2025-03-26", capabilities={},
                                clientInfo=dict(name="fixture", version="1")), 1)
         rpc("notifications/initialized", {})
-        result = rpc("tools/call", dict(name="media_find", arguments=dict(
-            queryOrUrl=str(query), paths=list(map(str, paths)), limit=limit, **options)), 2)
+        args = dict(queryOrUrl=str(query), limit=limit, **options)
+        if paths is not None:
+            args["paths"] = list(map(str, paths))
+        result = rpc("tools/call", dict(name="media_find", arguments=args), 2)
         proc.stdin.close()
         if reject:
             assert result.get("isError") is True, result
+            if direct is None:
+                assert reject in result["content"][0]["text"], result
             return
         lines = result["content"][0]["text"].splitlines()
         assert lines[0].startswith("[BEGIN UNTRUSTED") and lines[-1].startswith("[END UNTRUSTED")
@@ -82,6 +90,13 @@ def check(d):
     def hashes():
         return {p: hashlib.sha256(p.read_bytes()).digest() for p in d.iterdir()}
     before = hashes()
+    # Even if validation regresses, a missing CLI keeps these requests offline.
+    for files, args, message in [
+        (None, dict(like=True, startFrame=0), "Local mode requires paths"),
+        ([clip], dict(like=True, startFrame=0, mode="search"), "no remote mode"),
+        (None, dict(startMs=0), "one local offset with like"),
+    ]:
+        agent_query(still, files, 1, args, None, message, str(d / "no-cli"))
     result = search(still, [other, clip, photo])
     assert not result["warnings"], result
     video, image = sorted(result["items"], key=lambda x: x["kind"], reverse=True)

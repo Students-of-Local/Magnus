@@ -171,8 +171,9 @@ pub(super) async fn search(
     limit: usize,
     bin: &str,
     until: Instant,
-    start_ms: u32,
+    offset_ms: Option<u32>,
 ) -> Result<(Vec<Hit>, Vec<String>)> {
+    let start_ms = offset_ms.unwrap_or_default();
     let reference = pcm(bin, query, 5 * HZ + 1, 0, until)
         .await
         .ok_or_else(|| invalid("cannot decode audio reference. Check ffmpeg and input"))?;
@@ -202,7 +203,7 @@ pub(super) async fn search(
             continue;
         };
         seen.insert(id);
-        if start_ms != 0 && samples.len() < reference.len() {
+        if offset_ms.is_some() && samples.len() < reference.len() {
             warnings.push(format!("Input {i} ends before the excerpt fits"));
             continue;
         }

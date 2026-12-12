@@ -41,6 +41,12 @@ def check(d):
         clip = stream.readframes((hit["end_ms"] - hit["start_ms"]) * 8)
     assert clip == struct.pack(f"<{len(original)}h", *original)
     assert not search(ref, [decoy])["items"]
+    brief = write(d / "brief.wav", samples[:3200])
+    default = search(ref, [brief])
+    assert not default["items"] and not default["warnings"]
+    zero = search(ref, [brief], start_ms=0)
+    assert not zero["items"] and zero["warnings"] == ["Input 0 ends before the excerpt fits"]
+    assert search(ref, [source], start_ms=0)["items"] == [hit]
     over = write(d / "c.wav", [0] * 480000 + original)
     partial = search(ref, [over])
     assert partial["warnings"] == ["Input 0 limited to 60 seconds"] and not partial["items"]

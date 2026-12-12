@@ -192,12 +192,11 @@ pub async fn similar_from(
         (_, Some(Start::Frame(n) | Start::Millisecond(n))) if n > i32::MAX as u32 => {
             return Err(invalid("offset exceeds 2147483647"));
         }
-        (Some("audio"), Some(Start::Frame(_))) => return Err(invalid("audio expects --start-ms")),
         (Some("audio"), offset) => {
-            let ms = if let Some(Start::Millisecond(ms)) = offset {
-                ms
-            } else {
-                0
+            let ms = match offset {
+                Some(Start::Frame(_)) => return Err(invalid("audio expects --start-ms")),
+                Some(Start::Millisecond(ms)) => Some(ms),
+                None => None,
             };
             return super::sound::search(query, paths, kinds, limit, bin, until, ms).await;
         }
