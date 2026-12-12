@@ -139,15 +139,11 @@ pub(super) async fn search(
         if let Some((offset, score)) = found {
             let ms = |n: usize| Some(((n + 4) / 8) as u64);
             hits.push(Hit {
-                path: path.clone(),
-                kind,
-                source: path.clone(),
-                evidence: "8 kHz mono waveform correlation".into(),
                 start_ms: ms(offset),
                 end_ms: ms(offset + reference.len()),
                 similarity: Some(score),
-                frame: None,
-                pts_us: None,
+
+                ..Hit::measured(path, kind, "8 kHz mono waveform correlation")
             });
         }
     }

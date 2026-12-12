@@ -191,15 +191,10 @@ pub async fn similar(
         }
         if best >= 0.94 {
             hits.push(Hit {
-                path: path.clone(),
-                kind,
-                source: path.clone(),
-                evidence: "16x16 RGB similarity to reference".into(),
-                start_ms: None,
-                end_ms: None,
                 similarity: Some(best),
                 frame: video.then_some(index),
                 pts_us: video.then_some(pts[index]),
+                ..Hit::measured(path, kind, "16x16 RGB similarity to reference")
             });
         }
     }
