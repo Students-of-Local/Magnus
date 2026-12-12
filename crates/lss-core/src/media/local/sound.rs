@@ -3,7 +3,7 @@ use crate::error::Result;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
-const HZ: usize = 8000;
+const HZ: usize = 48000;
 const MAX: usize = 60 * HZ;
 
 async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<Vec<i16>> {
@@ -18,7 +18,7 @@ async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<V
             "-ac",
             "1",
             "-ar",
-            "8000",
+            &HZ.to_string(),
             "-f",
             "s16le",
         ],
@@ -57,20 +57,20 @@ fn correlation(pairs: impl Iterator<Item = (i16, i16)>) -> f64 {
 }
 
 fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option<(usize, f64)>> {
-    // Probe local peaks across the excerpt, then verify the entire best windows.
-    let stride = reference.len().div_ceil(24);
-    let probes: Vec<_> = reference
-        .chunks(stride)
-        .enumerate()
-        .flat_map(|(i, chunk)| {
-            let (j, _) = chunk
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, v)| v.unsigned_abs())
-                .unwrap();
-            [i * stride, i * stride + j]
-        })
-        .collect();
+    if recording.len() < reference.len() || recording.iter().all(|&x| x == recording[0]) {
+        return Ok(None);
+    }
+    // Preserve the grid of 48 kHz editing sources. Include both extrema so
+    // repeated peaks cannot hide quieter variations between them.
+    let stride = reference.len().div_ceil(16);
+    let mut probes = vec![0, reference.len() - 1];
+    for (i, chunk) in reference.chunks(stride).enumerate() {
+        let start = i * stride;
+        let indices = chunk.iter().enumerate();
+        probes.push(start + indices.clone().min_by_key(|&(_, x)| x).unwrap().0);
+        probes.push(start + indices.max_by_key(|&(_, x)| x).unwrap().0);
+        probes.push(start + chunk.len() / 2);
+    }
     let mut choices: Vec<(f64, usize)> = Vec::with_capacity(33);
     for (offset, window) in recording.windows(reference.len()).enumerate() {
         if offset % 4096 == 0 && Instant::now() >= until {
@@ -85,6 +85,9 @@ fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option
     }
     let mut best = None;
     for (_, offset) in choices {
+        if Instant::now() >= until {
+            return Err(invalid("audio search exceeded time budget"));
+        }
         let score = correlation(
             reference
                 .iter()
@@ -94,6 +97,9 @@ fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option
         if score >= 0.95 && best.is_none_or(|(_, prev)| score > prev) {
             best = Some((offset, score));
         }
+    }
+    if Instant::now() >= until {
+        return Err(invalid("audio search exceeded time budget"));
     }
     Ok(best)
 }
@@ -143,12 +149,12 @@ pub(super) async fn search(
             break;
         };
         if let Some((offset, score)) = found {
-            let ms = |n: usize| Some(((n + 4) / 8) as u64);
+            let ms = |n: usize| Some(((n * 1000 + HZ / 2) / HZ) as u64);
             hits.push(Hit {
                 start_ms: ms(offset),
                 end_ms: ms(offset + reference.len()),
                 similarity: Some(score),
-                ..Hit::measured(path, kind, "8 kHz mono waveform correlation")
+                ..Hit::measured(path, kind, "48 kHz mono waveform correlation")
             });
         }
     }
@@ -166,11 +172,11 @@ mod tests {
     use super::*;
     #[test]
     fn boundaries_silence_and_gain() {
-        let samples: Vec<i16> = (0..40001).map(|i| ((i * 131) % 211) as i16).collect();
-        for n in [1999, 2000, 40000, 40001] {
-            assert_eq!(valid(&samples[..n]), n == 2000 || n == 40000);
+        let samples: Vec<i16> = (0..5 * HZ + 1).map(|i| ((i * 131) % 211) as i16).collect();
+        for n in [HZ / 4 - 1, HZ / 4, 5 * HZ, 5 * HZ + 1] {
+            assert_eq!(valid(&samples[..n]), n == HZ / 4 || n == 5 * HZ);
         }
-        assert!(!valid(&[0; 3000]));
+        assert!(!valid(&[0; HZ / 4]));
         let mut recording = vec![0; 1234];
         recording.extend(samples[..2000].iter().map(|v| 2 * v));
         let until = Instant::now() + std::time::Duration::from_secs(5);

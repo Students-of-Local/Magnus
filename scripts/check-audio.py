@@ -1,6 +1,7 @@
 """Run from the repository root after ./check.sh with ffmpeg on PATH."""
 from pathlib import Path
 import os
+import math
 import random
 import runpy
 import struct
@@ -10,9 +11,9 @@ import wave
 search = runpy.run_path("scripts/check-frames.py")["search"]
 
 
-def write(path, samples):
+def write(path, samples, rate=8000):
     with wave.open(str(path), "wb") as out:
-        out.setparams((1, 2, 8000, 0, "NONE", ""))
+        out.setparams((1, 2, rate, 0, "NONE", ""))
         out.writeframes(struct.pack(f"<{len(samples)}h", *samples))
     return path
 
@@ -34,6 +35,7 @@ def check(d):
     assert not found["warnings"], found
     hit, = found["items"]
     assert (hit["path"], hit["start_ms"], hit["end_ms"]) == (str(source), start, end)
+    assert hit["similarity"] >= .95 and "correlation" in hit["evidence"]
     with wave.open(hit["path"]) as stream:
         stream.setpos(hit["start_ms"] * 8)
         clip = stream.readframes((hit["end_ms"] - hit["start_ms"]) * 8)
@@ -42,6 +44,17 @@ def check(d):
     over = write(d / "c.wav", [0] * 480000 + original)
     partial = search(ref, [over])
     assert partial["warnings"] == ["Input 0 limited to 60 seconds"] and not partial["items"]
+    for invalid in [[0] * 8000, samples[:1999], samples + samples]:
+        q = write(d / "invalid.wav", invalid)
+        search(q, [source], reject="non-silent audio reference")
+    tone = [int(14000 * math.sin(i * math.pi / 12)) for i in range(24000)]
+    peaks = [10000 if i % 100 == 0 else rng.randrange(-3000, 3000) for i in range(2400)]
+    for rate, at, signal in [(48000, 48003, tone), (8000, 1232, peaks)]:
+        q = write(d / "q.wav", signal, rate)
+        track = write(d / "track.wav", [0] * at + signal + [0] * rate, rate)
+        hit, = search(q, [track])["items"]
+        assert abs(hit["start_ms"] - at * 1000 / rate) <= 1, hit
+        assert abs(hit["end_ms"] - (at + len(signal)) * 1000 / rate) <= 1, hit
     print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
 
 
