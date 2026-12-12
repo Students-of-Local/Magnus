@@ -1,5 +1,6 @@
 """Run from the repository root after ./check.sh with ffmpeg on PATH."""
 from pathlib import Path
+import os
 import random
 import runpy
 import struct
@@ -24,7 +25,9 @@ def check(d):
     ref = write(d / "r.wav", [2 * x for x in original])
     source = write(d / "a.wav", samples)
     decoy = write(d / "b.wav", samples[::-1])
-    found = search(ref, [decoy, source])
+    alias = d / "alias.wav"
+    os.link(source, alias)
+    found = search(ref, [decoy, source, alias])
     assert not found["warnings"], found
     hit, = found["items"]
     assert (hit["path"], hit["start_ms"], hit["end_ms"]) == (str(source), start, end)
@@ -35,7 +38,7 @@ def check(d):
     assert not search(ref, [decoy])["items"]
     over = write(d / "c.wav", [0] * 480000 + original)
     partial = search(ref, [over])
-    assert partial["warnings"] and not partial["items"]
+    assert partial["warnings"] == ["Input 0 limited to 60 seconds"] and not partial["items"]
     print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
 
 

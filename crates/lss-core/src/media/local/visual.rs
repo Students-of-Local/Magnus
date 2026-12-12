@@ -27,6 +27,7 @@ pub(super) async fn decode(
     let formats = match super::kind(path)? {
         "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
         "video" => "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+        "audio" => "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2",
         _ => return None,
     };
     let mut child = Command::new(bin)

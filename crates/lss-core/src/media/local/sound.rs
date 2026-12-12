@@ -113,8 +113,10 @@ pub(super) async fn search(
     }
     let mut hits = vec![];
     let mut warnings = vec![];
+    let mut seen = std::collections::HashSet::new();
     for (i, (path, kind)) in paths.iter().zip(kinds).enumerate() {
-        if paths[..i].contains(path) {
+        let id = super::identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
+        if !seen.insert(id) {
             continue;
         }
         if Instant::now() >= until {
@@ -142,7 +144,6 @@ pub(super) async fn search(
                 start_ms: ms(offset),
                 end_ms: ms(offset + reference.len()),
                 similarity: Some(score),
-
                 ..Hit::measured(path, kind, "8 kHz mono waveform correlation")
             });
         }
