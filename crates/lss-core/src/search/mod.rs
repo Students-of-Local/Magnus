@@ -884,26 +884,28 @@ pub fn canonical_url_key(raw: &str) -> String {
         return raw.trim().to_ascii_lowercase();
     };
     u.set_fragment(None);
-    // Drop common tracking parameters.
-    let kept: Vec<(String, String)> = u
-        .query_pairs()
-        .filter(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            !kl.starts_with("utm_") && kl != "fbclid" && kl != "gclid" && kl != "ref"
-        })
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    if kept.is_empty() {
-        u.set_query(None);
-    } else {
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in kept {
-            ser.append_pair(&k, &v);
+    if u.query().is_some() {
+        // Stream retained pairs in order without copying each decoded name and value.
+        let mut kept = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in u.query_pairs() {
+            if name
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("utm_"))
+                || name.eq_ignore_ascii_case("fbclid")
+                || name.eq_ignore_ascii_case("gclid")
+                || name.eq_ignore_ascii_case("ref")
+            {
+                continue;
+            }
+            kept.append_pair(&name, &value);
         }
-        u.set_query(Some(&ser.finish()));
+        let query = kept.finish();
+        u.set_query((!query.is_empty()).then_some(&query));
     }
-    let s = u.to_string();
-    s.trim_end_matches('/').to_ascii_lowercase()
+    let mut key = String::from(u);
+    key.truncate(key.trim_end_matches('/').len());
+    key.make_ascii_lowercase();
+    key
 }
 
 #[cfg(test)]
@@ -998,6 +1000,28 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert!(hits.iter().any(|h| h.source == "d"));
         assert!(!hits.iter().any(|h| h.source == "e"));
+    }
+
+    #[test]
+    fn canonical_keys_preserve_order_and_encoding_while_stripping_trackers() {
+        for (raw, expected) in [
+            (
+                "HTTPS://Example.org/Path///#top",
+                "https://example.org/path",
+            ),
+            ("https://example.org/?", "https://example.org"),
+            (
+                "https://example.org/?%55TM_id=x&fBcLiD=y&GCLID=z&Ref=1",
+                "https://example.org",
+            ),
+            (
+                "https://example.org/?q=Rust%20URL&q=%2B&referrer=x&flag#top",
+                "https://example.org/?q=rust+url&q=%2b&referrer=x&flag=",
+            ),
+            ("  Invalid URL/  ", "invalid url/"),
+        ] {
+            assert_eq!(canonical_url_key(raw), expected, "{raw}");
+        }
     }
 
     #[test]
