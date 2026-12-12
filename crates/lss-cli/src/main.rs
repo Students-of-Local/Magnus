@@ -875,7 +875,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
-                fallback_archive: !no_archive && !(global_private || global_tor),
+                fallback_archive: !(no_archive || global_private || global_tor),
                 use_proxy: proxy,
                 private_mode: global_private,
                 use_tor: global_tor,
