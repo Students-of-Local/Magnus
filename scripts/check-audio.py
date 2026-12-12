@@ -18,7 +18,7 @@ def write(path, samples, rate=8000, channels=1):
     return path
 
 
-def test_audio_edits(d):
+def check(d):
     rng = random.Random(294)
     samples = [rng.randrange(-8000, 8000) for _ in range(32000)]
     start, end = 1379, 2084
@@ -67,10 +67,14 @@ def test_audio_edits(d):
     track = write(d / "repeating.wav", decoy * 32 + pattern)
     hit, = search(q, [track])["items"]
     assert (hit["start_ms"], hit["end_ms"]) == (9600, 9900)
+    test_waveform(d, rng)
+    print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
+
+
+def test_waveform(d, rng):
     signal = []
     for _ in range(16):
-        values = [5000, -5000] * 372
-        rng.shuffle(values)
+        values = rng.sample([5000, -5000] * 372, k=744)
         signal.extend([0, 6000] + values[:373] + [0] + values[373:] + [-6000, 0, 0])
     q = write(d / "full.wav", signal, 48000)
     weaker = write(d / "weaker.wav", [x if abs(x) < 6000 else 0 for x in signal], 48000)
@@ -78,17 +82,15 @@ def test_audio_edits(d):
     exact = write(d / "exact.wav", signal, 48000)
     assert search(q, [weaker, exact], limit=1)["items"][0]["path"] == str(exact)
     common = [rng.randrange(-500, 500) for _ in range(24000)]
-    def stereo(name):
+    q, unrelated = d / "left.wav", d / "right.wav"
+    for path in (q, unrelated):
         channel = (rng.randrange(-12000, 12000) for _ in common)
-        pcm = [x for a, c in zip(channel, common) for x in (a + c, -a + c)]
-        return write(d / name, pcm, 48000, 2)
-    q, unrelated = stereo("left.wav"), stereo("right.wav")
+        write(path, [x for a, c in zip(channel, common) for x in (a + c, -a + c)], 48000, 2)
     exact.write_bytes(q.read_bytes())
-    assert [x["path"] for x in search(q, [unrelated, exact])["items"]] == [str(exact)]
-    assert search(q, [unrelated, exact], limit=1)["items"][0]["path"] == str(exact)
-    print("CLI and MCP selected 1379 to 2084 ms. All 5640 original samples, alignment and stereo checks passed.")
+    for limit in (1, 10):
+        assert [x["path"] for x in search(q, [unrelated, exact], limit=limit)["items"]] == [str(exact)]
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        test_audio_edits(Path(tmp))
+        check(Path(tmp))
