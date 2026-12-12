@@ -13,9 +13,9 @@ def ff(*args):
     return sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-n", "-threads", "1", *args])
 
 
-def search(query, paths, flag="like"):
+def search(query, paths, flag="like", limit=10):
     args = ["--" + flag] if flag else []
-    direct = json.loads(sp.check_output([BIN, "--json", "media", "find", *args, query, *paths]))
+    direct = json.loads(sp.check_output([BIN, "--json", "media", "find", *args, query, *paths, "--limit", str(limit)]))
     with sp.Popen(["node", "packages/mcp/dist/cli.js"], stdin=sp.PIPE, stdout=sp.PIPE,
                   text=True, env=dict(os.environ, LSS_BIN=BIN)) as proc:
         def rpc(method, params, rid=None):
@@ -30,7 +30,7 @@ def search(query, paths, flag="like"):
         rpc("notifications/initialized", {})
         options = {flag: True} if flag else {}
         result = rpc("tools/call", dict(name="media_find", arguments=dict(
-            queryOrUrl=str(query), paths=list(map(str, paths)), **options)), 2)
+            queryOrUrl=str(query), paths=list(map(str, paths)), limit=limit, **options)), 2)
         proc.stdin.close()
         lines = result["content"][0]["text"].splitlines()
         assert lines[0].startswith("[BEGIN UNTRUSTED") and lines[-1].startswith("[END UNTRUSTED")
@@ -46,7 +46,19 @@ def check(d):
     ff("-i", clip, "-vf", r"select=eq(n\,7)", "-frames:v", "1", still)
     ff("-i", still, "-vf", "scale=256:160", photo)
     ff("-f", "lavfi", "-i", "color=purple:s=64x64", "-frames:v", "1", other)
-    ff("-f", "lavfi", "-i", "color=black:s=32x32:r=30:d=61", "-c:v", "ffv1", long)
+    edge, blue, red = (d / s for s in ("edge.mkv", "blue.png", "red.png"))
+    ff("-f", "lavfi", "-i", "color=black:s=32x32:r=30:d=61", "-vf",
+       r"drawbox=c=blue:t=fill:enable=eq(n\,1799),drawbox=c=red:t=fill:enable=eq(n\,1800)",
+       "-frames:v", "1801", "-c:v", "ffv1", long)
+    ff("-i", long, "-frames:v", "1800", "-c:v", "copy", edge)
+    for n, dest in [(1799, blue), (1800, red)]:
+        ff("-i", long, "-vf", rf"select=eq(n\,{n})", "-frames:v", "1", dest)
+    alias, copy = d / "alias.png", d / "copy.png"
+    os.link(photo, alias)
+    copy.write_bytes(photo.read_bytes())
+    bad_image, bad_video = d / "false.png", d / "false.mp4"
+    bad_image.write_bytes(clip.read_bytes())
+    bad_video.write_bytes(still.read_bytes())
     def hashes():
         return {p: hashlib.sha256(p.read_bytes()).digest() for p in d.iterdir()}
     before = hashes()
@@ -58,8 +70,19 @@ def check(d):
     raw = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     assert ff("-i", clip, "-vf", rf"select=eq(n\,{video['frame']})", "-frames:v", "1", *raw) == ff("-i", still, *raw)
     assert not search(other, [clip, photo])["items"]
-    partial = search(still, [long])
-    assert partial["warnings"] and not partial["items"]
+    os.environ["FFREPORT"] = "file=" + str(d / "report.log")
+    matches = search(still, [photo, alias, copy], limit=2)
+    assert [x["path"] for x in matches["items"]] == [str(photo), str(copy)]
+    mismatches = search(still, [bad_image, bad_video])
+    assert not mismatches["items"] and len(mismatches["warnings"]) == 2
+    invalid = sp.run([BIN, "--json", "media", "find", "--like", bad_image, clip], capture_output=True)
+    assert invalid.returncode and "decode reference" in json.loads(invalid.stdout)["error"]
+    complete = search(blue, [edge])
+    assert not complete["warnings"] and complete["items"][0]["frame"] == 1799
+    partial = search(blue, [long])
+    assert partial["warnings"] == ["Input 0 limited to 1800 frames"]
+    assert partial["items"][0]["frame"] == 1799
+    assert not search(red, [long])["items"]
     assert before == hashes()
     missing = sp.run([str(Path(BIN).resolve()), "--json", "media", "find", "--like", still, clip],
                      env=dict(os.environ, PATH=str(d)), capture_output=True)

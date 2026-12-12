@@ -23,11 +23,19 @@ pub(super) async fn decode(
     bytes: usize,
     deadline: Instant,
 ) -> Option<(Vec<u8>, String)> {
+    // Never interpret a renamed movie as an untimed photograph or vice versa.
+    let formats = match super::kind(path)? {
+        "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
+        "video" => "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+        _ => return None,
+    };
     let mut child = Command::new(bin)
+        .env_remove("FFREPORT")
         .args([
             "-v",
             "quiet",
             "-nostdin",
+            "-xerror",
             "-threads",
             "1",
             "-filter_threads",
@@ -35,7 +43,7 @@ pub(super) async fn decode(
             "-protocol_whitelist",
             "fd",
             "-format_whitelist",
-            "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+            formats,
             "-i",
             "fd:",
         ])
@@ -145,12 +153,14 @@ pub async fn similar(
     })?;
     let mut hits = vec![];
     let mut warnings = vec![];
+    let mut seen = std::collections::HashSet::new();
     for (i, (path, kind)) in paths.iter().zip(kinds).enumerate() {
         if Instant::now() >= until {
             warnings.push("Search stopped at the time limit".into());
             break;
         }
-        if paths[..i].contains(path) {
+        let id = super::identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
+        if !seen.insert(id) {
             continue;
         }
         if kind == "audio" {
