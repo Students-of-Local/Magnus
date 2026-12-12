@@ -1,3 +1,5 @@
+mod omni;
+pub use omni::rank;
 mod sound;
 mod visual;
 pub use visual::similar;
@@ -23,6 +25,8 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub d1_probability: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pts_us: Option<i64>,
@@ -38,6 +42,7 @@ impl Hit {
             start_ms: None,
             end_ms: None,
             similarity: None,
+            d1_probability: None,
             frame: None,
             pts_us: None,
         }
@@ -230,6 +235,7 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 start_ms,
                 end_ms,
                 similarity: None,
+                d1_probability: None,
                 frame: None,
                 pts_us: None,
             })
