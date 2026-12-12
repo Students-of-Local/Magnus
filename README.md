@@ -165,6 +165,22 @@ Repeated sounds may have multiple valid offsets. Speed changes, edits and compre
 Times are rounded to milliseconds from the first decoded sample. Run `python3 scripts/check-audio.py`
 to check CLI and MCP against the original samples.
 
+To continue past a limit, move the search window on the original file.
+
+```sh
+lss media find --like still.png shot.mov --start-frame 1800 --json
+lss media find --like excerpt.wav take.wav --start-ms 55000 --json
+```
+
+With MCP `media_find`, set `like: true` and supply either `startFrame` for video or
+`startMs` for audio. Both start at zero and accept integers through 2147483647.
+For video advance by 1,800 frames. For audio advance by 55,000 ms so an excerpt
+crossing a minute boundary fits entirely inside one window. Each result still uses
+the original file timeline. The decoder counts through earlier material without
+keeping it in memory. Very late windows can exceed the shared 12 second budget.
+A decode warning can also mean the start is past the end. Check the file duration
+before retrying. A partial search cannot rule out a match elsewhere.
+
 For optional content decisions use `lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json`
 or MCP `d1: true`. Point `LSS_LIQUID_URL` at a trusted local HTTP server on a numeric loopback
 address. Its `/v1/models` must list one d1-Omni-2B model with decisions output and the relevant

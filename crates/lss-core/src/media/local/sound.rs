@@ -8,7 +8,16 @@ const MAX: usize = 60 * HZ;
 
 type Frame = [i16; 2];
 
-async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<Vec<Frame>> {
+async fn pcm(
+    bin: &str,
+    path: &Path,
+    samples: usize,
+    start_ms: u32,
+    until: Instant,
+) -> Option<Vec<Frame>> {
+    // Every millisecond is exactly 48 samples on the resampled timeline.
+    let lo = u64::from(start_ms) * (HZ / 1000) as u64;
+    let hi = lo + samples as u64;
     let (bytes, _) = decode(
         bin,
         path,
@@ -16,7 +25,7 @@ async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<V
             "-map",
             "0:a:0",
             "-af",
-            &format!("aresample={HZ},atrim=end_sample={samples}"),
+            &format!("aresample={HZ},atrim=start_sample={lo}:end_sample={hi}"),
             "-ac",
             "2",
             "-ar",
@@ -161,8 +170,9 @@ pub(super) async fn search(
     limit: usize,
     bin: &str,
     until: Instant,
+    start_ms: u32,
 ) -> Result<(Vec<Hit>, Vec<String>)> {
-    let reference = pcm(bin, query, 5 * HZ + 1, until)
+    let reference = pcm(bin, query, 5 * HZ + 1, 0, until)
         .await
         .ok_or_else(|| invalid("cannot decode audio reference. Check ffmpeg and input"))?;
     if !valid(&reference) {
@@ -186,7 +196,7 @@ pub(super) async fn search(
             warnings.push(format!("Input {i} is not an audio file"));
             continue;
         }
-        let Some(samples) = pcm(bin, path, MAX + 1, until).await else {
+        let Some(samples) = pcm(bin, path, MAX + 1, start_ms, until).await else {
             warnings.push(format!("Input {i} could not be decoded within budget"));
             continue;
         };
@@ -199,7 +209,7 @@ pub(super) async fn search(
             break;
         };
         if let Some((offset, score)) = found {
-            let ms = |n: usize| Some(((n * 1000 + HZ / 2) / HZ) as u64);
+            let ms = |n: usize| Some(u64::from(start_ms) + ((n * 1000 + HZ / 2) / HZ) as u64);
             hits.push(Hit {
                 start_ms: ms(offset),
                 end_ms: ms(offset + reference.len()),

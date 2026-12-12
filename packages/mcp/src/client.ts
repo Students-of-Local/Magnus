@@ -463,8 +463,13 @@ export class LssClient {
     return this.execJson<{ safety_notice: string; post: XPost }>(["x", "tweet", target]);
   }
 
-  async mediaFind(query: string, paths: string[], limit = 8, like = false, d1 = false): Promise<LocalMediaResult> {
-    return this.execJson(["media", "find", ...(like ? ["--like"] : []), ...(d1 ? ["--d1"] : []), "--limit", String(limit), "--", query, ...paths]);
+  async mediaFind(query: string, paths: string[], limit = 8, like = false, d1 = false,
+    { startFrame, startMs }: { startFrame?: number; startMs?: number } = {}): Promise<LocalMediaResult> {
+    const offset = [
+      ...(startFrame === undefined ? [] : ["--start-frame", String(startFrame)]),
+      ...(startMs === undefined ? [] : ["--start-ms", String(startMs)]),
+    ];
+    return this.execJson(["media", "find", ...(like ? ["--like"] : []), ...(d1 ? ["--d1"] : []), ...offset, "--limit", String(limit), "--", query, ...paths]);
   }
 
   async mediaSearch(
