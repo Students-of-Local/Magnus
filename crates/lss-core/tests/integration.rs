@@ -938,3 +938,97 @@ async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
     assert_eq!(recalled.total_hits, indexed.points_upserted);
     assert!(recalled.hits[0].text.contains("LightOnOCR-3-4B"));
 }
+
+#[tokio::test]
+async fn scrape_batch_keeps_source_slots_while_other_pages_finish_first() {
+    use lss_core::crawl::scrape_batch;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    // The last request can only start after the middle request fails. The
+    // first must not block that free slot, or inherit the failed URL's error.
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let app = Router::new()
+        .route(
+            "/slow",
+            get(move || async move {
+                gate.notified().await;
+                "Evidence from the first page"
+            }),
+        )
+        .route(
+            "/last",
+            get(move || async move {
+                release.notify_one();
+                "Evidence from the last page"
+            }),
+        );
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    let urls = [
+        format!("http://{addr}/slow"),
+        "invalid-url".to_string(),
+        format!("http://{addr}/last"),
+    ];
+    let opts = ScrapeOptions {
+        fallback_archive: false,
+        ..Default::default()
+    };
+    let pages = timeout(
+        Duration::from_secs(5),
+        scrape_batch(&urls, 2, &cfg, None, &opts),
+    )
+    .await
+    .expect("the last request must start while the first is waiting");
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages[0].as_ref().unwrap().markdown,
+        "Evidence from the first page"
+    );
+    assert!(pages[1].as_ref().unwrap_err().contains(&urls[1]));
+    assert_eq!(
+        pages[2].as_ref().unwrap().markdown,
+        "Evidence from the last page"
+    );
+}
+
+#[tokio::test]
+async fn search_highlights_stay_with_their_hit_when_another_url_fails() {
+    use lss_core::search::{SearchOptions, meta_search};
+
+    let passage = "The survey measured snowpack at the northern end of the valley in March.";
+    let pages =
+        start_test_server(Router::new().route("/survey", get(move || async move { passage })))
+            .await;
+    let url = format!("http://{pages}/survey");
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(move || async move {
+            Json(json!({"results": [
+                {"title": "Snowpack", "url": url},
+                {"title": "Broken link", "url": "invalid-url"}
+            ]}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = SearchOptions {
+        sources: vec!["searxng".into()],
+        with_highlights: true,
+        no_cache: true,
+        ..Default::default()
+    };
+    let result = meta_search("snowpack", &cfg, None, &opts).await.unwrap();
+    assert_eq!(result.hits.len(), 2);
+    assert_eq!(result.hits[0].title, "Snowpack");
+    assert_eq!(
+        result.hits[0].meta.get("highlights"),
+        Some(&json!([passage]))
+    );
+    assert!(!result.hits[1].meta.contains_key("highlights"));
+}
