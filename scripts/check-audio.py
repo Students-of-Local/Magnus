@@ -27,7 +27,10 @@ def check(d):
     decoy = write(d / "b.wav", samples[::-1])
     alias = d / "alias.wav"
     os.link(source, alias)
+    wrong = d / "alias.jpg"
+    os.link(source, wrong)
     found = search(ref, [decoy, source, alias])
+    assert search(ref, [wrong, source])["items"] == found["items"]
     assert not found["warnings"], found
     hit, = found["items"]
     assert (hit["path"], hit["start_ms"], hit["end_ms"]) == (str(source), start, end)

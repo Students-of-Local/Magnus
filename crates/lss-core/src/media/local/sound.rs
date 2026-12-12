@@ -28,8 +28,11 @@ async fn pcm(bin: &str, path: &Path, samples: usize, until: Instant) -> Option<V
     .await?;
     Some(
         bytes
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect(),
     )
 }
@@ -116,7 +119,7 @@ pub(super) async fn search(
     let mut seen = std::collections::HashSet::new();
     for (i, (path, kind)) in paths.iter().zip(kinds).enumerate() {
         let id = super::identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
-        if !seen.insert(id) {
+        if seen.contains(&id) {
             continue;
         }
         if Instant::now() >= until {
@@ -131,6 +134,7 @@ pub(super) async fn search(
             warnings.push(format!("Input {i} could not be decoded within budget"));
             continue;
         };
+        seen.insert(id);
         if samples.len() > MAX {
             warnings.push(format!("Input {i} limited to 60 seconds"));
         }
