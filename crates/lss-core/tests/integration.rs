@@ -1206,12 +1206,20 @@ async fn evidence_includes_short_measurements_only_as_a_fallback() {
         [(0, north.into()), (1, south.into()), (2, long.into())]
     );
     assert_eq!(extract_bm25_highlights("snowpack", north, 5), [north]);
-    let many = "Snowpack is 18 cm.\n\n".repeat(65);
+    assert_eq!(
+        extract_bm25_highlights("snowpack", "Snowpack is 32cm.", 5),
+        ["Snowpack is 32cm."]
+    );
+    let many = "Snowpack is 18 cm.\n\n".repeat(59);
     assert_eq!(
         extract_bm25_highlights("snowpack", &format!("{many}{long}"), 5),
         [long]
     );
-    assert!(extract_bm25_highlights("rain", &format!("{many}Rain is 32 mm."), 5).is_empty());
+    let limit = format!("{many}Rain is 32 mm.\n\nRain is 48 mm.");
+    assert_eq!(
+        extract_bm25_highlights("rain", &limit, 5),
+        ["Rain is 32 mm."]
+    );
     for label in [
         "Snowpack",
         "# Snowpack 32 cm.",
@@ -1223,6 +1231,27 @@ async fn evidence_includes_short_measurements_only_as_a_fallback() {
         assert!(
             extract_bm25_highlights("snowpack", label, 5).is_empty(),
             "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_distinguishes_readings_from_labels_and_links() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack is 32 cm today.",
+        "Snowpack survey measured wind at 12 m/s.",
+        "Snowpack 2B",
+        "Snowpack 1st",
+        "mailto:snowpack@station2.org",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(cited, [(0, docs[0].into()), (1, docs[1].into())]);
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 2),
+            "{text}"
         );
     }
 }

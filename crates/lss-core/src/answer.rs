@@ -388,16 +388,28 @@ fn is_short_reading(text: &str) -> bool {
     let Some((_, rest)) = text.split_once(char::is_numeric) else {
         return false;
     };
-    text.starts_with(char::is_alphabetic)
-        && !text.contains(['[', ']', '<', '>', '#', '/'])
-        && !text.contains("www.")
-        && rest
-            .trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','))
-            .trim()
-            .trim_end_matches(['.', '。'])
-            .chars()
-            .all(|c| c.is_alphabetic() || matches!(c, '°' | '%'))
-        && rest.contains(|c: char| c.is_alphabetic() || c == '%')
+    if !text.starts_with(char::is_alphabetic)
+        || text.contains(['[', ']', '<', '>', '#', '@'])
+        || text.split_whitespace().any(|word| {
+            word.to_ascii_lowercase().starts_with("www.")
+                || (!word.ends_with(':') && Url::parse(word).is_ok())
+        })
+    {
+        return false;
+    }
+    let suffix = rest.trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','));
+    let Some(unit) = suffix.split_whitespace().next() else {
+        return false;
+    };
+    // Unseparated suffixes can be ordinals or room numbers. Only accept
+    // familiar unit symbols in that position.
+    if !suffix.starts_with(char::is_whitespace) {
+        return matches!(
+            unit.trim_end_matches(['.', '。']),
+            "%" | "°C" | "°F" | "cm" | "mm" | "m" | "km" | "m/s" | "kg"
+        );
+    }
+    unit != "of" && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
 }
 
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
