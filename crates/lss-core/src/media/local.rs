@@ -191,6 +191,10 @@ fn checked_kind(path: &Path) -> Result<&'static str> {
 }
 
 pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
+    text_matches(query, paths, limit).map(|(hits, _)| hits)
+}
+
+fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit>, usize)> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
         || query.len() > 512
@@ -281,7 +285,7 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
     }
     timed.extend(assets);
     timed.truncate(limit);
-    Ok(timed)
+    Ok((timed, seen.len()))
 }
 
 #[cfg(test)]

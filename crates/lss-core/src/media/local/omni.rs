@@ -1,4 +1,4 @@
-use super::{Hit, find, kind, visual::decode};
+use super::{Hit, kind, text_matches, visual::decode};
 use crate::{config::Config, error::Result, liquid::DecisionQuestion};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, RequestBuilder, Url, redirect};
@@ -194,7 +194,7 @@ pub async fn rank(
     limit: usize,
     cfg: &Config,
 ) -> Result<(Vec<Hit>, Vec<String>)> {
-    let text = find(query, paths, limit)?;
+    let (text, distinct) = text_matches(query, paths, limit)?;
     let Some((client, url, inputs)) = probe(&cfg.liquid.base_url).await else {
         return Ok((
             text,
@@ -270,7 +270,7 @@ pub async fn rank(
     scored.sort_by(|a, b| b.d1_probability.partial_cmp(&a.d1_probability).unwrap());
     let failed = sent - count;
     let skipped = available - sent;
-    if count < available || files.len() < paths.len() {
+    if count < available || files.len() < distinct {
         scored.truncate(limit.saturating_sub(text.len()));
     }
     scored.extend(text);
@@ -278,7 +278,7 @@ pub async fn rank(
     Ok((
         scored,
         vec![format!(
-            "d1-Omni scored {count} samples from {} of {} paths. {unsupported} unsupported paths, {unscanned} outside budget, {failed} failed decisions, {skipped} skipped samples. Times identify samples only.",
+            "d1-Omni scored {count} samples from {} of {distinct} files. {} duplicate paths, {unsupported} unsupported paths, {unscanned} outside budget, {failed} failed decisions, {skipped} skipped samples. Times identify samples only.",
             files.len(),
             paths.len()
         )],

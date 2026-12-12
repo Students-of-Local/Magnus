@@ -95,6 +95,20 @@ def test_short_video(d):
             assert items[0]["frame"] == 0
 
 
+def test_limits(photo, alias, video):
+    single = search("surf", [photo], "d1", limit=1)["items"]
+    assert single[0]["d1_probability"] > .7
+    assert search("surf", [photo, alias], "d1", limit=1)["items"] == single
+    videos = [video.with_name(f"copy{i}.mkv") for i in range(5)]
+    for path in videos:
+        path.write_bytes(video.read_bytes())
+    for n in (4, 5):
+        calls.clear()
+        result = search("waves", videos[:n], "d1")
+        assert len(calls) == 16 and len(result["items"]) == 8
+        assert f"{2*n-8} skipped samples" in result["warnings"][0]
+
+
 def check(d, server):
     photo, video, audio = [d / name for name in ["surf.jpg", "b.mkv", "c.wav"]]
     for src, path in [("color=red:s=64x64:d=0.04", photo), ("color=blue:s=80x80:r=5:d=3", video),
@@ -119,6 +133,7 @@ def check(d, server):
     Fixture.mode = "normal"
     alias = d / "alias.jpg"
     os.link(photo, alias)
+    test_limits(photo, alias, video)
     assert len(search("waves", [photo, alias], "d1")["items"]) == 1
     wrong = d / "alias.wav"
     os.link(photo, wrong)
