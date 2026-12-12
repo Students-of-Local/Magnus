@@ -168,7 +168,7 @@ pub async fn answer_query(
 
     let mut citations = Vec::new();
     let mut per_url_count: HashMap<String, usize> = HashMap::new();
-    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+    let mut seen_passages = HashSet::new();
 
     for (idx, score) in scored_indices {
         if citations.len() >= opts.max_passages.clamp(1, 16) {
@@ -179,14 +179,11 @@ pub async fn answer_query(
         if *count >= 2 {
             continue;
         }
-        let fp: String = cand
-            .text
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(80)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !seen_fingerprints.insert(fp) {
+        // Compare what the reader can see. A shared introduction, a changed
+        // decimal point or a different script can carry a different finding.
+        let passage = sanitize_external_text(&cand.text, 700);
+        let key = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+        if key.is_empty() || !seen_passages.insert(key) {
             continue;
         }
 
@@ -207,7 +204,7 @@ pub async fn answer_query(
             url: cand.url.clone(),
             source: cand.source.clone(),
             bm25_score: (score * 1000.0).round() / 1000.0,
-            passage: sanitize_external_text(&cand.text, 700),
+            passage,
             injection_warnings: warnings,
         });
     }
@@ -385,7 +382,53 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
         .collect()
 }
 
+// Short readings can be the whole report. Require a subject before the
+// number and a unit or explanatory text after it. Skip markup and links.
+fn is_short_reading(text: &str) -> bool {
+    if !text.starts_with(char::is_alphabetic)
+        || text.contains(['[', ']', '<', '>', '#', '@'])
+        || text.split_whitespace().any(|word| {
+            // A label and value like "Depth:32" also parse as a URL.
+            word.to_ascii_lowercase().starts_with("www.")
+                || Url::parse(word).is_ok_and(|url| {
+                    !url.path().is_empty()
+                        && (url.has_host()
+                            || !url.path().starts_with(char::is_numeric)
+                            || matches!(url.scheme(), "tel" | "sms" | "mailto"))
+                })
+        })
+    {
+        return false;
+    }
+    // A station number can come before a measurement. In a range the
+    // second endpoint carries the unit, just like a standalone reading.
+    text.match_indices(char::is_numeric).any(|(i, _)| {
+        text[..i].ends_with(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '+' | '-'))
+            && has_reading_unit(&text[i..])
+    })
+}
+
+fn has_reading_unit(number_and_unit: &str) -> bool {
+    let suffix =
+        number_and_unit.trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','));
+    let Some(unit) = suffix.split_whitespace().next() else {
+        return false;
+    };
+    // Unseparated suffixes can be ordinals or room numbers. Only accept
+    // familiar unit symbols in that position.
+    if !suffix.starts_with(char::is_whitespace) {
+        return matches!(
+            unit.trim_end_matches(['.', '。']),
+            "%" | "°C" | "°F" | "cm" | "mm" | "m" | "km" | "m/s" | "kg"
+        );
+    }
+    !unit.eq_ignore_ascii_case("of")
+        && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
+}
+
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
+    const LIMIT: usize = 60;
+    let mut readings = Vec::new();
     let mut out = Vec::new();
     for block in markdown.split("\n\n") {
         let cleaned = block
@@ -395,6 +438,14 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ");
         if cleaned.len() < 45 {
+            // Check the original lines before a Setext heading flattens to prose.
+            let heading = block.lines().skip(1).map(str::trim).any(|line| {
+                !line.is_empty()
+                    && (line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
+            });
+            if out.is_empty() && readings.len() < LIMIT && !heading && is_short_reading(&cleaned) {
+                readings.push(cleaned);
+            }
             continue;
         }
         if cleaned.len() <= 550 {
@@ -414,11 +465,11 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 out.push(cur.trim().to_string());
             }
         }
-        if out.len() >= 60 {
+        if out.len() >= LIMIT {
             break;
         }
     }
-    out
+    if out.is_empty() { readings } else { out }
 }
 
 fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {

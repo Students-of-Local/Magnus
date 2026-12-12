@@ -1125,3 +1125,165 @@ fn short_queries_keep_the_distinguishing_characters() {
         );
     }
 }
+
+async fn cited_documents(query: &str, docs: &[&'static str]) -> Vec<(usize, String)> {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    let mut app = Router::new();
+    for (i, &text) in docs.iter().enumerate() {
+        app = app.route(&format!("/{i}"), get(move || async move { text }));
+    }
+    let pages = start_test_server(app).await;
+    let count = docs.len();
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(move || async move {
+            let results: Vec<_> = (0..count)
+                .map(|i| json!({"title": "Survey", "url": format!("http://{pages}/{i}")}))
+                .collect();
+            Json(json!({"results": results}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        max_sources: count,
+        // Separate cache entries across runs with different loopback servers.
+        exclude_domains: vec![format!("{}.invalid", pages.port())],
+        ..Default::default()
+    };
+    let answer = answer_query(query, &cfg, None, &opts).await.unwrap();
+    assert_eq!(answer.pages_fetched, count);
+    let mut cited = Vec::new();
+    for (i, c) in answer.citations.into_iter().enumerate() {
+        assert_eq!(c.citation_id, i + 1);
+        let index = c
+            .url
+            .strip_prefix(&format!("http://{pages}/"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        cited.push((index, c.passage));
+    }
+    cited.sort();
+    cited
+}
+
+#[tokio::test]
+async fn evidence_keeps_distinct_reports_with_the_same_lead() {
+    let north = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +3.2 cm.";
+    let south = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: -3.2 cm.";
+    let west = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +32 cm.";
+    let copy = "The  snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +3.2 cm.";
+    let cited = cited_documents("snowpack", &[north, south, west, copy]).await;
+    assert_eq!(
+        cited,
+        [(0, north.into()), (1, south.into()), (2, west.into())]
+    );
+}
+
+#[tokio::test]
+async fn evidence_keeps_distinct_japanese_reports() {
+    let north =
+        "北海道では積雪が続いています。昨日から多くの雪が降り積もり雪かきが必要な状況です。";
+    let south = "東京では今年の積雪は例年を大きく下回っています。暖かい日が続いています。";
+    let cited = cited_documents("積雪", &[north, south, north]).await;
+    assert_eq!(cited, [(0, north.into()), (1, south.into())]);
+}
+
+#[tokio::test]
+async fn evidence_includes_short_measurements_only_as_a_fallback() {
+    use lss_core::answer::extract_bm25_highlights;
+    let north = "Snowpack is 32 cm.";
+    let south = "Snowpack is 48 cm.";
+    let mixed = "Snowpack is 12 cm.\n\nThe valley snowpack remained level through May with only slight changes.";
+    let long = mixed.split_once("\n\n").unwrap().1;
+    let cited = cited_documents("snowpack", &[north, south, mixed, "Rain is 42 mm."]).await;
+    assert_eq!(
+        cited,
+        [(0, north.into()), (1, south.into()), (2, long.into())]
+    );
+    assert_eq!(extract_bm25_highlights("snowpack", north, 5), [north]);
+    assert_eq!(
+        extract_bm25_highlights("snowpack", "Snowpack is 32cm.", 5),
+        ["Snowpack is 32cm."]
+    );
+    let many = "Snowpack is 18 cm.\n\n".repeat(59);
+    assert_eq!(
+        extract_bm25_highlights("snowpack", &format!("{many}{long}"), 5),
+        [long]
+    );
+    let limit = format!("{many}Rain is 32 mm.\n\nRain is 48 mm.");
+    assert_eq!(
+        extract_bm25_highlights("rain", &limit, 5),
+        ["Rain is 32 mm."]
+    );
+    for label in [
+        "Snowpack",
+        "# Snowpack 32 cm.",
+        "Snowpack 2 of 10",
+        "[Snowpack](./32cm)",
+        "https://snowpack.test/32",
+        "Snowpack 32",
+    ] {
+        assert!(
+            extract_bm25_highlights("snowpack", label, 5).is_empty(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_distinguishes_readings_from_labels_and_links() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack is 32 cm today.",
+        "Snowpack survey measured wind at 12 m/s.",
+        "Snowpack 2B",
+        "Snowpack 1st",
+        "mailto:snowpack@station2.org",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(cited, [(0, docs[0].into()), (1, docs[1].into())]);
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 2),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_reads_measurements_after_labels_and_skips_navigation() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack:32 cm.",
+        "Station 2: Snowpack is 32 cm.",
+        "Snowpack is 32-48 cm.",
+        "Snowpack 2 OF 10",
+        "Snowpack 32 cm\n==============",
+        "Snowpack 32 cm\n--------------",
+        "Snowpack 2 Of 10",
+        "Snowpack 2 of 10",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(
+        cited,
+        [
+            (0, docs[0].into()),
+            (1, docs[1].into()),
+            (2, docs[2].into())
+        ]
+    );
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 3),
+            "{text}"
+        );
+    }
+}
