@@ -1,0 +1,164 @@
+"""Loopback contract test with synthetic media. No model accuracy claims."""
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import tempfile
+from threading import Thread
+import wave
+
+fixtures = runpy.run_path("scripts/check-frames.py")
+search, ff = fixtures["search"], fixtures["ff"]
+calls, visits = [], []
+
+
+class Fixture(BaseHTTPRequestHandler):
+    mode = "normal"
+
+    def reply(self, obj):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+
+    def do_GET(self):
+        visits.append(self.path)
+        assert self.path == "/v1/models"
+        if self.mode == "redirect":
+            self.send_response(307)
+            self.send_header("Location", "/forbidden")
+            self.end_headers()
+            return
+        outputs = ["text"] if self.mode == "wrong" else ["decisions"]
+        inputs = [self.mode] if self.mode in ("image", "audio") else ["image", "audio"]
+        model = self.mode if self.mode.startswith("d1-") else "LiquidAI/d1-Omni-2B-GGUF:Q8_0"
+        info = dict(id=model, architecture=dict(input_modalities=inputs, output_modalities=outputs))
+        self.reply(dict(data=[info] * {"empty": 0, "multiple": 2}.get(self.mode, 1)))
+
+    def do_POST(self):
+        visits.append(self.path)
+        assert self.path == "/v1/systemone" and "Authorization" not in self.headers
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert req["state"] is None and req["questions"]["match"]["type"] == "noul"
+        audio = "files" in req
+        uri, = req["files" if audio else "images"]
+        kind, data = uri.split(",")
+        raw = base64.b64decode(data, validate=True)
+        if audio:
+            assert kind == "data:audio/wav;base64"
+            with wave.open(io.BytesIO(raw)) as reader:
+                assert reader.getframerate() == 16000 and 4000 <= reader.getnframes() <= 32000
+        else:
+            assert kind == "data:image/jpeg;base64" and raw.startswith(b"\xff\xd8")
+        calls.append(audio)
+        if self.mode == "partial" and audio:
+            self.send_error(503)
+            return
+        score = {"flip": .77 if audio else .94,
+                 "negative": .2, "bad": 1.3, "badtype": .92}.get(self.mode, .91 if audio else .78)
+        kind = "other" if self.mode == "badtype" else "noul"
+        self.reply(dict(answers=dict(match=dict(type=kind, noul=score))))
+
+
+def test_models(photo, audio):
+    for Fixture.mode in ("empty", "multiple", "d1-Omni-2B-distilled", "d1-Omni-2B:unknown"):
+        calls.clear()
+        assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo) and not calls
+    for Fixture.mode in ("image", "audio"):
+        calls.clear()
+        result = search("waves", [photo, audio], "d1")
+        assert calls == [Fixture.mode == "audio"] * 2 and "1 unsupported" in result["warnings"][0]
+
+
+def test_partial(video, audio):
+    Fixture.mode = "partial"
+    cue = audio.with_name(audio.name + ".vtt")
+    cue.write_text("WEBVTT\n\n00:00.100 --> 00:00.300\nwaves")
+    result = search("waves", [video, audio], "d1", limit=2)
+    assert [x["source"] for x in result["items"]] == [str(video), str(cue)], result
+    assert "1 of 2" in result["warnings"][0] and "1 failed" in result["warnings"][0]
+
+
+def test_short_video(d):
+    Fixture.mode = "d1-Omni-2B-Q8_0.gguf"
+    for n in (1, 2, 3):
+        video = d / f"short{n}.mkv"
+        ff("-f", "lavfi", "-i", "color=black:s=64x64:r=5:d=1", "-vf",
+           r"negate=enable=eq(n\,1)", "-frames:v", str(n), "-c:v", "ffv1", video)
+        calls.clear()
+        items = search("waves", [video], "d1")["items"]
+        assert len(items) < n and len(calls) == 2 * len(items), (n, items, calls)
+        if n > 1:
+            assert items[0]["frame"] == 0
+
+
+def test_limits(photo, alias, video):
+    single = search("surf", [photo], "d1", limit=1)["items"]
+    assert single[0]["d1_probability"] > .7
+    repeated = search("surf", [photo, alias], "d1", limit=1)
+    assert repeated["items"] == single and "1 duplicate" in repeated["warnings"][0], repeated
+    videos = [video.with_name(f"copy{i}.mkv") for i in range(5)]
+    for path in videos:
+        path.write_bytes(video.read_bytes())
+    for n in (4, 5):
+        calls.clear()
+        result = search("waves", videos[:n], "d1")
+        assert len(calls) == 16 and len(result["items"]) == 8
+        assert f"{2*n-8} skipped samples" in result["warnings"][0]
+
+
+def check(d, server):
+    photo, video, audio = [d / name for name in ["surf.jpg", "b.mkv", "c.wav"]]
+    for src, path in [("color=red:s=64x64:d=0.04", photo), ("color=blue:s=80x80:r=5:d=3", video),
+                      ("sine=duration=1", audio)]:
+        ff("-f", "lavfi", "-i", src, path)
+    os.environ["LSS_LIQUID_URL"] = f"http://127.0.0.1:{server.server_port}"
+    for mode in ["normal", "flip", "bad", "badtype", "negative", "redirect", "wrong"]:
+        Fixture.mode = mode
+        calls.clear()
+        items = search("waves", [photo, video, audio], "d1")["items"]
+        if mode in ["normal", "flip"]:
+            assert items[0]["kind"] == ("audio" if mode == "normal" else "image"), items
+            assert any(x.get("frame") == 0 and x["pts_us"] == 0 for x in items)
+            assert any(x.get("frame") == 10 and x["pts_us"] == 2000000 for x in items)
+            assert any(x.get("end_ms") == 500 and x["start_ms"] == 0 for x in items)
+            assert 0 < len(calls) <= 16
+        else:
+            assert not items
+            if mode in ["redirect", "wrong"]:
+                assert not calls
+                assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo)
+    Fixture.mode = "normal"
+    alias = d / "alias.jpg"
+    os.link(photo, alias)
+    test_limits(photo, alias, video)
+    assert len(search("waves", [photo, alias], "d1")["items"]) == 1
+    wrong = d / "alias.wav"
+    os.link(photo, wrong)
+    assert len(search("waves", [wrong, photo], "d1")["items"]) == 1
+    extra = [d / f"{n}.jpg" for n in range(9)]
+    for p in extra:
+        p.write_bytes(photo.read_bytes())
+    calls.clear()
+    capped = search("waves", extra, "d1")
+    assert len(capped["items"]) == 8 and len(calls) == 16 and "1 outside budget" in capped["warnings"][0]
+    test_models(photo, audio)
+    test_short_video(d)
+    test_partial(video, audio)
+    assert set(visits) == {"/v1/models", "/v1/systemone"}
+    os.environ["LSS_LIQUID_URL"] += "/not-an-origin"
+    visits.clear()
+    assert search("surf", [photo], "d1")["items"][0]["path"] == str(photo) and not visits
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        os.environ["LSS_LIQUID_URL"] = f"http://127.0.0.1:{unavailable.getsockname()[1]}"
+        assert "text only" in search("surf", [photo], "d1")["warnings"][0]
+    print("Loopback double passed CLI and MCP ranking, timing, rejection and fallback.")
+
+
+with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Fixture) as srv:
+    Thread(target=srv.serve_forever, daemon=True).start()
+    check(Path(tmp), srv)

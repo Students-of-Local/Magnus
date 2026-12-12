@@ -131,6 +131,7 @@ export interface LocalMediaResult {
     start_ms?: number;
     end_ms?: number;
     similarity?: number;
+    d1_probability?: number;
     frame?: number;
     pts_us?: number;
   }>;

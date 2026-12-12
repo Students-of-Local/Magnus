@@ -258,7 +258,7 @@ test("local media stays off the daemon and hands off only supported edits", asyn
       assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
       assert.deepEqual(JSON.parse(text.split("\n").slice(1, -1).join("\n")), result);
     }
-    for (const args of [{ mode: "local" }, { mode: "search", paths }, { like: true }, { like: true, mode: "info" }]) {
+    for (const args of [{ mode: "local" }, { mode: "search", paths }, { like: true }, { like: true, mode: "info" }, { d1: true }, { d1: true, mode: "search" }]) {
       const failed = await mcp.callTool({ name: "media_find", arguments: { queryOrUrl: "private", ...args } });
       assert.equal(failed.isError, true);
     }

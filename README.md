@@ -165,6 +165,20 @@ Repeated sounds may have multiple valid offsets. Speed changes, edits and compre
 Times are rounded to milliseconds from the first decoded sample. Run `python3 scripts/check-audio.py`
 to check CLI and MCP against the original samples.
 
+For optional content decisions use `lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json`
+or MCP `d1: true`. Point `LSS_LIQUID_URL` at a trusted local HTTP server on a numeric loopback
+address. Its `/v1/models` must list one d1-Omni-2B model with decisions output and the relevant
+image or audio input. Search sends the query and decoded JPEG or WAV samples only to that origin.
+Use the d1-Omni-2B name or its GGUF ID or filename (Q8_0, BF16 or F16). No keys, redirects
+or proxies are used. If scoring fails or skips files, text matches keep their slots.
+
+The first eight files share eight decisions and 15 seconds after the probe. Search takes up to
+three frames at the start, scene changes or two-second gaps, or up to three audio windows of
+at most two seconds each near the start. Video frame 1 stays local to the decoder, and
+single-frame videos are skipped. Scores of 0.70 or higher rank before text hits.
+Check `d1_probability` and `warnings`. Times locate samples and can miss the rest of an event.
+`python3 scripts/check-omni.py` uses a loopback test double after `./check.sh`.
+
 ### 4. X/Twitter (Scweet-style), media (`yt-dlp`), books/archives, Tor/proxies, and BYOK Debrid
 
 - **X / Twitter (`lss x search`, `lss x tweet`):** Rotates configured `auth_token` + `ct0` cookie accounts paired with sticky proxies over X GraphQL (`SearchTimeline`), and falls back with zero login to X syndication (`cdn.syndication.twimg.com`), Nitter RSS, and indexed search.

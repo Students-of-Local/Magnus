@@ -242,6 +242,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
     "Find local photos and timed video or audio edits by name or caption with paths. Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
+      d1: z.boolean().optional().describe("Opt in to local d1-Omni decisions on sampled images and sound. Requires paths."),
       like: z.boolean().optional().describe("Use queryOrUrl as a reference still for photos or video frames, or an excerpt for audio recordings."),
       paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
       mode: z
@@ -256,9 +257,9 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
-      if (args.paths || args.like || args.mode === "local") {
+      if (args.paths || args.like || args.d1 || args.mode === "local") {
         if (!args.paths || (args.mode && args.mode !== "local")) throw new Error("Local mode requires paths and no remote mode");
-        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit, args.like);
+        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit, args.like, args.d1);
         return { content: [{ type: "text", text: wrapUntrustedPayload("media_find", result) }] };
       }
       if (args.mode === "info") {

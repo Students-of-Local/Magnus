@@ -460,6 +460,9 @@ enum MediaAction {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
+        /// Ask a compatible local d1-Omni server to score decoded samples.
+        #[arg(long, conflicts_with = "like")]
+        d1: bool,
         query: String,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -1077,11 +1080,14 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Media { action } => match action {
             MediaAction::Find {
                 like,
+                d1,
                 query,
                 paths,
                 limit,
             } => {
-                let (items, warnings) = if like {
+                let (items, warnings) = if d1 {
+                    media::local::rank(&query, &paths, limit, &cfg).await?
+                } else if like {
                     media::local::similar(query.as_ref(), &paths, limit, &cfg.media.ffmpeg_bin)
                         .await?
                 } else {
