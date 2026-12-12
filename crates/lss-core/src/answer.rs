@@ -168,7 +168,7 @@ pub async fn answer_query(
 
     let mut citations = Vec::new();
     let mut per_url_count: HashMap<String, usize> = HashMap::new();
-    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+    let mut seen_passages = HashSet::new();
 
     for (idx, score) in scored_indices {
         if citations.len() >= opts.max_passages.clamp(1, 16) {
@@ -179,14 +179,11 @@ pub async fn answer_query(
         if *count >= 2 {
             continue;
         }
-        let fp: String = cand
-            .text
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(80)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !seen_fingerprints.insert(fp) {
+        // Compare what the reader can see. A shared introduction, a changed
+        // decimal point or a different script can carry a different finding.
+        let passage = sanitize_external_text(&cand.text, 700);
+        let key = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+        if key.is_empty() || !seen_passages.insert(key) {
             continue;
         }
 
@@ -207,7 +204,7 @@ pub async fn answer_query(
             url: cand.url.clone(),
             source: cand.source.clone(),
             bm25_score: (score * 1000.0).round() / 1000.0,
-            passage: sanitize_external_text(&cand.text, 700),
+            passage,
             injection_warnings: warnings,
         });
     }
@@ -385,7 +382,27 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
         .collect()
 }
 
+// Short readings can be the whole report. Require a subject before the
+// number and a unit or explanatory text after it. Skip markup and links.
+fn is_short_reading(text: &str) -> bool {
+    let Some((_, rest)) = text.split_once(char::is_numeric) else {
+        return false;
+    };
+    text.starts_with(char::is_alphabetic)
+        && !text.contains(['[', ']', '<', '>', '#', '/'])
+        && !text.contains("www.")
+        && rest
+            .trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','))
+            .trim()
+            .trim_end_matches(['.', '。'])
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '°' | '%'))
+        && rest.contains(|c: char| c.is_alphabetic() || c == '%')
+}
+
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
+    const LIMIT: usize = 60;
+    let mut readings = Vec::new();
     let mut out = Vec::new();
     for block in markdown.split("\n\n") {
         let cleaned = block
@@ -395,6 +412,9 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ");
         if cleaned.len() < 45 {
+            if out.is_empty() && readings.len() < LIMIT && is_short_reading(&cleaned) {
+                readings.push(cleaned);
+            }
             continue;
         }
         if cleaned.len() <= 550 {
@@ -414,11 +434,11 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 out.push(cur.trim().to_string());
             }
         }
-        if out.len() >= 60 {
+        if out.len() >= LIMIT {
             break;
         }
     }
-    out
+    if out.is_empty() { readings } else { out }
 }
 
 fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
