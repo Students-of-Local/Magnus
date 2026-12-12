@@ -438,13 +438,14 @@ fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
         tokenize_terms
     };
     let mut tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
-    // Han and kana runs need not have spaces between words.
+    // These scripts need not have spaces between words. Compare the original
+    // passage so a combining mark does not split the match.
     for q in &query_terms {
         if q.chars()
-            .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+            .any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
         {
-            for terms in &mut tokenized {
-                if !terms.contains(q) && terms.iter().any(|t| t.contains(q)) {
+            for (terms, doc) in tokenized.iter_mut().zip(docs) {
+                if !terms.contains(q) && doc.contains(q) {
                     terms.push(q.clone());
                 }
             }
@@ -517,10 +518,24 @@ fn short_query_terms(text: &str) -> Vec<String> {
         "a", "i", "is", "an", "as", "at", "be", "by", "do", "he", "if", "in", "it", "of", "on",
         "or", "to", "we",
     ];
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(str::to_lowercase)
-        .filter(|term| !is_stopword(term) && !COMMON.contains(&term.as_str()))
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+        .filter_map(|term| {
+            // Keep language names distinct, but drop apostrophe fragments and
+            // common pronouns. Uppercase IT and US can be the entire query.
+            let lower = term.to_lowercase();
+            if !term.chars().any(char::is_alphanumeric)
+                || (term.len() == 1 && term.as_bytes()[0].is_ascii_lowercase())
+                || is_stopword(&lower)
+                || (COMMON.contains(&lower.as_str()) && !term.chars().all(char::is_uppercase))
+            {
+                return None;
+            }
+            Some(if COMMON.contains(&lower.as_str()) {
+                term.to_owned()
+            } else {
+                lower
+            })
+        })
         .collect()
 }
 

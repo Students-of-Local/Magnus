@@ -1091,3 +1091,37 @@ fn highlights_require_an_actual_term_match() {
     let news = format!("{remote}\n\n{local}");
     assert_eq!(extract_bm25_highlights("東京", &news, 5), [local]);
 }
+
+#[test]
+fn short_queries_keep_the_distinguishing_characters() {
+    use lss_core::answer::extract_bm25_highlights;
+    for (query, positive, negative) in [
+        (
+            "IT",
+            "The IT department manages all corporate network infrastructure.",
+            "They moved it to the visitor center early this morning.",
+        ),
+        (
+            "ไทย",
+            "ประเทศไทยมีสถานที่ท่องเที่ยวสวยงามมากมาย",
+            "The visitor center is open this evening until seven.",
+        ),
+        (
+            "What's AI?",
+            "The lab uses AI to index local weather reports.",
+            "The visitor's bus schedule includes several departures.",
+        ),
+        (
+            "C++",
+            "The C++ compiler supports modern language features.",
+            "The C# compiler supports modern language features.",
+        ),
+    ] {
+        let text = format!("{negative}\n\n{positive}");
+        assert_eq!(
+            extract_bm25_highlights(query, &text, 5),
+            [positive],
+            "{query}"
+        );
+    }
+}
