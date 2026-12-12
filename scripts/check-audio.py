@@ -55,6 +55,17 @@ def check(d):
         hit, = search(q, [track])["items"]
         assert abs(hit["start_ms"] - at * 1000 / rate) <= 1, hit
         assert abs(hit["end_ms"] - (at + len(signal)) * 1000 / rate) <= 1, hit
+    pattern = []
+    for _ in range(24):
+        group = [5000, -5000] * 49
+        rng.shuffle(group)
+        group.insert(49, 10000)
+        pattern.extend([0] + group)
+    decoy = [x if x == 10000 else 0 for x in pattern]
+    q = write(d / "peaks.wav", pattern)
+    track = write(d / "repeating.wav", decoy * 32 + pattern)
+    hit, = search(q, [track])["items"]
+    assert (hit["start_ms"], hit["end_ms"]) == (9600, 9900)
     print("CLI and MCP selected 1379 to 2084 ms. All 5640 source samples matched. Negative and cap passed.")
 
 

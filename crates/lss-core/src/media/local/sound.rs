@@ -71,31 +71,25 @@ fn locate(reference: &[i16], recording: &[i16], until: Instant) -> Result<Option
         probes.push(start + indices.max_by_key(|&(_, x)| x).unwrap().0);
         probes.push(start + chunk.len() / 2);
     }
-    let mut choices: Vec<(f64, usize)> = Vec::with_capacity(33);
+    // Verify each plausible offset while the clock allows. Equal probe scores
+    // can hide a unique match late in a recording.
+    let mut best = None;
     for (offset, window) in recording.windows(reference.len()).enumerate() {
         if offset % 4096 == 0 && Instant::now() >= until {
-            return Err(invalid("audio search exceeded time budget"));
+            break;
         }
-        let score = correlation(probes.iter().map(|&i| (reference[i], window[i])));
-        if score >= 0.85 && (choices.len() < 32 || choices[31].0 < score) {
-            let index = choices.partition_point(|&(s, _)| s >= score);
-            choices.insert(index, (score, offset));
-            choices.truncate(32);
+        if correlation(probes.iter().map(|&i| (reference[i], window[i]))) < 0.85 {
+            continue;
         }
-    }
-    let mut best = None;
-    for (_, offset) in choices {
         if Instant::now() >= until {
-            return Err(invalid("audio search exceeded time budget"));
+            break;
         }
-        let score = correlation(
-            reference
-                .iter()
-                .copied()
-                .zip(recording[offset..].iter().copied()),
-        );
+        let score = correlation(reference.iter().copied().zip(window.iter().copied()));
         if score >= 0.95 && best.is_none_or(|(_, prev)| score > prev) {
             best = Some((offset, score));
+            if score >= 1. - 1e-12 {
+                break;
+            }
         }
     }
     if Instant::now() >= until {
