@@ -77,14 +77,12 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
     out.extend((36 + n).to_le_bytes());
     out.extend(b"WAVEfmt ");
     out.extend(16u32.to_le_bytes());
-    for v in [1u16, 1] {
-        out.extend(v.to_le_bytes());
-    }
+    out.extend(1u16.to_le_bytes()); // PCM
+    out.extend(1u16.to_le_bytes()); // mono
     out.extend(16000u32.to_le_bytes());
     out.extend(32000u32.to_le_bytes());
-    for v in [2u16, 16] {
-        out.extend(v.to_le_bytes());
-    }
+    out.extend(2u16.to_le_bytes()); // bytes per frame
+    out.extend(16u16.to_le_bytes()); // bits per sample
     out.extend(b"data");
     out.extend(n.to_le_bytes());
     out.extend(pcm);
@@ -129,7 +127,7 @@ async fn samples(
         let count = if kind == "image" { "1" } else { "3" };
         let args = [
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-vf",
             filter,
             "-fps_mode",
@@ -194,11 +192,11 @@ pub async fn rank(
     let mut candidates = vec![];
     let mut seen = std::collections::HashSet::new();
     for path in paths.iter().take(8) {
-        let Some(kind) = kind(path) else {
+        let Some((kind, id)) = kind(path).zip(super::identity(path)) else {
             continue;
         };
         let mode = if kind == "audio" { "audio" } else { "image" };
-        if !super::identity(path).is_some_and(|id| seen.insert(id))
+        if seen.contains(&id)
             || !inputs
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x == mode))
@@ -209,6 +207,7 @@ pub async fn rank(
             break;
         }
         if let Some(items) = samples(&cfg.media.ffmpeg_bin, path, kind, until).await {
+            seen.insert(id);
             for (round, item) in items.into_iter().enumerate() {
                 candidates.push((round, item));
             }
@@ -232,12 +231,10 @@ pub async fn rank(
         else {
             continue;
         };
-        if raw["answers"]["match"]["type"] != "noul" {
-            continue;
-        }
-        if let Some(p) = raw
-            .pointer("/answers/match/noul")
-            .and_then(Value::as_f64)
+        let answer = &raw["answers"]["match"];
+        if let Some(p) = answer["noul"]
+            .as_f64()
+            .filter(|_| answer["type"] == "noul")
             .filter(|p| (0.0..=1.0).contains(p))
         {
             count += 1;

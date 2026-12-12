@@ -82,6 +82,9 @@ def check(d, server):
     alias = d / "alias.jpg"
     os.link(photo, alias)
     assert len(search("waves", [photo, alias], "d1")["items"]) == 1
+    wrong = d / "alias.wav"
+    os.link(photo, wrong)
+    assert len(search("waves", [wrong, photo], "d1")["items"]) == 1
     extra = [d / f"{n}.jpg" for n in range(9)]
     for p in extra:
         p.write_bytes(photo.read_bytes())
