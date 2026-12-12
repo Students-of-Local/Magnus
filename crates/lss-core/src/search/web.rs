@@ -530,14 +530,24 @@ impl<'a> GithubQuery<'a> {
         }
     }
 
+    fn page_size(&self, limit: usize) -> usize {
+        // Filtering can discard the top hit. Keep one bounded request.
+        match self {
+            Self::Pair(..) => 20,
+            _ => limit.clamp(1, 20),
+        }
+    }
+
     fn accepts(&self, item: &Value) -> bool {
         let full = item["full_name"].as_str().unwrap_or_default();
         match self {
             Self::Exact(expected) => full.eq_ignore_ascii_case(expected),
             Self::Pair(first, second) => {
                 // OR can admit every project from the same owner. Keep ordinary topic searches too.
+                let (owner, name) = full.split_once('/').unwrap_or(("", full));
+                let matches_owner = owner.eq_ignore_ascii_case(first);
                 let fields = [
-                    Some(full),
+                    Some(if matches_owner { name } else { full }),
                     item["description"].as_str(),
                     item["language"].as_str(),
                 ]
@@ -550,7 +560,8 @@ impl<'a> GithubQuery<'a> {
                         .flatten()
                         .filter_map(Value::as_str),
                 );
-                [first, second].into_iter().all(|term| {
+                let terms = [first, second];
+                terms[usize::from(matches_owner)..].iter().all(|term| {
                     fields.clone().any(|field| {
                         let bytes = field.as_bytes();
                         bytes.windows(term.len()).enumerate().any(|(i, part)| {
@@ -574,7 +585,7 @@ pub async fn search_github(client: &Client, query: &str, limit: usize) -> Result
     let url = format!(
         "https://api.github.com/search/repositories?q={}&per_page={}",
         urlencoding_component(&query.upstream()),
-        limit.clamp(1, 20)
+        query.page_size(limit)
     );
     let resp = client
         .get(&url)
@@ -880,9 +891,24 @@ mod tests {
             {"full_name": "golang/tools", "html_url": "https://github.com/golang/tools"},
             {"full_name": "golang/go", "html_url": "https://github.com/golang/go"}
         ]});
-        let hits = super::github_hits(&GithubQuery::parse("golang go"), &page, 1);
+        let query = GithubQuery::parse("golang go");
+        assert!(query.page_size(1) >= page["items"].as_array().unwrap().len());
+        assert_eq!(GithubQuery::parse("lang:go").page_size(1), 1);
+        let hits = super::github_hits(&query, &page, 1);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "golang/go");
+    }
+
+    #[test]
+    fn github_owner_alone_cannot_satisfy_both_terms() {
+        for (query, correct, unrelated) in [
+            ("rust-lang rust", "rust-lang/rust", "rust-lang/cargo"),
+            ("django django", "django/django", "django/asgiref"),
+        ] {
+            let pair = GithubQuery::parse(query);
+            assert!(!pair.accepts(&json!({"full_name": unrelated})));
+            assert!(pair.accepts(&json!({"full_name": correct})));
+        }
     }
 
     #[test]
