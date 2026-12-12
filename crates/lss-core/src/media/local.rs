@@ -35,9 +35,10 @@ fn timestamp(input: &str) -> Option<u64> {
     let (clock, millis) = input.split_once(['.', ','])?;
     let parts: Vec<_> = clock.split(':').collect();
     let number = |s: &str, width| {
-        (s.len() == width && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u64>().ok())
-            .flatten()
+        if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
     };
     let (h, m, s) = match parts.as_slice() {
         [h, m, s] if (2..=6).contains(&h.len()) => (number(h, h.len())?, m, s),
@@ -58,16 +59,21 @@ fn cue(block: &str) -> Option<(u64, u64, String)> {
     ) {
         return None;
     }
-    let timing = if first.contains("-->") {
-        first
-    } else {
-        lines.next()?
+    let timing = match first.contains("-->") {
+        true => first,
+        false => lines.next()?,
     };
     let (a, b) = timing.split_once("-->")?;
     let start = timestamp(a.trim())?;
     let mut fields = b.split_whitespace();
     let end = timestamp(fields.next()?)?;
-    if b.contains("-->") || !fields.all(|f| matches!(f.split_once(':'),Some(("align"|"line"|"position"|"size"|"vertical"|"region", v)) if !v.is_empty())) {
+    let setting = |field: &str| {
+        matches!(
+            field.split_once(':'),
+            Some(("align" | "line" | "position" | "size" | "vertical" | "region", value)) if !value.is_empty()
+        )
+    };
+    if b.contains("-->") || !fields.all(setting) {
         return None;
     }
     let text = lines.collect::<Vec<_>>().join("\n");
@@ -82,27 +88,38 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
-fn sidecar(path: &Path, image: bool, unique: bool) -> Option<(PathBuf, String)> {
-    let mut candidates = if image {
-        vec![path.with_added_extension("txt")]
-    } else {
-        vec![
-            path.with_added_extension("vtt"),
-            path.with_added_extension("srt"),
-        ]
-    };
-    if !image && unique {
-        candidates.extend([path.with_extension("vtt"), path.with_extension("srt")]);
+fn identity(path: &Path) -> Option<impl Eq + std::hash::Hash + use<>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
     }
-    let source = candidates.into_iter().find(|p| regular(p))?;
-    let mut raw = String::new();
-    const MAX: u64 = 512 * 1024;
-    let n = File::open(&source)
-        .ok()?
-        .take(MAX + 1)
-        .read_to_string(&mut raw)
-        .ok()?;
-    (n <= MAX as usize).then_some((source, raw))
+    #[cfg(not(unix))]
+    path.canonicalize().ok()
+}
+
+fn sidecar(path: &Path, image: bool, unique: impl Fn(&Path) -> bool) -> Option<(PathBuf, String)> {
+    let mut candidates = vec![];
+    if image {
+        candidates.push(path.with_added_extension("txt"));
+    } else {
+        for ext in ["vtt", "srt"] {
+            candidates.push(path.with_added_extension(ext));
+            let fallback = path.with_extension(ext);
+            if unique(&fallback) {
+                candidates.push(fallback);
+            }
+        }
+    }
+    let read = |source: PathBuf| {
+        const MAX: u64 = 512 * 1024;
+        let mut raw = String::new();
+        let mut file = File::open(&source).ok()?.take(MAX + 1);
+        let n = file.read_to_string(&mut raw).ok()?;
+        (n <= MAX as usize).then_some((source, raw))
+    };
+    candidates.into_iter().filter(|p| regular(p)).find_map(read)
 }
 
 pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
@@ -120,6 +137,8 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
         ));
     }
     let mut files = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut owners = std::collections::HashMap::new();
     for path in paths {
         let safe = path
             .to_str()
@@ -129,18 +148,24 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 "expected regular local image, video or audio files",
             ));
         };
-        let id = path
-            .canonicalize()
-            .map_err(|_| invalid("cannot resolve local file"))?;
-        if !files.iter().any(|(_, _, p)| p == &id) {
-            files.push((path, kind, id));
+        let id = identity(path).ok_or_else(|| invalid("cannot resolve local file"))?;
+        if !seen.insert(id) {
+            continue;
+        }
+        files.push((path, kind));
+        for ext in ["vtt", "srt"] {
+            for p in [path.with_extension(ext), path.with_added_extension(ext)] {
+                if let Some(id) = identity(&p) {
+                    *owners.entry(id).or_insert(0) += 1;
+                }
+            }
         }
     }
     let lower = query.to_lowercase();
     let terms: Vec<_> = words(&lower).collect();
     let mut timed = vec![];
     let mut assets = vec![];
-    for &(path, kind, ref id) in &files {
+    for (path, kind) in files {
         let hit = |source: &Path, text: &str, start_ms, end_ms| {
             let evidence = sanitize_external_text(text, 1024).trim().to_owned();
             let folded = evidence.to_lowercase();
@@ -154,10 +179,7 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                 end_ms,
             })
         };
-        let stem = id.with_extension("");
-        let unique = !files
-            .iter()
-            .any(|(_, _, p)| p != id && (p == &stem || p.with_extension("") == stem));
+        let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
         let mut found = false;
         if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
             if kind == "image" {
@@ -166,7 +188,12 @@ pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
                     found = true;
                 }
             } else {
-                for (a, b, text) in raw.replace("\r\n", "\n").split("\n\n").filter_map(cue) {
+                for (a, b, text) in raw
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .split("\n\n")
+                    .filter_map(cue)
+                {
                     if let Some(item) = hit(&source, &text, Some(a), Some(b))
                         && !timed.iter().any(|h: &Hit| {
                             h.path == *path && h.start_ms == Some(a) && h.end_ms == Some(b)
@@ -220,11 +247,8 @@ mod tests {
         fs::write(&sub, cue).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&sub, paths[0].with_added_extension("vtt")).unwrap();
-        fs::write(
-            paths[1].with_added_extension("srt"),
-            format!("{cue}{}", " ".repeat(524288)),
-        )
-        .unwrap();
+        let large = format!("{cue}{}", " ".repeat(524288));
+        fs::write(paths[1].with_added_extension("srt"), large).unwrap();
         assert!(find("choir", &paths, 8).unwrap().is_empty());
         assert_eq!(
             find("choir", &paths[..1], 8).unwrap()[0].start_ms,

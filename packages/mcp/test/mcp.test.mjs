@@ -263,6 +263,21 @@ test("local media stays off the daemon and hands off only supported edits", asyn
       assert.equal(failed.isError, true);
     }
     assert.equal(calls, 0);
+    const twins = ["Take2.mov", "take2.wav"].map(name => path.join(dir, name));
+    for (const file of twins) writeFileSync(file, "fixture");
+    writeFileSync(path.join(dir, "Take2.vtt"), "00:01.000 --> 00:02.000\nchoir");
+    const shared = (await import("node:fs")).existsSync(path.join(dir, "take2.vtt"));
+    assert.equal((await sdk.mediaFind("choir", twins)).items.length, shared ? 0 : 1);
+    const recording = paths[2];
+    const vtt = path.join(dir, "sound.vtt");
+    writeFileSync(recording + ".srt", "00:01.000 --> 00:02.000\nwind");
+    writeFileSync(vtt, "WEBVTT\r\r00:02.100 --> 00:03.250\rchoir");
+    assert.equal((await sdk.mediaFind("choir", [recording])).items[0].source, vtt);
+    writeFileSync(recording + ".vtt", new Uint8Array([255]));
+    assert.equal((await sdk.mediaFind("choir", [recording])).items[0].start_ms, 2100);
+    const many = Array(64).fill(recording);
+    assert.deepEqual((await sdk.mediaFind("x".repeat(512), many)).items, []);
+    await assert.rejects(sdk.mediaFind("x".repeat(513), many), /512 bytes/);
     const nested = paths[1] + ".mov";
     writeFileSync(nested, "fixture");
     const cue = "00:01.000 --> 00:02.000\nspray\n\n";
