@@ -494,6 +494,9 @@ enum MediaAction {
         url: String,
         #[arg(long, default_value = "en")]
         lang: String,
+        /// Optional phrase or keywords to filter timestamped cues for clip edit points.
+        #[arg(long)]
+        query: Option<String>,
         #[arg(long)]
         proxy: bool,
     },
@@ -505,6 +508,12 @@ enum MediaAction {
         filename: Option<String>,
         #[arg(long)]
         audio_only: bool,
+        /// Optional clip start timestamp in milliseconds (requires --end-ms).
+        #[arg(long)]
+        start_ms: Option<u64>,
+        /// Optional clip end timestamp in milliseconds (requires --start-ms, must exceed --start-ms).
+        #[arg(long)]
+        end_ms: Option<u64>,
         #[arg(long)]
         proxy: bool,
     },
@@ -1227,34 +1236,10 @@ async fn run(cli: Cli) -> Result<()> {
                     .unwrap()
                 );
             }
-            MediaAction::Transcript { url, lang, proxy } => {
-                let transport = resolve_transport(
-                    global_private,
-                    global_tor,
-                    proxy,
-                    None,
-                    &cfg,
-                    Some(&proxies),
-                )
-                .await?;
-                let tr = media::fetch_transcript(
-                    &url,
-                    &lang,
-                    transport.proxy_url.as_deref(),
-                    &cfg.media,
-                )
-                .await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&tr).unwrap());
-                } else {
-                    println!("{}", wrap_untrusted_content(&tr.url, &tr.text));
-                }
-            }
-            MediaAction::Download {
+            MediaAction::Transcript {
                 url,
-                out_dir,
-                filename,
-                audio_only,
+                lang,
+                query,
                 proxy,
             } => {
                 let transport = resolve_transport(
@@ -1266,12 +1251,61 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(&proxies),
                 )
                 .await?;
-                let saved = media::download_media_with_proxy(
+                let mut tr = media::fetch_transcript(
+                    &url,
+                    &lang,
+                    transport.proxy_url.as_deref(),
+                    &cfg.media,
+                )
+                .await?;
+                if let Some(ref q) = query {
+                    tr.cues = media::filter_transcript_cues(&tr.cues, q);
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&tr).unwrap());
+                } else if query.is_some() {
+                    let body = if tr.cues.is_empty() {
+                        "No matching transcript cues.".to_string()
+                    } else {
+                        tr.cues
+                            .iter()
+                            .map(|c| format!("[{}..{}] {}", c.start_ms, c.end_ms, c.text))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    println!("{}", wrap_untrusted_content(&tr.url, &body));
+                } else {
+                    println!("{}", wrap_untrusted_content(&tr.url, &tr.text));
+                }
+            }
+            MediaAction::Download {
+                url,
+                out_dir,
+                filename,
+                audio_only,
+                start_ms,
+                end_ms,
+                proxy,
+            } => {
+                // Fail fast on malformed clip bounds before resolving transport or touching disk.
+                media::download_section_arg(start_ms, end_ms)?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                let saved = media::download_media_clipped(
                     &url,
                     &out_dir,
                     filename.as_deref(),
                     audio_only,
                     transport.proxy_url.as_deref(),
+                    start_ms,
+                    end_ms,
                     &cfg.media,
                 )
                 .await?;

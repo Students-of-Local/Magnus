@@ -572,6 +572,8 @@ struct TranscriptBody {
     url: String,
     #[serde(default = "default_lang")]
     lang: String,
+    #[serde(default)]
+    query: Option<String>,
 }
 
 fn default_lang() -> String {
@@ -584,7 +586,12 @@ async fn api_media_transcript(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     media::fetch_transcript(&body.url, &body.lang, None, &st.cfg.media)
         .await
-        .map(|t| Json(json!(t)))
+        .map(|mut t| {
+            if let Some(ref q) = body.query {
+                t.cues = media::filter_transcript_cues(&t.cues, q);
+            }
+            Json(json!(t))
+        })
         .map_err(err_resp)
 }
 

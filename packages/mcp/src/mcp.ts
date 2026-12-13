@@ -256,6 +256,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .optional()
         .describe("Search platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts"),
       lang: z.string().optional().describe("Subtitle language code for mode='transcript' (default 'en')"),
+      cueQuery: z.string().optional().describe("Optional phrase or keywords to filter timestamped cues when mode='transcript'"),
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
@@ -276,7 +277,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         };
       }
       if (args.mode === "transcript") {
-        const tr = await client.mediaTranscript(args.queryOrUrl, args.lang ?? "en");
+        const tr = await client.mediaTranscript(args.queryOrUrl, args.lang ?? "en", args.cueQuery);
         return {
           content: [{ type: "text", text: wrapUntrustedPayload(`media_transcript:${args.queryOrUrl}`, tr) }],
         };
