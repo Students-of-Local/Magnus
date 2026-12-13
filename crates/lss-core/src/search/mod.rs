@@ -1,5 +1,6 @@
 pub mod amazon;
 pub mod archives;
+pub mod assets;
 pub mod custom_sources;
 pub mod knowledge;
 pub mod operators;
@@ -205,6 +206,30 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                 out.push("amazon".to_string());
                 out.push("ddg".to_string());
             }
+            "assets" | "creative" => {
+                out.extend(
+                    ["wikimedia", "openverse", "archive_video", "archive_audio"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "broll" | "footage" => {
+                out.extend(
+                    ["archive_video", "wikimedia_video", "media"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "images" | "photos" | "stock" => {
+                out.extend(["wikimedia", "openverse"].into_iter().map(String::from));
+            }
+            "sfx" | "audio_assets" => {
+                out.extend(
+                    ["openverse_audio", "archive_audio", "wikimedia_audio"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
             other if !other.is_empty() => out.push(other.to_string()),
             _ => {}
         }
@@ -396,6 +421,27 @@ pub async fn meta_search(
                     "twitch" => media::search_twitch(&c, &q, per_source).await,
                     "odysee" => media::search_odysee(&c, &q, per_source).await,
                     "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
+                    "wikimedia" | "commons" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, None).await
+                    }
+                    "wikimedia_video" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, Some("video")).await
+                    }
+                    "wikimedia_audio" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, Some("audio")).await
+                    }
+                    "openverse" | "openverse_images" => {
+                        assets::search_openverse(&c, &q, per_source, "images").await
+                    }
+                    "openverse_audio" => {
+                        assets::search_openverse(&c, &q, per_source, "audio").await
+                    }
+                    "archive_video" | "archive_movies" => {
+                        assets::search_archive_media(&c, &q, per_source, "movies").await
+                    }
+                    "archive_audio" => {
+                        assets::search_archive_media(&c, &q, per_source, "audio").await
+                    }
                     "amazon" => {
                         amazon::search_amazon_with_config(
                             &c,
