@@ -47,10 +47,12 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss similar "https://example.org/article" --json
    lss research "your topic" --json
    ```
-2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `video`, `assets`, `broll`, `images`, `sfx`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,bluesky,bsky,github,loc,wikileaks,archive,archive_video,archive_audio,wikimedia,wikimedia_video,wikimedia_audio,openverse,openverse_audio,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
+2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `datasets`, `models`, `ml`, `video`, `assets`, `broll`, `images`, `sfx`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,bluesky,bsky,github,huggingface,hf_models,zenodo,dataverse,loc,wikileaks,archive,archive_video,archive_audio,wikimedia,wikimedia_video,wikimedia_audio,openverse,openverse_audio,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query site:arxiv.org" --sources gems --hidden-gems --highlights --json
    lss search "local llm quantization" --sources social --json
+   lss search "reasoning math" --sources datasets --json
+   lss search "3b reasoning" --sources models --json
    lss search "cathedral sunlight" --sources assets --json
    lss search "apollo launch" --sources broll --json
    lss search "ocean surf" --sources sfx --json
