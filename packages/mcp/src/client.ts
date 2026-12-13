@@ -13,6 +13,7 @@ import type {
   IngestResult,
   MapResponse,
   MediaItem,
+  LocalMediaResult,
   MediaTranscript,
   RedditSearchResponse,
   RedditThreadResponse,
@@ -582,6 +583,15 @@ export class LssClient {
     ]);
   }
 
+  async mediaFind(query: string, paths: string[], limit = 8, like = false, d1 = false,
+    { startFrame, startMs }: { startFrame?: number; startMs?: number } = {}): Promise<LocalMediaResult> {
+    const offset = [
+      ...(startFrame === undefined ? [] : ["--start-frame", String(startFrame)]),
+      ...(startMs === undefined ? [] : ["--start-ms", String(startMs)]),
+    ];
+    return this.execJson(["media", "find", ...(like ? ["--like"] : []), ...(d1 ? ["--d1"] : []), ...offset, "--limit", String(limit), "--", query, ...paths]);
+  }
+
   async mediaSearch(
     query: string,
     platform = "ytsearch",
@@ -605,11 +615,18 @@ export class LssClient {
     return this.execJson(["media", "info", url]);
   }
 
-  async mediaTranscript(url: string, lang = "en"): Promise<MediaTranscript> {
+  async mediaTranscript(url: string, lang = "en", query?: string): Promise<MediaTranscript> {
     if (this.serverUrl) {
-      return this.postHttp<MediaTranscript>("/v1/media/transcript", { url, lang });
+      return this.postHttp<MediaTranscript>("/v1/media/transcript", {
+        url,
+        lang,
+        ...(query ? { query } : {}),
+      });
     }
-    return this.execJson<MediaTranscript>(["media", "transcript", url, "--lang", lang]);
+    const args = ["media", "transcript", "--lang", lang];
+    if (query) args.push(`--query=${query}`);
+    args.push("--", url);
+    return this.execJson<MediaTranscript>(args);
   }
 
   async download(params: {

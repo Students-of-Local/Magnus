@@ -1,5 +1,6 @@
 pub mod amazon;
 pub mod archives;
+pub mod assets;
 pub mod custom_sources;
 pub mod knowledge;
 pub mod operators;
@@ -215,6 +216,30 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                 out.push("amazon".to_string());
                 out.push("ddg".to_string());
             }
+            "assets" | "creative" => {
+                out.extend(
+                    ["wikimedia", "openverse", "archive_video", "archive_audio"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "broll" | "footage" => {
+                out.extend(
+                    ["archive_video", "wikimedia_video", "media"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "images" | "photos" | "stock" => {
+                out.extend(["wikimedia", "openverse"].into_iter().map(String::from));
+            }
+            "sfx" | "audio_assets" => {
+                out.extend(
+                    ["openverse_audio", "archive_audio", "wikimedia_audio"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
             other if !other.is_empty() => out.push(other.to_string()),
             _ => {}
         }
@@ -411,6 +436,27 @@ pub async fn meta_search(
                     "twitch" => media::search_twitch(&c, &q, per_source).await,
                     "odysee" => media::search_odysee(&c, &q, per_source).await,
                     "podcasts" | "podcast" => media::search_podcasts(&c, &q, per_source).await,
+                    "wikimedia" | "commons" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, None).await
+                    }
+                    "wikimedia_video" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, Some("video")).await
+                    }
+                    "wikimedia_audio" => {
+                        assets::search_wikimedia_commons(&c, &q, per_source, Some("audio")).await
+                    }
+                    "openverse" | "openverse_images" => {
+                        assets::search_openverse(&c, &q, per_source, "images").await
+                    }
+                    "openverse_audio" => {
+                        assets::search_openverse(&c, &q, per_source, "audio").await
+                    }
+                    "archive_video" | "archive_movies" => {
+                        assets::search_archive_media(&c, &q, per_source, "movies").await
+                    }
+                    "archive_audio" => {
+                        assets::search_archive_media(&c, &q, per_source, "audio").await
+                    }
                     "amazon" => {
                         amazon::search_amazon_with_config(
                             &c,
@@ -548,13 +594,14 @@ pub async fn meta_search(
             match res {
                 Ok(hits) => {
                     operators::record_engine_outcome(&src_name, true);
+                    let hit_count = hits.len();
                     (
-                        hits.clone(),
+                        hits,
                         SourceDiagnostic {
                             source: src_name,
                             ok: true,
                             elapsed_ms,
-                            hit_count: hits.len(),
+                            hit_count,
                             error: None,
                         },
                     )
@@ -576,50 +623,7 @@ pub async fn meta_search(
         }
     });
 
-    let mut pending: FuturesUnordered<_> = futures.collect();
-    let total_sources = pending.len();
-    let quorum_needed = total_sources.div_ceil(2).max(1);
-    let mut ranked_lists = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut completed = 0usize;
-    let mut accumulated_hits = 0usize;
-    let mut grace_deadline: Option<tokio::time::Instant> = None;
-
-    // Streaming quorum early-return: once >=50% of sources and enough hits have arrived,
-    // wait at most 350ms for stragglers instead of blocking up to the full 3,000ms budget!
-    loop {
-        let next_item = if let Some(deadline) = grace_deadline {
-            match tokio::time::timeout_at(deadline, pending.next()).await {
-                Ok(item) => item,
-                Err(_) => break,
-            }
-        } else {
-            pending.next().await
-        };
-
-        let Some((hits, diag)) = next_item else {
-            break;
-        };
-        completed += 1;
-        accumulated_hits += hits.len();
-        if !hits.is_empty() {
-            ranked_lists.push(hits);
-        }
-        diagnostics.push(diag);
-
-        if grace_deadline.is_none()
-            && total_sources >= 3
-            && completed >= quorum_needed
-            && accumulated_hits >= opts.limit
-        {
-            grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(350));
-        }
-    }
-
-    let mut fused = fuse_rrf_for_query(&parsed_q.clean_query, ranked_lists, opts.hidden_gems);
-    if parsed_q.has_filters() {
-        fused.retain(|hit| parsed_q.matches_hit(hit));
-    }
+    let (mut fused, diagnostics) = collect_sources(futures.collect(), &parsed_q, opts).await;
 
     // Fast SIMD prompt-injection screening on search titles & snippets (<0.2ms total).
     for hit in &mut fused {
@@ -709,6 +713,48 @@ pub async fn meta_search(
     Ok(response)
 }
 
+async fn collect_sources(
+    mut pending: FuturesUnordered<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
+    parsed_q: &operators::ParsedQuery,
+    opts: &SearchOptions,
+) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+    let total_sources = pending.len();
+    let filters = parsed_q.has_filters().then_some(parsed_q);
+    let mut by_key = HashMap::new();
+    let mut diagnostics = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            pending.next().await
+        };
+
+        let Some((hits, diag)) = next_item else {
+            break;
+        };
+        add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
+        diagnostics.push(diag);
+
+        if grace_deadline.is_none()
+            && total_sources >= 3
+            && diagnostics.len() >= total_sources.div_ceil(2)
+            && by_key.len() >= opts.limit.max(1)
+        {
+            grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(350));
+        }
+    }
+
+    (
+        rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems),
+        diagnostics,
+    )
+}
+
 /// Reciprocal Rank Fusion (RRF) with canonical URL dedup, SEO-slop dampening, and hidden-gem boosting.
 pub fn fuse_rrf(lists: Vec<Vec<SearchHit>>, hidden_gems: bool) -> Vec<SearchHit> {
     fuse_rrf_for_query("", lists, hidden_gems)
@@ -720,8 +766,47 @@ pub fn fuse_rrf_for_query(
     lists: Vec<Vec<SearchHit>>,
     hidden_gems: bool,
 ) -> Vec<SearchHit> {
+    let mut by_key = HashMap::new();
+    for list in lists {
+        add_source_hits(&mut by_key, list, hidden_gems, None);
+    }
+    rank_hits(query, by_key, hidden_gems)
+}
+
+fn add_source_hits(
+    by_key: &mut HashMap<String, SearchHit>,
+    list: Vec<SearchHit>,
+    hidden_gems: bool,
+    filters: Option<&operators::ParsedQuery>,
+) {
     const K: f64 = 60.0;
-    let mut by_key: HashMap<String, SearchHit> = HashMap::new();
+    for (rank, mut hit) in list.into_iter().enumerate() {
+        if filters.is_some_and(|query| !query.matches_hit(&hit)) {
+            continue;
+        }
+        let key = canonical_url_key(&hit.url);
+        let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
+
+        if hidden_gems {
+            rrf_delta *= hidden_gem_multiplier(&hit);
+        }
+
+        if let Some(existing) = by_key.get_mut(&key) {
+            existing.score += rrf_delta;
+            if existing.snippet.len() < hit.snippet.len() {
+                existing.snippet = hit.snippet;
+            }
+            if !existing.source.contains(&hit.source) {
+                existing.source = format!("{}+{}", existing.source, hit.source);
+            }
+        } else {
+            hit.score = rrf_delta;
+            by_key.insert(key, hit);
+        }
+    }
+}
+
+fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool) -> Vec<SearchHit> {
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
 
     let query_lower = query.trim().to_ascii_lowercase();
@@ -730,30 +815,6 @@ pub fn fuse_rrf_for_query(
         .filter(|t| t.len() >= 2 && !is_stopword(t))
         .map(String::from)
         .collect();
-
-    for list in lists {
-        for (rank, mut hit) in list.into_iter().enumerate() {
-            let key = canonical_url_key(&hit.url);
-            let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
-
-            if hidden_gems {
-                rrf_delta *= hidden_gem_multiplier(&hit);
-            }
-
-            if let Some(existing) = by_key.get_mut(&key) {
-                existing.score += rrf_delta;
-                if existing.snippet.len() < hit.snippet.len() {
-                    existing.snippet = hit.snippet;
-                }
-                if !existing.source.contains(&hit.source) {
-                    existing.source = format!("{}+{}", existing.source, hit.source);
-                }
-            } else {
-                hit.score = rrf_delta;
-                by_key.insert(key, hit);
-            }
-        }
-    }
 
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
 
@@ -884,26 +945,28 @@ pub fn canonical_url_key(raw: &str) -> String {
         return raw.trim().to_ascii_lowercase();
     };
     u.set_fragment(None);
-    // Drop common tracking parameters.
-    let kept: Vec<(String, String)> = u
-        .query_pairs()
-        .filter(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            !kl.starts_with("utm_") && kl != "fbclid" && kl != "gclid" && kl != "ref"
-        })
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    if kept.is_empty() {
-        u.set_query(None);
-    } else {
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in kept {
-            ser.append_pair(&k, &v);
+    if u.query().is_some() {
+        // Stream retained pairs in order without copying each decoded name and value.
+        let mut kept = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in u.query_pairs() {
+            if name
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("utm_"))
+                || name.eq_ignore_ascii_case("fbclid")
+                || name.eq_ignore_ascii_case("gclid")
+                || name.eq_ignore_ascii_case("ref")
+            {
+                continue;
+            }
+            kept.append_pair(&name, &value);
         }
-        u.set_query(Some(&ser.finish()));
+        let query = kept.finish();
+        u.set_query((!query.is_empty()).then_some(&query));
     }
-    let s = u.to_string();
-    s.trim_end_matches('/').to_ascii_lowercase()
+    let mut key = String::from(u);
+    key.truncate(key.trim_end_matches('/').len());
+    key.make_ascii_lowercase();
+    key
 }
 
 #[cfg(test)]
@@ -922,6 +985,103 @@ mod tests {
             score: 0.0,
             decisions: BTreeMap::new(),
             meta: BTreeMap::new(),
+        }
+    }
+
+    async fn collect_fixture(
+        query: &str,
+        responses: Vec<(u64, Vec<SearchHit>)>,
+    ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+        let pending = responses
+            .into_iter()
+            .enumerate()
+            .map(|(i, (delay, hits))| async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let diag = SourceDiagnostic {
+                    source: i.to_string(),
+                    ok: true,
+                    elapsed_ms: delay,
+                    hit_count: hits.len(),
+                    error: None,
+                };
+                (hits, diag)
+            })
+            .collect();
+        let parsed = operators::ParsedQuery::parse(query, &[], &[], None);
+        let opts = SearchOptions {
+            limit: 2,
+            ..Default::default()
+        };
+        collect_sources(pending, &parsed, &opts).await
+    }
+
+    #[tokio::test]
+    async fn quorum_counts_distinct_matching_urls_and_preserves_source_ranks() {
+        let first = mk_hit("paper", "https://example.org/a", "first", "web");
+        let duplicate = mk_hit(
+            "paper",
+            "https://example.org/a?utm_source=x",
+            "second",
+            "web",
+        );
+        let rejected = mk_hit("blog", "https://example.org/b", "first", "web");
+        let late = mk_hit("paper", "https://example.org/b", "late", "web");
+        let (hits, diagnostics) = collect_fixture(
+            "research intitle:paper",
+            vec![
+                (0, vec![rejected.clone(), first]),
+                (0, vec![duplicate]),
+                (600, vec![rejected, late]),
+            ],
+        )
+        .await;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(diagnostics.len(), 3);
+        assert_eq!(diagnostics.iter().map(|d| d.hit_count).sum::<usize>(), 5);
+        assert!(hits[0].source.contains("first") && hits[0].source.contains("second"));
+        assert_eq!(hits[1].source, "late");
+        assert_eq!(hits[1].score, (1.0 / 62.0) * 0.45);
+    }
+
+    #[tokio::test]
+    async fn full_results_wait_for_half_the_sources_then_allow_a_short_grace() {
+        let hit = |path: &str| mk_hit("paper", &format!("https://example.org/{path}"), path, "web");
+        let (hits, diagnostics) = collect_fixture(
+            "paper",
+            vec![
+                (0, vec![hit("a")]),
+                (0, vec![hit("b")]),
+                (600, vec![hit("c")]),
+                (700, vec![hit("d")]),
+                (1600, vec![hit("e")]),
+            ],
+        )
+        .await;
+        assert_eq!(diagnostics.len(), 4);
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().any(|h| h.source == "d"));
+        assert!(!hits.iter().any(|h| h.source == "e"));
+    }
+
+    #[test]
+    fn canonical_keys_preserve_order_and_encoding_while_stripping_trackers() {
+        for (raw, expected) in [
+            (
+                "HTTPS://Example.org/Path///#top",
+                "https://example.org/path",
+            ),
+            ("https://example.org/?", "https://example.org"),
+            (
+                "https://example.org/?%55TM_id=x&fBcLiD=y&GCLID=z&Ref=1",
+                "https://example.org",
+            ),
+            (
+                "https://example.org/?q=Rust%20URL&q=%2B&referrer=x&flag#top",
+                "https://example.org/?q=rust+url&q=%2b&referrer=x&flag=",
+            ),
+            ("  Invalid URL/  ", "invalid url/"),
+        ] {
+            assert_eq!(canonical_url_key(raw), expected, "{raw}");
         }
     }
 

@@ -47,10 +47,13 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss similar "https://example.org/article" --json
    lss research "your topic" --json
    ```
-2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,bluesky,bsky,github,loc,wikileaks,archive,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
+2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `video`, `assets`, `broll`, `images`, `sfx`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,bluesky,bsky,github,loc,wikileaks,archive,archive_video,archive_audio,wikimedia,wikimedia_video,wikimedia_audio,openverse,openverse_audio,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query site:arxiv.org" --sources gems --hidden-gems --highlights --json
    lss search "local llm quantization" --sources social --json
+   lss search "cathedral sunlight" --sources assets --json
+   lss search "apollo launch" --sources broll --json
+   lss search "ocean surf" --sources sfx --json
    lss search "anker usb-c cable" --sources amazon --json
    lss source add mylib --url "https://catalog.example.org/search?q={query}" --preset books
    lss source test mylib --query "linear algebra" --json
@@ -81,6 +84,16 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    ```
 5. **Video, livestreams, transcripts, and audio (`yt-dlp` + Rumble/Twitch/Odysee/Podcasts)**:
    ```bash
+   # Local edit points from filenames and sidecars. MCP media_find takes queryOrUrl and paths.
+   # Match a still. Use frame on the first video stream. Check warnings for partial coverage.
+   # Optional local d1 sampling. Times locate samples. Check warnings and d1_probability.
+   lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json
+   lss media find --like excerpt.wav take.wav other.flac --json
+   lss media find --like still.png shot.mov other.jpg --json
+   # Continue a truncated search. Video advances 1800 frames, audio 55000 ms with 5 seconds of overlap.
+   lss media find --like still.png shot.mov --start-frame 1800 --json
+   lss media find --like excerpt.wav take.wav --start-ms 55000 --json
+   lss media find "ocean spray" surf.jpg take.mov sound.wav --json
    lss media search "topic" --platform ytsearch --limit 5 --json
    lss media search "topic" --platform rumble --limit 5 --json
    lss media info "https://www.youtube.com/watch?v=..." --json

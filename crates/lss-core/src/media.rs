@@ -1,3 +1,5 @@
+pub mod local;
+
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -12,7 +14,9 @@ use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
 use crate::search::web::search_ddg;
 use crate::security::{UNTRUSTED_DATA_NOTICE, safe_child_path, sanitize_external_text};
-use crate::types::{MediaChapter, MediaItem, MediaStream, MediaTranscript, SearchHit};
+use crate::types::{
+    MediaChapter, MediaItem, MediaStream, MediaTranscript, SearchHit, TranscriptCue,
+};
 
 /// Search video/audio platforms via `yt-dlp` (YouTube, SoundCloud, Rumble, Odysee, Vimeo, etc.).
 pub async fn search_media(query: &str, limit: usize, cfg: &MediaConfig) -> Result<Vec<MediaItem>> {
@@ -78,7 +82,8 @@ pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) ->
         args.push("--proxy".to_string());
         args.push(p.to_string());
     }
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
@@ -94,13 +99,25 @@ pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) ->
     })
 }
 
-/// Extract clean, deduplicated text transcript from manual or auto-generated subtitles via `yt-dlp`.
+/// Extract clean, deduplicated text transcript and timestamped cues from subtitles via `yt-dlp`.
 pub async fn fetch_transcript(
     url: &str,
     lang: &str,
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<MediaTranscript> {
+    fetch_transcript_with_query(url, lang, None, proxy, cfg).await
+}
+
+/// Extract clean transcript plus timestamped cues, applying an optional cue query before the cue cap.
+pub async fn fetch_transcript_with_query(
+    url: &str,
+    lang: &str,
+    query: Option<&str>,
+    proxy: Option<&str>,
+    cfg: &MediaConfig,
+) -> Result<MediaTranscript> {
+    validate_media_url(url)?;
     let started = Instant::now();
     let sub_lang = if lang.trim().is_empty() {
         "en"
@@ -137,7 +154,8 @@ pub async fn fetch_transcript(
         args.push("--proxy".to_string());
         args.push(p.to_string());
     }
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let run_res = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(45)).await;
@@ -171,6 +189,7 @@ pub async fn fetch_transcript(
 
     let cleaned = parse_vtt_to_clean_text(&raw_vtt);
     let line_count = cleaned.lines().count();
+    let cues = parse_vtt_cues_matching(&raw_vtt, query);
 
     Ok(MediaTranscript {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
@@ -178,8 +197,158 @@ pub async fn fetch_transcript(
         language: sub_lang.to_string(),
         text: sanitize_external_text(&cleaned, 64_000),
         line_count,
+        cues,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+const MAX_TRANSCRIPT_CUES: usize = 2_000;
+
+/// Parse WebVTT / SRT subtitles into deduplicated, sanitized timestamped cues (ms edit points),
+/// capped at `MAX_TRANSCRIPT_CUES`.
+pub fn parse_vtt_cues(raw: &str) -> Vec<TranscriptCue> {
+    parse_vtt_cues_matching(raw, None)
+}
+
+/// Parse WebVTT / SRT subtitles, optionally filtering cues by query BEFORE applying the cue cap.
+pub fn parse_vtt_cues_matching(raw: &str, query: Option<&str>) -> Vec<TranscriptCue> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut all: Vec<TranscriptCue> = Vec::new();
+    for block in normalized.split("\n\n") {
+        let Some((start_ms, end_ms, body)) = local::cue(block) else {
+            continue;
+        };
+        let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let text = sanitize_external_text(&collapsed, 512);
+        if text.is_empty() {
+            continue;
+        }
+        if all.last().is_some_and(|prev| prev.text == text) {
+            continue;
+        }
+        all.push(TranscriptCue {
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    let mut matched = match query {
+        Some(q) => filter_transcript_cues(&all, q),
+        None => all,
+    };
+    matched.truncate(MAX_TRANSCRIPT_CUES);
+    matched
+}
+
+/// Filter timestamped transcript cues by whole-word Unicode case-folded token match.
+pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<TranscriptCue> {
+    let query_tokens: Vec<String> = local::words(query).map(str::to_lowercase).collect();
+    if query_tokens.is_empty() {
+        return cues.to_vec();
+    }
+    cues.iter()
+        .filter(|cue| {
+            let cue_tokens: Vec<String> = local::words(&cue.text).map(str::to_lowercase).collect();
+            query_tokens.iter().all(|qt| cue_tokens.contains(qt))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Reject empty or option-like media URLs before touching disk or transport.
+pub fn validate_media_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(LssError::InvalidUrl {
+            url: url.to_string(),
+            reason: "media URL must be non-empty and cannot start with '-'".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Resolve the output template for a full or clipped download so distinct clip windows never collide.
+pub fn resolve_download_template(
+    out_dir: &Path,
+    filename: Option<&str>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+) -> Result<String> {
+    if let Some(name) = filename {
+        Ok(safe_child_path(out_dir, name)?.display().to_string())
+    } else if let (Some(start), Some(end)) = (start_ms, end_ms) {
+        Ok(out_dir
+            .join(format!("%(id)s_{start}-{end}ms.%(ext)s"))
+            .display()
+            .to_string())
+    } else {
+        Ok(out_dir.join("%(id)s.%(ext)s").display().to_string())
+    }
+}
+
+/// Format an optional `[start_ms, end_ms)` clip window as a `yt-dlp --download-sections` argument.
+pub fn download_section_arg(start_ms: Option<u64>, end_ms: Option<u64>) -> Result<Option<String>> {
+    match (start_ms, end_ms) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(LssError::InvalidArgument {
+            field: "start_ms/end_ms".to_string(),
+            message: "both --start-ms and --end-ms are required for clipped downloads".to_string(),
+        }),
+        (Some(start), Some(end)) if end <= start => Err(LssError::InvalidArgument {
+            field: "end_ms".to_string(),
+            message: "end_ms must be greater than start_ms".to_string(),
+        }),
+        (Some(start), Some(end)) => Ok(Some(format!(
+            "*{}.{:03}-{}.{:03}",
+            start / 1000,
+            start % 1000,
+            end / 1000,
+            end % 1000
+        ))),
+    }
+}
+
+/// Build validated `yt-dlp` argv for downloading a full or clipped media asset.
+pub fn build_download_args(
+    url: &str,
+    output_template: &str,
+    audio_only: bool,
+    proxy: Option<&str>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+) -> Result<Vec<String>> {
+    validate_media_url(url)?;
+    let section = download_section_arg(start_ms, end_ms)?;
+    let mut args = vec![
+        "--no-warnings".to_string(),
+        "--no-playlist".to_string(),
+        "--print".to_string(),
+        "after_move:filepath".to_string(),
+        "-o".to_string(),
+        output_template.to_string(),
+    ];
+    if let Some(p) = proxy {
+        args.push("--proxy".to_string());
+        args.push(p.to_string());
+    }
+    if audio_only {
+        args.extend([
+            "-x".to_string(),
+            "--audio-format".to_string(),
+            "wav".to_string(),
+        ]);
+    }
+    if let Some(sec) = section {
+        args.push("--download-sections".to_string());
+        args.push(sec);
+        args.push("--force-keyframes-at-cuts".to_string());
+    }
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
+    Ok(args)
 }
 
 /// Convert WebVTT / SRT subtitle cues into clean deduplicated spoken lines.
@@ -229,39 +398,31 @@ pub async fn download_media_with_proxy(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<PathBuf> {
+    download_media_clipped(url, out_dir, filename, audio_only, proxy, None, None, cfg).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_media_clipped(
+    url: &str,
+    out_dir: &Path,
+    filename: Option<&str>,
+    audio_only: bool,
+    proxy: Option<&str>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    cfg: &MediaConfig,
+) -> Result<PathBuf> {
+    // Validate URL and clip bounds before touching the filesystem or invoking yt-dlp.
+    validate_media_url(url)?;
+    download_section_arg(start_ms, end_ms)?;
+    let output_template = resolve_download_template(out_dir, filename, start_ms, end_ms)?;
+    let args = build_download_args(url, &output_template, audio_only, proxy, start_ms, end_ms)?;
     tokio::fs::create_dir_all(out_dir)
         .await
         .map_err(|e| LssError::Io {
             path: out_dir.display().to_string(),
             message: e.to_string(),
         })?;
-
-    let output_template = if let Some(name) = filename {
-        safe_child_path(out_dir, name)?.display().to_string()
-    } else {
-        out_dir.join("%(id)s.%(ext)s").display().to_string()
-    };
-
-    let mut args = vec![
-        "--no-warnings".to_string(),
-        "--no-playlist".to_string(),
-        "--print".to_string(),
-        "after_move:filepath".to_string(),
-        "-o".to_string(),
-        output_template,
-    ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
-    if audio_only {
-        args.extend([
-            "-x".to_string(),
-            "--audio-format".to_string(),
-            "wav".to_string(),
-        ]);
-    }
-    args.push(url.to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(120)).await?;
@@ -893,5 +1054,150 @@ mod tests {
     fn cleans_and_deduplicates_vtt_captions() {
         let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:03.000\n<c>Hello</c> world\n\n00:00:03.000 --> 00:00:05.000\nHello world\n\n00:00:05.000 --> 00:00:07.000\nRust is fast.\n";
         assert_eq!(parse_vtt_to_clean_text(vtt), "Hello world\nRust is fast.");
+    }
+
+    #[test]
+    fn parses_timestamped_vtt_and_srt_cues_with_dedup_and_filtering() {
+        let srt = "1\r\n00:00:01,250 --> 00:00:03,500\r\n<b>Seek first</b> the kingdom\r\n\r\n2\r\n00:00:03,500 --> 00:00:05,000\r\nSeek first the kingdom\r\n\r\n3\r\n00:01:02,000 --> 00:01:05,750\r\nÜber alle Dinge said again\r\n";
+        let cues = parse_vtt_cues(srt);
+        assert_eq!(
+            cues,
+            vec![
+                TranscriptCue {
+                    start_ms: 1_250,
+                    end_ms: 3_500,
+                    text: "Seek first the kingdom".to_string(),
+                },
+                TranscriptCue {
+                    start_ms: 62_000,
+                    end_ms: 65_750,
+                    text: "Über alle Dinge said again".to_string(),
+                },
+            ]
+        );
+        let hits = filter_transcript_cues(&cues, "kingdom seek");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].start_ms, 1_250);
+        // Whole-word matching: short tokens must not match substrings inside longer words.
+        assert!(filter_transcript_cues(&cues, "king").is_empty());
+        assert!(filter_transcript_cues(&cues, "AI").is_empty());
+        // Unicode case folding matches non-ASCII terms.
+        let unicode_hits = filter_transcript_cues(&cues, "über");
+        assert_eq!(unicode_hits.len(), 1);
+        assert_eq!(unicode_hits[0].start_ms, 62_000);
+        assert_eq!(filter_transcript_cues(&cues, "   ").len(), 2);
+
+        // WebVTT with headers, cue settings, and inline timestamp/class tags.
+        let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:03.250 align:start position:0%\n<00:00:01.200><c>Hello</c> world\n\n00:00:04.000 --> 00:00:06.000\nSecond cue\n";
+        let vtt_cues = parse_vtt_cues(vtt);
+        assert_eq!(vtt_cues.len(), 2);
+        assert_eq!(vtt_cues[0].text, "Hello world");
+        assert_eq!((vtt_cues[0].start_ms, vtt_cues[0].end_ms), (1_000, 3_250));
+    }
+
+    #[test]
+    fn filters_long_transcripts_before_enforcing_cue_cap() {
+        let mut vtt = String::from("WEBVTT\n\n");
+        for i in 0..2_005u64 {
+            let start = i * 2;
+            let end = start + 1;
+            let h = start / 3600;
+            let m = (start % 3600) / 60;
+            let s = start % 60;
+            let eh = end / 3600;
+            let em = (end % 3600) / 60;
+            let es = end % 60;
+            let line = if i == 2_004 {
+                "final golden needle".to_string()
+            } else {
+                format!("filler cue number {i}")
+            };
+            vtt.push_str(&format!(
+                "{h:02}:{m:02}:{s:02}.000 --> {eh:02}:{em:02}:{es:02}.000\n{line}\n\n"
+            ));
+        }
+        assert_eq!(parse_vtt_cues(&vtt).len(), MAX_TRANSCRIPT_CUES);
+        let late_hits = parse_vtt_cues_matching(&vtt, Some("golden needle"));
+        assert_eq!(late_hits.len(), 1);
+        assert_eq!(late_hits[0].text, "final golden needle");
+    }
+
+    #[test]
+    fn validates_and_formats_clipped_download_args() {
+        assert_eq!(download_section_arg(None, None).unwrap(), None);
+        assert_eq!(
+            download_section_arg(Some(1_250), Some(65_005)).unwrap(),
+            Some("*1.250-65.005".to_string())
+        );
+        assert!(download_section_arg(Some(1_000), None).is_err());
+        assert!(download_section_arg(None, Some(2_000)).is_err());
+        assert!(download_section_arg(Some(2_000), Some(2_000)).is_err());
+        assert!(download_section_arg(Some(3_000), Some(1_000)).is_err());
+
+        // Distinct default templates prevent yt-dlp from skipping a second clip window on the same video ID.
+        let out_dir = Path::new("/tmp/clips");
+        let full_tmpl = resolve_download_template(out_dir, None, None, None).unwrap();
+        let clip1_tmpl =
+            resolve_download_template(out_dir, None, Some(5_000), Some(15_000)).unwrap();
+        let clip2_tmpl =
+            resolve_download_template(out_dir, None, Some(60_000), Some(70_000)).unwrap();
+        assert_ne!(full_tmpl, clip1_tmpl);
+        assert_ne!(clip1_tmpl, clip2_tmpl);
+        assert!(clip1_tmpl.ends_with("%(id)s_5000-15000ms.%(ext)s"));
+
+        // Unclipped downloads omit --download-sections and --force-keyframes-at-cuts.
+        let unclipped = build_download_args(
+            "https://example.com/watch?v=1",
+            &full_tmpl,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!unclipped.contains(&"--download-sections".to_string()));
+        assert!(!unclipped.contains(&"--force-keyframes-at-cuts".to_string()));
+
+        let args = build_download_args(
+            "https://example.com/watch?v=1",
+            &clip1_tmpl,
+            true,
+            None,
+            Some(5_000),
+            Some(12_500),
+        )
+        .unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--download-sections", "*5.000-12.500"])
+        );
+        assert!(args.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--", "https://example.com/watch?v=1"])
+        );
+
+        assert!(build_download_args("--exec=id", &full_tmpl, false, None, None, None).is_err());
+        assert!(build_download_args("  --exec=id", &full_tmpl, false, None, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_url_fails_before_creating_out_dir() {
+        let missing =
+            std::env::temp_dir().join(format!("lss-invalid-url-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let cfg = MediaConfig::default();
+        let err =
+            download_media_clipped("--exec=id", &missing, None, false, None, None, None, &cfg)
+                .await
+                .unwrap_err();
+        assert_eq!(err.code(), "invalid_url");
+        assert!(!missing.exists());
+
+        let tr_err =
+            fetch_transcript_with_query("--batch-file=/etc/passwd", "en", Some("-20%"), None, &cfg)
+                .await
+                .unwrap_err();
+        assert_eq!(tr_err.code(), "invalid_url");
     }
 }

@@ -1072,3 +1072,352 @@ async fn x_public_embed_thread_cycle_safe_article_and_raw_html_work_end_to_end()
     );
     assert!(raw_scraped.markdown.contains("Preserved verbatim."));
 }
+
+#[tokio::test]
+async fn scrape_batch_keeps_source_slots_while_other_pages_finish_first() {
+    use lss_core::crawl::scrape_batch;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    // The last request can only start after the middle request fails. The
+    // first must not block that free slot, or inherit the failed URL's error.
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let app = Router::new()
+        .route(
+            "/slow",
+            get(move || async move {
+                gate.notified().await;
+                "Evidence from the first page"
+            }),
+        )
+        .route(
+            "/last",
+            get(move || async move {
+                release.notify_one();
+                "Evidence from the last page"
+            }),
+        );
+    let addr = start_test_server(app).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    let urls = [
+        format!("http://{addr}/slow"),
+        "invalid-url".to_string(),
+        format!("http://{addr}/last"),
+    ];
+    let opts = ScrapeOptions {
+        fallback_archive: false,
+        ..Default::default()
+    };
+    let pages = timeout(
+        Duration::from_secs(5),
+        scrape_batch(&urls, 2, &cfg, None, &opts),
+    )
+    .await
+    .expect("the last request must start while the first is waiting");
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages[0].as_ref().unwrap().markdown,
+        "Evidence from the first page"
+    );
+    assert!(pages[1].as_ref().unwrap_err().contains(&urls[1]));
+    assert_eq!(
+        pages[2].as_ref().unwrap().markdown,
+        "Evidence from the last page"
+    );
+}
+
+#[tokio::test]
+async fn search_highlights_stay_with_their_hit_when_another_url_fails() {
+    use lss_core::search::{SearchOptions, meta_search};
+
+    let passage = "The survey measured snowpack at the northern end of the valley in March.";
+    let pages =
+        start_test_server(Router::new().route("/survey", get(move || async move { passage })))
+            .await;
+    let url = format!("http://{pages}/survey");
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(move || async move {
+            Json(json!({"results": [
+                {"title": "Snowpack", "url": url},
+                {"title": "Broken link", "url": "invalid-url"}
+            ]}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = SearchOptions {
+        sources: vec!["searxng".into()],
+        with_highlights: true,
+        no_cache: true,
+        ..Default::default()
+    };
+    let result = meta_search("snowpack", &cfg, None, &opts).await.unwrap();
+    assert_eq!(result.hits.len(), 2);
+    assert_eq!(result.hits[0].title, "Snowpack");
+    assert_eq!(
+        result.hits[0].meta.get("highlights"),
+        Some(&json!([passage]))
+    );
+    assert!(!result.hits[1].meta.contains_key("highlights"));
+}
+
+#[tokio::test]
+async fn answer_excludes_unrelated_passages_and_keeps_source_ids() {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(|| async {
+            Json(json!({"results": [
+                {"title": "Travel", "url": "invalid-bus", "content": "Pick up a bus schedule at the front desk in the visitor center."},
+                {"title": "West", "url": "invalid-west", "content": "The station measured snowpack at the western end of the trail in April."},
+                {"title": "Events", "url": "invalid-events", "content": "Try our weekly updates on the latest programming events."},
+                {"title": "East", "url": "invalid-east", "content": "Snowpack survey. Snowpack depth and snowpack trends."}
+            ]}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        ..Default::default()
+    };
+    let answer = answer_query("snowpack", &cfg, None, &opts).await.unwrap();
+    let sources: Vec<_> = answer
+        .citations
+        .iter()
+        .map(|c| (c.citation_id, c.url.as_str()))
+        .collect();
+    assert_eq!(sources, [(1, "invalid-east"), (2, "invalid-west")]);
+    assert!(answer.citations[0].bm25_score > answer.citations[1].bm25_score);
+    assert!(!answer.summary_markdown.contains("bus schedule"));
+    let none = answer_query("glacier", &cfg, None, &opts).await.unwrap();
+    assert!(none.citations.is_empty());
+    assert!(none.summary_markdown.contains("No verifiable evidence"));
+}
+
+#[test]
+fn highlights_require_an_actual_term_match() {
+    use lss_core::answer::extract_bm25_highlights;
+    let rain = "This page tracks daily measurements for rain in the northern suburbs.";
+    let lab = "The lab uses AI to index a collection of reports on local weather.";
+    let weather = "The archive includes an index of the historical reports for 東京 stations.";
+    let text = format!("{rain}\n\n{lab}\n\n{weather}");
+    for (query, expected) in [("AI", lab), ("東京", weather), ("rain", rain)] {
+        assert_eq!(extract_bm25_highlights(query, &text, 5), [expected]);
+    }
+    let bus = "The bus schedule is available at the visitor center every morning.";
+    let articles = format!("{bus}\n\n{lab}");
+    assert_eq!(extract_bm25_highlights("What is AI?", &articles, 5), [lab]);
+    for query in ["", "   ", "the", "snowpack"] {
+        assert!(extract_bm25_highlights(query, &text, 5).is_empty());
+    }
+    let local = "東京都の今日の天気は晴れで、午後から雨が降る予報です。";
+    let remote = "大阪の今日の天気は晴れで、午後から雨が降る予報です。";
+    let news = format!("{remote}\n\n{local}");
+    assert_eq!(extract_bm25_highlights("東京", &news, 5), [local]);
+}
+
+#[test]
+fn short_queries_keep_the_distinguishing_characters() {
+    use lss_core::answer::extract_bm25_highlights;
+    for (query, positive, negative) in [
+        (
+            "IT",
+            "The IT department manages all corporate network infrastructure.",
+            "They moved it to the visitor center early this morning.",
+        ),
+        (
+            "ไทย",
+            "ประเทศไทยมีสถานที่ท่องเที่ยวสวยงามมากมาย",
+            "The visitor center is open this evening until seven.",
+        ),
+        (
+            "What's AI?",
+            "The lab uses AI to index local weather reports.",
+            "The visitor's bus schedule includes several departures.",
+        ),
+        (
+            "C++",
+            "The C++ compiler supports modern language features.",
+            "The C# compiler supports modern language features.",
+        ),
+    ] {
+        let text = format!("{negative}\n\n{positive}");
+        assert_eq!(
+            extract_bm25_highlights(query, &text, 5),
+            [positive],
+            "{query}"
+        );
+    }
+}
+
+async fn cited_documents(query: &str, docs: &[&'static str]) -> Vec<(usize, String)> {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    let mut app = Router::new();
+    for (i, &text) in docs.iter().enumerate() {
+        app = app.route(&format!("/{i}"), get(move || async move { text }));
+    }
+    let pages = start_test_server(app).await;
+    let count = docs.len();
+    let source = start_test_server(Router::new().route(
+        "/search",
+        get(move || async move {
+            let results: Vec<_> = (0..count)
+                .map(|i| json!({"title": "Survey", "url": format!("http://{pages}/{i}")}))
+                .collect();
+            Json(json!({"results": results}))
+        }),
+    ))
+    .await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        max_sources: count,
+        // Separate cache entries across runs with different loopback servers.
+        exclude_domains: vec![format!("{}.invalid", pages.port())],
+        ..Default::default()
+    };
+    let answer = answer_query(query, &cfg, None, &opts).await.unwrap();
+    assert_eq!(answer.pages_fetched, count);
+    let mut cited = Vec::new();
+    for (i, c) in answer.citations.into_iter().enumerate() {
+        assert_eq!(c.citation_id, i + 1);
+        let index = c
+            .url
+            .strip_prefix(&format!("http://{pages}/"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        cited.push((index, c.passage));
+    }
+    cited.sort();
+    cited
+}
+
+#[tokio::test]
+async fn evidence_keeps_distinct_reports_with_the_same_lead() {
+    let north = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +3.2 cm.";
+    let south = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: -3.2 cm.";
+    let west = "The snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +32 cm.";
+    let copy = "The  snowpack in the Pacific Northwest in March was measured by the local survey team using the same methods as last winter. Change: +3.2 cm.";
+    let cited = cited_documents("snowpack", &[north, south, west, copy]).await;
+    assert_eq!(
+        cited,
+        [(0, north.into()), (1, south.into()), (2, west.into())]
+    );
+}
+
+#[tokio::test]
+async fn evidence_keeps_distinct_japanese_reports() {
+    let north =
+        "北海道では積雪が続いています。昨日から多くの雪が降り積もり雪かきが必要な状況です。";
+    let south = "東京では今年の積雪は例年を大きく下回っています。暖かい日が続いています。";
+    let cited = cited_documents("積雪", &[north, south, north]).await;
+    assert_eq!(cited, [(0, north.into()), (1, south.into())]);
+}
+
+#[tokio::test]
+async fn evidence_includes_short_measurements_only_as_a_fallback() {
+    use lss_core::answer::extract_bm25_highlights;
+    let north = "Snowpack is 32 cm.";
+    let south = "Snowpack is 48 cm.";
+    let mixed = "Snowpack is 12 cm.\n\nThe valley snowpack remained level through May with only slight changes.";
+    let long = mixed.split_once("\n\n").unwrap().1;
+    let cited = cited_documents("snowpack", &[north, south, mixed, "Rain is 42 mm."]).await;
+    assert_eq!(
+        cited,
+        [(0, north.into()), (1, south.into()), (2, long.into())]
+    );
+    assert_eq!(extract_bm25_highlights("snowpack", north, 5), [north]);
+    assert_eq!(
+        extract_bm25_highlights("snowpack", "Snowpack is 32cm.", 5),
+        ["Snowpack is 32cm."]
+    );
+    let many = "Snowpack is 18 cm.\n\n".repeat(59);
+    assert_eq!(
+        extract_bm25_highlights("snowpack", &format!("{many}{long}"), 5),
+        [long]
+    );
+    let limit = format!("{many}Rain is 32 mm.\n\nRain is 48 mm.");
+    assert_eq!(
+        extract_bm25_highlights("rain", &limit, 5),
+        ["Rain is 32 mm."]
+    );
+    for label in [
+        "Snowpack",
+        "# Snowpack 32 cm.",
+        "Snowpack 2 of 10",
+        "[Snowpack](./32cm)",
+        "https://snowpack.test/32",
+        "Snowpack 32",
+    ] {
+        assert!(
+            extract_bm25_highlights("snowpack", label, 5).is_empty(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_distinguishes_readings_from_labels_and_links() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack is 32 cm today.",
+        "Snowpack survey measured wind at 12 m/s.",
+        "Snowpack 2B",
+        "Snowpack 1st",
+        "mailto:snowpack@station2.org",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(cited, [(0, docs[0].into()), (1, docs[1].into())]);
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 2),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evidence_reads_measurements_after_labels_and_skips_navigation() {
+    use lss_core::answer::extract_bm25_highlights;
+    let docs = [
+        "Snowpack:32 cm.",
+        "Station 2: Snowpack is 32 cm.",
+        "Snowpack is 32-48 cm.",
+        "Snowpack 2 OF 10",
+        "Snowpack 32 cm\n==============",
+        "Snowpack 32 cm\n--------------",
+        "Snowpack 2 Of 10",
+        "Snowpack 2 of 10",
+    ];
+    let cited = cited_documents("snowpack", &docs).await;
+    assert_eq!(
+        cited,
+        [
+            (0, docs[0].into()),
+            (1, docs[1].into()),
+            (2, docs[2].into())
+        ]
+    );
+    for (i, text) in docs.iter().enumerate() {
+        assert_eq!(
+            extract_bm25_highlights("snowpack", text, 5).len(),
+            usize::from(i < 3),
+            "{text}"
+        );
+    }
+}

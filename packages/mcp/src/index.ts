@@ -13,6 +13,7 @@ export type {
   IngestResult,
   MapResponse,
   MediaItem,
+  LocalMediaResult,
   MediaTranscript,
   ProductMetadata,
   RedditComment,

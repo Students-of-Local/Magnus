@@ -161,15 +161,14 @@ pub async fn answer_query(
     }
 
     // Score every candidate passage against the query with Okapi BM25.
-    let q_terms = tokenize_terms(query);
     let scored_indices = rank_passages_bm25(
-        &q_terms,
+        query,
         &pool.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
     );
 
     let mut citations = Vec::new();
     let mut per_url_count: HashMap<String, usize> = HashMap::new();
-    let mut seen_fingerprints: HashSet<String> = HashSet::new();
+    let mut seen_passages = HashSet::new();
 
     for (idx, score) in scored_indices {
         if citations.len() >= opts.max_passages.clamp(1, 16) {
@@ -180,14 +179,11 @@ pub async fn answer_query(
         if *count >= 2 {
             continue;
         }
-        let fp: String = cand
-            .text
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(80)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !seen_fingerprints.insert(fp) {
+        // Compare what the reader can see. A shared introduction, a changed
+        // decimal point or a different script can carry a different finding.
+        let passage = sanitize_external_text(&cand.text, 700);
+        let key = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+        if key.is_empty() || !seen_passages.insert(key) {
             continue;
         }
 
@@ -208,7 +204,7 @@ pub async fn answer_query(
             url: cand.url.clone(),
             source: cand.source.clone(),
             bm25_score: (score * 1000.0).round() / 1000.0,
-            passage: sanitize_external_text(&cand.text, 700),
+            passage,
             injection_warnings: warnings,
         });
     }
@@ -378,8 +374,7 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
         return Vec::new();
     }
     let refs: Vec<&str> = passages.iter().map(String::as_str).collect();
-    let q_terms = tokenize_terms(query);
-    let ranked = rank_passages_bm25(&q_terms, &refs);
+    let ranked = rank_passages_bm25(query, &refs);
     ranked
         .into_iter()
         .take(max_highlights.clamp(1, 5))
@@ -387,7 +382,53 @@ pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usiz
         .collect()
 }
 
+// Short readings can be the whole report. Require a subject before the
+// number and a unit or explanatory text after it. Skip markup and links.
+fn is_short_reading(text: &str) -> bool {
+    if !text.starts_with(char::is_alphabetic)
+        || text.contains(['[', ']', '<', '>', '#', '@'])
+        || text.split_whitespace().any(|word| {
+            // A label and value like "Depth:32" also parse as a URL.
+            word.to_ascii_lowercase().starts_with("www.")
+                || Url::parse(word).is_ok_and(|url| {
+                    !url.path().is_empty()
+                        && (url.has_host()
+                            || !url.path().starts_with(char::is_numeric)
+                            || matches!(url.scheme(), "tel" | "sms" | "mailto"))
+                })
+        })
+    {
+        return false;
+    }
+    // A station number can come before a measurement. In a range the
+    // second endpoint carries the unit, just like a standalone reading.
+    text.match_indices(char::is_numeric).any(|(i, _)| {
+        text[..i].ends_with(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '+' | '-'))
+            && has_reading_unit(&text[i..])
+    })
+}
+
+fn has_reading_unit(number_and_unit: &str) -> bool {
+    let suffix =
+        number_and_unit.trim_start_matches(|c: char| c.is_numeric() || matches!(c, '.' | ','));
+    let Some(unit) = suffix.split_whitespace().next() else {
+        return false;
+    };
+    // Unseparated suffixes can be ordinals or room numbers. Only accept
+    // familiar unit symbols in that position.
+    if !suffix.starts_with(char::is_whitespace) {
+        return matches!(
+            unit.trim_end_matches(['.', '。']),
+            "%" | "°C" | "°F" | "cm" | "mm" | "m" | "km" | "m/s" | "kg"
+        );
+    }
+    !unit.eq_ignore_ascii_case("of")
+        && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
+}
+
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
+    const LIMIT: usize = 60;
+    let mut readings = Vec::new();
     let mut out = Vec::new();
     for block in markdown.split("\n\n") {
         let cleaned = block
@@ -397,6 +438,14 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ");
         if cleaned.len() < 45 {
+            // Check the original lines before a Setext heading flattens to prose.
+            let heading = block.lines().skip(1).map(str::trim).any(|line| {
+                !line.is_empty()
+                    && (line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
+            });
+            if out.is_empty() && readings.len() < LIMIT && !heading && is_short_reading(&cleaned) {
+                readings.push(cleaned);
+            }
             continue;
         }
         if cleaned.len() <= 550 {
@@ -416,18 +465,43 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 out.push(cur.trim().to_string());
             }
         }
-        if out.len() >= 60 {
+        if out.len() >= LIMIT {
             break;
         }
     }
-    out
+    if out.is_empty() { readings } else { out }
 }
 
-fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)> {
+fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     if docs.is_empty() {
         return Vec::new();
     }
-    let tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize_terms(d)).collect();
+    // Keep normal ranking unchanged. A query like "AI" or "東京" otherwise loses
+    // every term, so match whole words on both sides before declining to cite.
+    let mut query_terms = tokenize_terms(query);
+    let tokenize = if query_terms.is_empty() {
+        query_terms = short_query_terms(query);
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+        short_query_terms
+    } else {
+        tokenize_terms
+    };
+    let mut tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
+    // These scripts need not have spaces between words. Compare the original
+    // passage so a combining mark does not split the match.
+    for q in &query_terms {
+        if q.chars()
+            .any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+        {
+            for (terms, doc) in tokenized.iter_mut().zip(docs) {
+                if !terms.contains(q) && doc.contains(q) {
+                    terms.push(q.clone());
+                }
+            }
+        }
+    }
     let n = docs.len() as f64;
     let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
 
@@ -451,7 +525,7 @@ fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)
                 *tf_map.entry(t.as_str()).or_insert(0) += 1;
             }
             let mut score = 0.0;
-            for qt in query_terms {
+            for qt in &query_terms {
                 let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
                 if tf > 0.0 {
                     let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
@@ -463,6 +537,7 @@ fn rank_passages_bm25(query_terms: &[String], docs: &[&str]) -> Vec<(usize, f64)
             }
             (idx, score)
         })
+        .filter(|(_, score)| *score > 0.0)
         .collect();
 
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -487,6 +562,32 @@ fn build_similarity_query(title: &str, markdown: &str) -> String {
         .map(|(w, _)| w)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn short_query_terms(text: &str) -> Vec<String> {
+    const COMMON: &[&str] = &[
+        "a", "i", "is", "an", "as", "at", "be", "by", "do", "he", "if", "in", "it", "of", "on",
+        "or", "to", "we",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+        .filter_map(|term| {
+            // Keep language names distinct, but drop apostrophe fragments and
+            // common pronouns. Uppercase IT and US can be the entire query.
+            let lower = term.to_lowercase();
+            if !term.chars().any(char::is_alphanumeric)
+                || (term.len() == 1 && term.as_bytes()[0].is_ascii_lowercase())
+                || is_stopword(&lower)
+                || (COMMON.contains(&lower.as_str()) && !term.chars().all(char::is_uppercase))
+            {
+                return None;
+            }
+            Some(if COMMON.contains(&lower.as_str()) {
+                term.to_owned()
+            } else {
+                lower
+            })
+        })
+        .collect()
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {

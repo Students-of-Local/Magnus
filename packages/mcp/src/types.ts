@@ -204,12 +204,37 @@ export interface RedditThreadResponse {
   notes?: string[];
 }
 
+export interface LocalMediaResult {
+  warnings: string[];
+  safety_notice: string;
+  untrusted_source: true;
+  items: Array<{
+    path: string;
+    kind: "image" | "video" | "audio";
+    source: string;
+    evidence: string;
+    start_ms?: number;
+    end_ms?: number;
+    similarity?: number;
+    d1_probability?: number;
+    frame?: number;
+    pts_us?: number;
+  }>;
+}
+
+export interface TranscriptCue {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
 export interface MediaTranscript {
   safety_notice: string;
   url: string;
   language: string;
   text: string;
   line_count: number;
+  cues?: TranscriptCue[];
   elapsed_ms: number;
 }
 

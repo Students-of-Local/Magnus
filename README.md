@@ -84,9 +84,9 @@ lss search "linear algebra" --sources mylib --json
 lss research "LFM3 d1-Omni-2B architecture" --crawl-top 4 --json
 ```
 
-Supported sources (29 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia`, `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg`, `librivox`, `openlibrary`, `doab`, `catalog` (`LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+Supported sources (36 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `archive_video` (Internet Archive movies/B-roll), `archive_audio` (Internet Archive audio/speeches), `wikimedia` / `wikimedia_video` / `wikimedia_audio` (Wikimedia Commons CC0/CC-BY/PD media with license + creator metadata), `openverse` / `openverse_audio` (zero-key Creative Commons images & audio), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
 
-Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `video`, `gems`, `commerce`, and `all`.
+Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
 ### 2. Zero-ban social and forum engine (X, Reddit, Bluesky)
 
@@ -142,6 +142,70 @@ lss decide --image photo.jpg --noul match="Does this image match the queried pro
 lss decide --file clip.mp4 --noul relevant="Does this video show the reported incident?"
 lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 ```
+
+### Find an edit in local media
+
+```bash
+lss media find "ocean spray" surf.jpg take.mov sound.wav --json
+```
+
+Pass the same terms as `queryOrUrl` and files as `paths` to MCP `media_find` (local mode), or call
+`client.mediaFind(query, paths, limit)`. Paths always stay local. Supply 1 to 64 regular files,
+up to 512 query bytes and a limit of 1 to 25 (default 8). All words must match in one filename
+stem, photo caption (`surf.jpg.txt`) or cue. The first 1,024 characters of each are searched.
+For audio and video, append `.vtt` or `.srt` to the filename or use `take.vtt` or `take.srt`
+if the stem is unique among inputs. Use UTF-8 sidecars up to 512 KiB. Links are skipped.
+
+Timed hits come first, then whole assets, in input order. Use `path` with inclusive `start_ms`
+and exclusive `end_ms` in the editor. These are caption times from `source`. Check `evidence`
+before cutting. Whole assets omit times. Search writes no files.
+
+To locate a close copy of a still, run `lss media find --like still.png shot.mov other.jpg --json`.
+MCP takes `like: true` with the reference path in `queryOrUrl`. This requires ffmpeg with
+`fd` input and `-stats_mux_pre`. It compares 16 by 16 RGB grids and returns the closest match
+per file when similarity (one minus normalized RMS error) reaches 0.94. Similar shots can tie.
+Search checks the first image or up to 1,800 frames of the first video stream within a shared
+12 seconds. Check `warnings` for incomplete coverage. Use zero-based `frame` on that stream
+for the cut. `pts_us` is its presentation time in microseconds relative to the file start.
+Run `python3 scripts/check-frames.py` after `./check.sh` for the decoded CLI and MCP fixture.
+
+Use `lss media find --like excerpt.wav take.wav other.flac --json` to locate an excerpt of
+0.25 to 5 seconds in audio files. Search compares the first 60 seconds of each first audio stream
+at 48 kHz stereo under the same 12 second budget. It correlates the whole excerpt at each offset
+and between adjacent samples. Scores of 0.95 or higher qualify. Positive gain changes can match.
+Repeated sounds may have multiple valid offsets. Speed changes, edits and compression can hide a match.
+Times are rounded to milliseconds from the first decoded sample. Run `python3 scripts/check-audio.py`
+to check CLI and MCP against the original samples.
+
+To continue past a limit, move the search window on the original file.
+
+```sh
+lss media find --like still.png shot.mov --start-frame 1800 --json
+lss media find --like excerpt.wav take.wav --start-ms 55000 --json
+```
+
+With MCP `media_find`, set `like: true` and supply either `startFrame` for video or
+`startMs` for audio. Both start at zero and accept integers through 2147483647.
+For video advance by 1,800 frames. For audio advance by 55,000 ms so an excerpt
+crossing a minute boundary fits entirely inside one window. Each result still uses
+the original file timeline. The decoder counts through earlier material without
+keeping it in memory. Very late windows can exceed the shared 12 second budget.
+A decode warning can also mean the start is past the end. Check the file duration
+before retrying. A partial search cannot rule out a match elsewhere.
+
+For optional content decisions use `lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json`
+or MCP `d1: true`. Point `LSS_LIQUID_URL` at a trusted local HTTP server on a numeric loopback
+address. Its `/v1/models` must list one d1-Omni-2B model with decisions output and the relevant
+image or audio input. Search sends the query and decoded JPEG or WAV samples only to that origin.
+Use the d1-Omni-2B name or its GGUF ID or filename (Q8_0, BF16 or F16). No keys, redirects
+or proxies are used. If scoring fails or skips files, text matches keep their slots.
+
+The first eight files share eight decisions and 15 seconds after the probe. Search takes up to
+three frames at the start, scene changes or two-second gaps, or up to three audio windows of
+at most two seconds each near the start. Video frame 1 stays local to the decoder, and
+single-frame videos are skipped. Scores of 0.70 or higher rank before text hits.
+Check `d1_probability` and `warnings`. Times locate samples and can miss the rest of an event.
+`python3 scripts/check-omni.py` uses a loopback test double after `./check.sh`.
 
 ### 5. Media, archives, privacy-first downloads, and SIMD threat scanner
 

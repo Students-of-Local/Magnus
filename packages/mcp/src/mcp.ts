@@ -20,14 +20,14 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "search",
-    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, ban-free Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, public X), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, ban-free Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, public X), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), open-licensed creative assets (Wikimedia Commons, Openverse, Internet Archive video/audio), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Search query string"),
       sources: z
         .array(z.string())
         .optional()
         .describe(
-          "Source list or presets: web, social, archives, books, papers, video, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Source list or presets: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -303,11 +303,16 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
 
   server.tool(
     "media_find",
-    "Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
+    "Find local photos and timed video or audio edits by name or caption with paths. Search, inspect (streams/chapters/subtitles), or extract clean transcripts from videos, livestreams, audio, and podcasts across 1,000+ platforms via yt-dlp plus direct Rumble, Twitch, Odysee, and podcast search.",
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
+      d1: z.boolean().optional().describe("Opt in to local d1-Omni decisions on sampled images and sound. Requires paths."),
+      startFrame: z.number().int().min(0).max(2147483647).optional().describe("First video frame, zero-based. Use with like and a still."),
+      startMs: z.number().int().min(0).max(2147483647).optional().describe("First audio millisecond. Use with like and an audio excerpt. Overlap windows by 5000 ms."),
+      like: z.boolean().optional().describe("Use queryOrUrl as a reference still for photos or video frames, or an excerpt for audio recordings."),
+      paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
       mode: z
-        .enum(["search", "info", "transcript"])
+        .enum(["local", "search", "info", "transcript"])
         .optional()
         .describe("'search' finds videos/audio; 'info' inspects streams/chapters/subtitles; 'transcript' extracts clean spoken text via yt-dlp subtitles"),
       platform: z
@@ -315,9 +320,20 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .optional()
         .describe("Search platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts"),
       lang: z.string().optional().describe("Subtitle language code for mode='transcript' (default 'en')"),
+      cueQuery: z.string().optional().describe("Optional phrase or keywords to filter timestamped cues when mode='transcript'"),
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
     },
     async (args) => {
+      const { startFrame, startMs } = args;
+      if (startFrame !== undefined || startMs !== undefined) {
+        if (!args.like || args.d1 || (startFrame !== undefined && startMs !== undefined))
+          throw new Error("Use one local offset with like");
+      }
+      if (args.paths || args.like || args.d1 || args.mode === "local") {
+        if (!args.paths || (args.mode && args.mode !== "local")) throw new Error("Local mode requires paths and no remote mode");
+        const result = await client.mediaFind(args.queryOrUrl, args.paths, args.limit, args.like, args.d1, { startFrame, startMs });
+        return { content: [{ type: "text", text: wrapUntrustedPayload("media_find", result) }] };
+      }
       if (args.mode === "info") {
         const info = await client.mediaInfo(args.queryOrUrl);
         return {
@@ -325,7 +341,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         };
       }
       if (args.mode === "transcript") {
-        const tr = await client.mediaTranscript(args.queryOrUrl, args.lang ?? "en");
+        const tr = await client.mediaTranscript(args.queryOrUrl, args.lang ?? "en", args.cueQuery);
         return {
           content: [{ type: "text", text: wrapUntrustedPayload(`media_transcript:${args.queryOrUrl}`, tr) }],
         };

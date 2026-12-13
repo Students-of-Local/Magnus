@@ -63,7 +63,7 @@ enum Commands {
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, social, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
@@ -520,6 +520,26 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Find local images, video and audio by name or caption. Return edit points in ms.
+    Find {
+        /// Match a reference still against photos or video frames, or an excerpt against audio.
+        #[arg(long)]
+        like: bool,
+        /// First video frame to compare (zero-based, with a still reference).
+        #[arg(long, requires = "like", conflicts_with = "start_ms")]
+        start_frame: Option<u32>,
+        /// First millisecond to compare (from the first decoded audio sample).
+        #[arg(long, requires = "like")]
+        start_ms: Option<u32>,
+        /// Ask a compatible local d1-Omni server to score decoded samples.
+        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
+        d1: bool,
+        query: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, short, default_value_t = 8)]
+        limit: usize,
+    },
     Search {
         query: String,
         /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
@@ -539,6 +559,9 @@ enum MediaAction {
         url: String,
         #[arg(long, default_value = "en")]
         lang: String,
+        /// Optional phrase or keywords to filter timestamped cues for clip edit points.
+        #[arg(long, allow_hyphen_values = true)]
+        query: Option<String>,
         #[arg(long)]
         proxy: bool,
     },
@@ -550,6 +573,12 @@ enum MediaAction {
         filename: Option<String>,
         #[arg(long)]
         audio_only: bool,
+        /// Optional clip start timestamp in milliseconds (requires --end-ms).
+        #[arg(long)]
+        start_ms: Option<u64>,
+        /// Optional clip end timestamp in milliseconds (requires --start-ms, must exceed --start-ms).
+        #[arg(long)]
+        end_ms: Option<u64>,
         #[arg(long)]
         proxy: bool,
     },
@@ -1334,6 +1363,42 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::Find {
+                like,
+                start_frame,
+                start_ms,
+                d1,
+                query,
+                paths,
+                limit,
+            } => {
+                let (items, warnings) = if d1 {
+                    media::local::rank(&query, &paths, limit, &cfg).await?
+                } else if like {
+                    let start = start_frame
+                        .map(media::local::Start::Frame)
+                        .or_else(|| start_ms.map(media::local::Start::Millisecond));
+                    media::local::similar_from(
+                        query.as_ref(),
+                        &paths,
+                        limit,
+                        &cfg.media.ffmpeg_bin,
+                        start,
+                    )
+                    .await?
+                } else {
+                    (media::local::find(&query, &paths, limit)?, vec![])
+                };
+                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                if cli.json {
+                    println!("{body}");
+                } else {
+                    println!(
+                        "{}",
+                        wrap_untrusted_content("media_find", &body.to_string())
+                    );
+                }
+            }
             MediaAction::Search {
                 query,
                 platform,
@@ -1441,7 +1506,13 @@ async fn run(cli: Cli) -> Result<()> {
                     .unwrap()
                 );
             }
-            MediaAction::Transcript { url, lang, proxy } => {
+            MediaAction::Transcript {
+                url,
+                lang,
+                query,
+                proxy,
+            } => {
+                media::validate_media_url(&url)?;
                 let transport = resolve_transport(
                     global_private,
                     global_tor,
@@ -1451,15 +1522,27 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(&proxies),
                 )
                 .await?;
-                let tr = media::fetch_transcript(
+                let tr = media::fetch_transcript_with_query(
                     &url,
                     &lang,
+                    query.as_deref(),
                     transport.proxy_url.as_deref(),
                     &cfg.media,
                 )
                 .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&tr).unwrap());
+                } else if query.is_some() {
+                    let body = if tr.cues.is_empty() {
+                        "No matching transcript cues.".to_string()
+                    } else {
+                        tr.cues
+                            .iter()
+                            .map(|c| format!("[{}..{}] {}", c.start_ms, c.end_ms, c.text))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    println!("{}", wrap_untrusted_content(&tr.url, &body));
                 } else {
                     println!("{}", wrap_untrusted_content(&tr.url, &tr.text));
                 }
@@ -1469,8 +1552,13 @@ async fn run(cli: Cli) -> Result<()> {
                 out_dir,
                 filename,
                 audio_only,
+                start_ms,
+                end_ms,
                 proxy,
             } => {
+                // Fail fast on malformed URL or clip bounds before resolving transport or touching disk.
+                media::validate_media_url(&url)?;
+                media::download_section_arg(start_ms, end_ms)?;
                 let transport = resolve_transport(
                     global_private,
                     global_tor,
@@ -1480,12 +1568,14 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(&proxies),
                 )
                 .await?;
-                let saved = media::download_media_with_proxy(
+                let saved = media::download_media_clipped(
                     &url,
                     &out_dir,
                     filename.as_deref(),
                     audio_only,
                     transport.proxy_url.as_deref(),
+                    start_ms,
+                    end_ms,
                     &cfg.media,
                 )
                 .await?;

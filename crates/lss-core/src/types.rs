@@ -299,6 +299,13 @@ pub struct MediaChapter {
     pub end_time: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaTranscript {
     pub safety_notice: String,
@@ -306,6 +313,8 @@ pub struct MediaTranscript {
     pub language: String,
     pub text: String,
     pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<TranscriptCue>,
     pub elapsed_ms: u64,
 }
 

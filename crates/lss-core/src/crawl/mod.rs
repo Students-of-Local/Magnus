@@ -487,7 +487,7 @@ async fn try_wayback_recovery(
     )))
 }
 
-/// Scrape multiple URLs concurrently over the shared HTTP/2 connection pool.
+/// Return one result per input URL in request order, including failures.
 pub async fn scrape_batch(
     urls: &[String],
     concurrency: usize,
@@ -496,15 +496,21 @@ pub async fn scrape_batch(
     opts: &ScrapeOptions,
 ) -> Vec<std::result::Result<ScrapeResult, String>> {
     let limit = concurrency.clamp(1, 24);
-    stream::iter(urls.iter().cloned())
-        .map(|u| async move {
-            scrape_url(&u, cfg, proxy_pool, opts)
+    // Refill slots on completion, even when the first URL is slow. Search
+    // highlights and answer snippets join these results to hits by index.
+    let mut pages = stream::iter(0..urls.len())
+        .map(|index| async move {
+            let u = &urls[index];
+            let result = scrape_url(u, cfg, proxy_pool, opts)
                 .await
-                .map_err(|e| format!("{u}: {e}"))
+                .map_err(|e| format!("{u}: {e}"));
+            (index, result)
         })
         .buffer_unordered(limit)
-        .collect()
-        .await
+        .collect::<Vec<_>>()
+        .await;
+    pages.sort_unstable_by_key(|(index, _)| *index);
+    pages.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Bounded BFS site crawler modeled after Firecrawl `/crawl`.

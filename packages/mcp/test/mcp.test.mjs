@@ -148,6 +148,12 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
       "x_search",
     ]);
 
+    const searchTool = listed.tools.find((t) => t.name === "search");
+    const sourcesDesc = searchTool?.inputSchema?.properties?.sources?.description ?? "";
+    for (const token of ["assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
+      assert.ok(sourcesDesc.includes(token), `expected search.sources description to advertise ${token}`);
+    }
+
     // Verify dynamic agent-extensible custom source registration + removal via MCP.
     const addSrc = await mcp.callTool({
       name: "source_manage",
@@ -229,5 +235,79 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
   } finally {
     await mcp.close();
     server.close();
+  }
+});
+
+test("local media stays off the daemon and hands off only supported edits", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lss-local-"));
+  const mcp = new Client({ name: "edits", version: "1" });
+  const { server, baseUrl } = await startMockHttpServer();
+  let calls = 0;
+  server.on("request", () => calls++);
+  try {
+    const paths = ["surf.jpg", "take.mov", "sound.wav", "other.mp4"].map(name => path.join(dir, name));
+    for (const p of paths) writeFileSync(p, "fixture");
+    writeFileSync(paths[0] + ".txt", "Ocean spray");
+    writeFileSync(paths[1] + ".vtt", "WEBVTT\n\n00:01.125 --> 00:02.750 align:start\n<c>Ocean</c>\nspray\n\n00:04.000 --> 00:05.000\nocean spray");
+    writeFileSync(path.join(dir, "sound.srt"), "1\r\n00:00:03,025 --> 00:00:03,555\r\nOcean spray");
+    writeFileSync(paths[3] + ".vtt", "00:04.000 --> 00:01.000\nocean spray\n\n00:01.000 --> 00:03.000\nocean");
+    const sdk = new LssClient({ serverUrl: baseUrl });
+    const result = await sdk.mediaFind("ocean spray", paths);
+    assert.deepEqual(result.items.map(x => [x.kind, x.start_ms, x.end_ms]), [
+      ["video", 1125, 2750], ["video", 4000, 5000], ["audio", 3025, 3555], ["image", undefined, undefined],
+    ]);
+    assert.equal(result.items[0].evidence, "Ocean\nspray");
+    assert.equal(result.items[2].path, paths[2]);
+    assert.deepEqual((await sdk.mediaFind("inland", paths)).items, []);
+    assert.equal((await sdk.mediaFind("surf", paths)).items[0].path, paths[0]);
+    await assert.rejects(sdk.mediaFind("surf", Array(65).fill(paths[0])));
+    await assert.rejects(sdk.mediaFind("surf", [path.join(dir, "missing.jpg")]));
+    await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
+      env: { ...process.env, LSS_BIN: resolveLssBinary(), LSS_SERVER_URL: baseUrl } }));
+    for (const mode of ["local", undefined]) {
+      const res = await mcp.callTool({ name: "media_find", arguments: { mode, paths, queryOrUrl: "ocean spray" } });
+      const text = res.content[0].text;
+      assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+      assert.deepEqual(JSON.parse(text.split("\n").slice(1, -1).join("\n")), result);
+    }
+    for (const args of [{ mode: "local" }, { mode: "search", paths }, { like: true }, { like: true, mode: "info" }, { d1: true }, { d1: true, mode: "search" }]) {
+      const failed = await mcp.callTool({ name: "media_find", arguments: { queryOrUrl: "private", ...args } });
+      assert.equal(failed.isError, true);
+    }
+    assert.equal(calls, 0);
+    const twins = ["Take2.mov", "take2.wav"].map(name => path.join(dir, name));
+    for (const file of twins) writeFileSync(file, "fixture");
+    writeFileSync(path.join(dir, "Take2.vtt"), "00:01.000 --> 00:02.000\nchoir");
+    const shared = (await import("node:fs")).existsSync(path.join(dir, "take2.vtt"));
+    assert.equal((await sdk.mediaFind("choir", twins)).items.length, shared ? 0 : 1);
+    const recording = paths[2];
+    const vtt = path.join(dir, "sound.vtt");
+    writeFileSync(recording + ".srt", "00:01.000 --> 00:02.000\nwind");
+    writeFileSync(vtt, "WEBVTT\r\r00:02.100 --> 00:03.250\rchoir");
+    assert.equal((await sdk.mediaFind("choir", [recording])).items[0].source, vtt);
+    writeFileSync(recording + ".vtt", new Uint8Array([255]));
+    assert.equal((await sdk.mediaFind("choir", [recording])).items[0].start_ms, 2100);
+    const many = Array(64).fill(recording);
+    assert.deepEqual((await sdk.mediaFind("x".repeat(512), many)).items, []);
+    await assert.rejects(sdk.mediaFind("x".repeat(513), many), /512 bytes/);
+    const nested = paths[1] + ".mov";
+    writeFileSync(nested, "fixture");
+    const cue = "00:01.000 --> 00:02.000\nspray\n\n";
+    writeFileSync(paths[1] + ".vtt", cue + cue + "00:02.000 --> 00:03.000 --> 00:04.000\nspray\n\n00:04.000 --> 00:05.000\nspray");
+    const matches = await sdk.mediaFind("spray", [nested, paths[1]], 2);
+    assert.deepEqual(matches.items.map(x => [x.path, x.start_ms]), [[paths[1], 1000], [paths[1], 4000]]);
+    await assert.rejects(sdk.mediaFind("spray", [paths[1], path.join(dir, "missing.jpg")], 1), /regular local/);
+    // Hyphenated cueQuery passes clap while flag-like transcript URLs fail closed before yt-dlp.
+    const cliSdk = new LssClient({ binaryPath: resolveLssBinary() });
+    await assert.rejects(cliSdk.mediaTranscript("--batch-file=/etc/passwd", "en", "-20%"), /invalid URL|cannot start with '-'/);
+    const badTranscript = await mcp.callTool({
+      name: "media_find",
+      arguments: { mode: "transcript", queryOrUrl: "--batch-file=/etc/passwd", cueQuery: "-20%" },
+    });
+    assert.equal(badTranscript.isError, true);
+  } finally {
+    await mcp.close();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
