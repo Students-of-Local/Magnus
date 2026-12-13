@@ -285,6 +285,14 @@ test("local media stays off the daemon and hands off only supported edits", asyn
     const matches = await sdk.mediaFind("spray", [nested, paths[1]], 2);
     assert.deepEqual(matches.items.map(x => [x.path, x.start_ms]), [[paths[1], 1000], [paths[1], 4000]]);
     await assert.rejects(sdk.mediaFind("spray", [paths[1], path.join(dir, "missing.jpg")], 1), /regular local/);
+    // Hyphenated cueQuery passes clap while flag-like transcript URLs fail closed before yt-dlp.
+    const cliSdk = new LssClient({ binaryPath: resolveLssBinary() });
+    await assert.rejects(cliSdk.mediaTranscript("--batch-file=/etc/passwd", "en", "-20%"), /invalid URL|cannot start with '-'/);
+    const badTranscript = await mcp.callTool({
+      name: "media_find",
+      arguments: { mode: "transcript", queryOrUrl: "--batch-file=/etc/passwd", cueQuery: "-20%" },
+    });
+    assert.equal(badTranscript.isError, true);
   } finally {
     await mcp.close();
     server.close();

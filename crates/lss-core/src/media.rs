@@ -82,7 +82,8 @@ pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) ->
         args.push("--proxy".to_string());
         args.push(p.to_string());
     }
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
@@ -116,6 +117,7 @@ pub async fn fetch_transcript_with_query(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<MediaTranscript> {
+    validate_media_url(url)?;
     let started = Instant::now();
     let sub_lang = if lang.trim().is_empty() {
         "en"
@@ -152,7 +154,8 @@ pub async fn fetch_transcript_with_query(
         args.push("--proxy".to_string());
         args.push(p.to_string());
     }
-    args.push(url.to_string());
+    args.push("--".to_string());
+    args.push(url.trim().to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let run_res = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(45)).await;
@@ -1190,5 +1193,11 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.code(), "invalid_url");
         assert!(!missing.exists());
+
+        let tr_err =
+            fetch_transcript_with_query("--batch-file=/etc/passwd", "en", Some("-20%"), None, &cfg)
+                .await
+                .unwrap_err();
+        assert_eq!(tr_err.code(), "invalid_url");
     }
 }

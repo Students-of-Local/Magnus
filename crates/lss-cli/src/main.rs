@@ -1242,6 +1242,7 @@ async fn run(cli: Cli) -> Result<()> {
                 query,
                 proxy,
             } => {
+                media::validate_media_url(&url)?;
                 let transport = resolve_transport(
                     global_private,
                     global_tor,
