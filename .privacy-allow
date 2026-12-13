@@ -1,0 +1,2 @@
+# Synthetic RFC 6598 boundary IP used in SSRF-blocking unit test.
+crates/lss-core/src/security.rs:100\.64\.0\.1
