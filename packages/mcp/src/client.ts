@@ -495,11 +495,18 @@ export class LssClient {
     return this.execJson(["media", "info", url]);
   }
 
-  async mediaTranscript(url: string, lang = "en"): Promise<MediaTranscript> {
+  async mediaTranscript(url: string, lang = "en", query?: string): Promise<MediaTranscript> {
     if (this.serverUrl) {
-      return this.postHttp<MediaTranscript>("/v1/media/transcript", { url, lang });
+      return this.postHttp<MediaTranscript>("/v1/media/transcript", {
+        url,
+        lang,
+        ...(query ? { query } : {}),
+      });
     }
-    return this.execJson<MediaTranscript>(["media", "transcript", url, "--lang", lang]);
+    const args = ["media", "transcript", "--lang", lang];
+    if (query) args.push(`--query=${query}`);
+    args.push("--", url);
+    return this.execJson<MediaTranscript>(args);
   }
 
   async download(params: {

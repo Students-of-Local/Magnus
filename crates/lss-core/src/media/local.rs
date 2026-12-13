@@ -81,7 +81,7 @@ fn timestamp(input: &str) -> Option<u64> {
     (m < 60 && s < 60).then_some(((h * 60 + m) * 60 + s) * 1000 + ms)
 }
 
-fn cue(block: &str) -> Option<(u64, u64, String)> {
+pub(crate) fn cue(block: &str) -> Option<(u64, u64, String)> {
     let mut lines = block.trim().lines();
     let first = lines.next()?;
     if matches!(
@@ -114,7 +114,7 @@ fn cue(block: &str) -> Option<(u64, u64, String)> {
     Some((start, end, strip_simple_html_tags(&text)))
 }
 
-fn words(s: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
 }

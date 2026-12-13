@@ -137,12 +137,19 @@ export interface LocalMediaResult {
   }>;
 }
 
+export interface TranscriptCue {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
 export interface MediaTranscript {
   safety_notice: string;
   url: string;
   language: string;
   text: string;
   line_count: number;
+  cues?: TranscriptCue[];
   elapsed_ms: number;
 }
 
