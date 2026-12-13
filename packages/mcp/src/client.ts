@@ -503,8 +503,9 @@ export class LssClient {
         ...(query ? { query } : {}),
       });
     }
-    const args = ["media", "transcript", url, "--lang", lang];
-    if (query) args.push("--query", query);
+    const args = ["media", "transcript", "--lang", lang];
+    if (query) args.push(`--query=${query}`);
+    args.push("--", url);
     return this.execJson<MediaTranscript>(args);
   }
 

@@ -584,15 +584,16 @@ async fn api_media_transcript(
     State(st): State<AppState>,
     Json(body): Json<TranscriptBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    media::fetch_transcript(&body.url, &body.lang, None, &st.cfg.media)
-        .await
-        .map(|mut t| {
-            if let Some(ref q) = body.query {
-                t.cues = media::filter_transcript_cues(&t.cues, q);
-            }
-            Json(json!(t))
-        })
-        .map_err(err_resp)
+    media::fetch_transcript_with_query(
+        &body.url,
+        &body.lang,
+        body.query.as_deref(),
+        None,
+        &st.cfg.media,
+    )
+    .await
+    .map(|t| Json(json!(t)))
+    .map_err(err_resp)
 }
 
 async fn api_decide(

@@ -495,7 +495,7 @@ enum MediaAction {
         #[arg(long, default_value = "en")]
         lang: String,
         /// Optional phrase or keywords to filter timestamped cues for clip edit points.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         query: Option<String>,
         #[arg(long)]
         proxy: bool,
@@ -1251,16 +1251,14 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(&proxies),
                 )
                 .await?;
-                let mut tr = media::fetch_transcript(
+                let tr = media::fetch_transcript_with_query(
                     &url,
                     &lang,
+                    query.as_deref(),
                     transport.proxy_url.as_deref(),
                     &cfg.media,
                 )
                 .await?;
-                if let Some(ref q) = query {
-                    tr.cues = media::filter_transcript_cues(&tr.cues, q);
-                }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&tr).unwrap());
                 } else if query.is_some() {
@@ -1287,7 +1285,8 @@ async fn run(cli: Cli) -> Result<()> {
                 end_ms,
                 proxy,
             } => {
-                // Fail fast on malformed clip bounds before resolving transport or touching disk.
+                // Fail fast on malformed URL or clip bounds before resolving transport or touching disk.
+                media::validate_media_url(&url)?;
                 media::download_section_arg(start_ms, end_ms)?;
                 let transport = resolve_transport(
                     global_private,
