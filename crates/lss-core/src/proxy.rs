@@ -99,7 +99,7 @@ pub struct ProxyRefreshReport {
     pub proxies: Vec<ProxySummary>,
 }
 
-/// Thread-safe proxy pool supporting round-robin and sticky-key selection (for X/Scweet accounts).
+/// Thread-safe proxy pool supporting round-robin and sticky-key selection.
 #[derive(Clone)]
 pub struct ProxyPool {
     entries: Arc<RwLock<Vec<ProxyEntry>>>,

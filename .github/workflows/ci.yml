@@ -6,8 +6,16 @@ on:
   pull_request:
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
+  verify-os:
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -31,4 +39,17 @@ jobs:
         run: ./check.sh
 
       - name: Build stripped release binary
-        run: cargo build --release --bin lss && ls -lh target/release/lss
+        run: |
+          cargo build --release --bin lss
+          if [ -f target/release/lss.exe ]; then
+            ls -lh target/release/lss.exe
+          else
+            ls -lh target/release/lss
+          fi
+
+  verify:
+    needs: verify-os
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm all OS checks passed
+        run: echo "All 3 OS verification jobs passed."

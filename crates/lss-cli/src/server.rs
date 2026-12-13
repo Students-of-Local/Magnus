@@ -13,6 +13,7 @@ use lss_core::extract::{ExtractOptions, extract_structured};
 use lss_core::liquid::{self, DecisionRequest};
 use lss_core::media;
 use lss_core::proxy::ProxyPool;
+use lss_core::reddit;
 use lss_core::research::{ResearchOptions, deep_research};
 use lss_core::search::{SearchOptions, meta_search};
 use lss_core::security::constant_time_eq;
@@ -64,6 +65,12 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/crawl", post(api_crawl))
         .route("/v1/map", post(api_map))
         .route("/v1/x/search", post(api_x_search))
+        .route("/v1/x/post", post(api_x_post))
+        .route("/v1/x/thread", post(api_x_thread))
+        .route("/v1/x/article", post(api_x_article))
+        .route("/v1/reddit/search", post(api_reddit_search))
+        .route("/v1/reddit/sub", post(api_reddit_sub))
+        .route("/v1/reddit/thread", post(api_reddit_thread))
         .route("/v1/media/search", post(api_media_search))
         .route("/v1/media/transcript", post(api_media_transcript))
         .route("/v1/decide", post(api_decide))
@@ -437,6 +444,8 @@ struct ScrapeBody {
     use_tor: bool,
     #[serde(default = "default_md_chars")]
     max_markdown_chars: usize,
+    #[serde(default)]
+    include_raw_html: bool,
 }
 
 fn default_md_chars() -> usize {
@@ -454,6 +463,7 @@ async fn api_scrape(
         private_mode: body.private_mode,
         use_tor: body.use_tor,
         max_markdown_chars: body.max_markdown_chars,
+        include_raw_html: body.include_raw_html,
     };
     scrape_url(&body.url, &st.cfg, Some(&st.proxies), &opts)
         .await
@@ -524,13 +534,153 @@ struct XSearchBody {
     query: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    latest: bool,
+    #[serde(default = "default_one")]
+    max_pages: usize,
+}
+
+fn default_one() -> usize {
+    1
 }
 
 async fn api_x_search(
     State(st): State<AppState>,
     Json(body): Json<XSearchBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    x::search_x(&body.query, body.limit, &st.cfg, Some(&st.proxies))
+    let opts = x::XSearchOptions {
+        limit: body.limit,
+        latest: body.latest,
+        max_pages: body.max_pages,
+    };
+    x::search_x_with_options(&body.query, &opts, &st.cfg, Some(&st.proxies))
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct XTargetBody {
+    target: String,
+    #[serde(default = "default_thread_depth")]
+    max_depth: usize,
+}
+
+fn default_thread_depth() -> usize {
+    20
+}
+
+async fn api_x_post(
+    State(st): State<AppState>,
+    Json(body): Json<XTargetBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    x::fetch_post(&body.target, &st.cfg)
+        .await
+        .map(|post| {
+            Json(json!({
+                "safety_notice": lss_core::security::UNTRUSTED_DATA_NOTICE,
+                "post": post
+            }))
+        })
+        .map_err(err_resp)
+}
+
+async fn api_x_thread(
+    State(st): State<AppState>,
+    Json(body): Json<XTargetBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    x::fetch_thread(&body.target, body.max_depth, &st.cfg)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+async fn api_x_article(
+    State(st): State<AppState>,
+    Json(body): Json<XTargetBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    x::fetch_article(&body.target, &st.cfg)
+        .await
+        .map(|(post, article)| {
+            Json(json!({
+                "safety_notice": lss_core::security::UNTRUSTED_DATA_NOTICE,
+                "post": post,
+                "article": article
+            }))
+        })
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct RedditSearchBody {
+    query: String,
+    #[serde(default)]
+    subreddit: Option<String>,
+    #[serde(default = "default_reddit_sort")]
+    sort: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_reddit_sort() -> String {
+    "relevance".to_string()
+}
+
+async fn api_reddit_search(
+    State(st): State<AppState>,
+    Json(body): Json<RedditSearchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    reddit::search_reddit(
+        &body.query,
+        body.subreddit.as_deref(),
+        &body.sort,
+        body.limit,
+        &st.cfg,
+    )
+    .await
+    .map(|r| Json(json!(r)))
+    .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct RedditSubBody {
+    subreddit: String,
+    #[serde(default = "default_sub_sort")]
+    sort: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_sub_sort() -> String {
+    "hot".to_string()
+}
+
+async fn api_reddit_sub(
+    State(st): State<AppState>,
+    Json(body): Json<RedditSubBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    reddit::fetch_subreddit(&body.subreddit, &body.sort, body.limit, &st.cfg)
+        .await
+        .map(|r| Json(json!(r)))
+        .map_err(err_resp)
+}
+
+#[derive(Deserialize)]
+struct RedditThreadBody {
+    target: String,
+    #[serde(default = "default_thread_limit")]
+    limit: usize,
+}
+
+fn default_thread_limit() -> usize {
+    30
+}
+
+async fn api_reddit_thread(
+    State(st): State<AppState>,
+    Json(body): Json<RedditThreadBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    reddit::fetch_thread(&body.target, body.limit, &st.cfg)
         .await
         .map(|r| Json(json!(r)))
         .map_err(err_resp)

@@ -408,6 +408,7 @@ mod tests {
             injection_warnings: vec![],
             elapsed_ms: 5,
             untrusted_source: true,
+            raw_html: None,
         };
 
         let fields = vec![

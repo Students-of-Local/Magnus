@@ -15,12 +15,16 @@ import type {
   MediaItem,
   LocalMediaResult,
   MediaTranscript,
+  RedditSearchResponse,
+  RedditThreadResponse,
   ResearchDossier,
   ScanReport,
   ScrapeResult,
   SearchResponse,
+  XArticle,
   XPost,
   XSearchResponse,
+  XThreadResponse,
 } from "./types.js";
 
 export interface LssClientOptions {
@@ -394,6 +398,7 @@ export class LssClient {
     privateMode?: boolean;
     tor?: boolean;
     maxChars?: number;
+    rawHtml?: boolean;
   }): Promise<ScrapeResult> {
     if (this.serverUrl) {
       return this.postHttp<ScrapeResult>("/v1/scrape", {
@@ -402,6 +407,7 @@ export class LssClient {
         fallback_archive: params.fallbackArchive ?? true,
         use_proxy: params.useProxy ?? false,
         max_markdown_chars: params.maxChars ?? 32_000,
+        include_raw_html: params.rawHtml ?? false,
       });
     }
     const args: string[] = [];
@@ -411,6 +417,7 @@ export class LssClient {
     if (params.useBrowser) args.push("--browser");
     if (params.fallbackArchive === false) args.push("--no-archive");
     if (params.useProxy) args.push("--proxy");
+    if (params.rawHtml) args.push("--raw-html");
     return this.execJson<ScrapeResult>(args);
   }
 
@@ -452,15 +459,128 @@ export class LssClient {
     return this.execJson<MapResponse>(["map", url, "--limit", String(limit)]);
   }
 
-  async xSearch(query: string, limit = 12): Promise<XSearchResponse> {
+  async xSearch(
+    query: string,
+    limit = 12,
+    options: { latest?: boolean; maxPages?: number } = {},
+  ): Promise<XSearchResponse> {
     if (this.serverUrl) {
-      return this.postHttp<XSearchResponse>("/v1/x/search", { query, limit });
+      return this.postHttp<XSearchResponse>("/v1/x/search", {
+        query,
+        limit,
+        latest: options.latest ?? false,
+        max_pages: options.maxPages ?? 1,
+      });
     }
-    return this.execJson<XSearchResponse>(["x", "search", query, "--limit", String(limit)]);
+    const args = ["x", "search", query, "--limit", String(limit)];
+    if (options.latest) args.push("--latest");
+    if (options.maxPages && options.maxPages > 1) {
+      args.push("--max-pages", String(options.maxPages));
+    }
+    return this.execJson<XSearchResponse>(args);
+  }
+
+  async xPost(target: string): Promise<{ safety_notice: string; post: XPost }> {
+    if (this.serverUrl) {
+      return this.postHttp<{ safety_notice: string; post: XPost }>("/v1/x/post", { target });
+    }
+    return this.execJson<{ safety_notice: string; post: XPost }>(["x", "post", target]);
   }
 
   async xTweet(target: string): Promise<{ safety_notice: string; post: XPost }> {
-    return this.execJson<{ safety_notice: string; post: XPost }>(["x", "tweet", target]);
+    return this.xPost(target);
+  }
+
+  async xThread(target: string, maxDepth = 20): Promise<XThreadResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<XThreadResponse>("/v1/x/thread", { target, max_depth: maxDepth });
+    }
+    return this.execJson<XThreadResponse>([
+      "x",
+      "thread",
+      target,
+      "--max-depth",
+      String(maxDepth),
+    ]);
+  }
+
+  async xArticle(
+    target: string,
+  ): Promise<{ safety_notice: string; post: XPost; article: XArticle }> {
+    if (this.serverUrl) {
+      return this.postHttp<{ safety_notice: string; post: XPost; article: XArticle }>(
+        "/v1/x/article",
+        { target },
+      );
+    }
+    return this.execJson<{ safety_notice: string; post: XPost; article: XArticle }>([
+      "x",
+      "article",
+      target,
+    ]);
+  }
+
+  async redditSearch(params: {
+    query: string;
+    subreddit?: string;
+    sort?: string;
+    limit?: number;
+  }): Promise<RedditSearchResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<RedditSearchResponse>("/v1/reddit/search", {
+        query: params.query,
+        subreddit: params.subreddit,
+        sort: params.sort ?? "relevance",
+        limit: params.limit ?? 12,
+      });
+    }
+    const args = [
+      "reddit",
+      "search",
+      params.query,
+      "--sort",
+      params.sort ?? "relevance",
+      "--limit",
+      String(params.limit ?? 12),
+    ];
+    if (params.subreddit) args.push("--subreddit", params.subreddit);
+    return this.execJson<RedditSearchResponse>(args);
+  }
+
+  async redditSub(params: {
+    subreddit: string;
+    sort?: string;
+    limit?: number;
+  }): Promise<RedditSearchResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<RedditSearchResponse>("/v1/reddit/sub", {
+        subreddit: params.subreddit,
+        sort: params.sort ?? "hot",
+        limit: params.limit ?? 12,
+      });
+    }
+    return this.execJson<RedditSearchResponse>([
+      "reddit",
+      "sub",
+      params.subreddit,
+      "--sort",
+      params.sort ?? "hot",
+      "--limit",
+      String(params.limit ?? 12),
+    ]);
+  }
+
+  async redditThread(target: string, limit = 30): Promise<RedditThreadResponse> {
+    if (this.serverUrl) {
+      return this.postHttp<RedditThreadResponse>("/v1/reddit/thread", { target, limit });
+    }
+    return this.execJson<RedditThreadResponse>([
+      "reddit",
+      "thread",
+      target,
+      "--limit",
+      String(limit),
+    ]);
   }
 
   async mediaFind(query: string, paths: string[], limit = 8, like = false, d1 = false,

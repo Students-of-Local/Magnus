@@ -3,7 +3,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{LssError, Result};
-use crate::security::redact_url_credentials;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -19,6 +18,8 @@ pub struct Config {
     pub proxy: ProxyConfig,
     #[serde(default)]
     pub x: XConfig,
+    #[serde(default)]
+    pub reddit: RedditConfig,
     #[serde(default)]
     pub debrid: DebridConfig,
     #[serde(default)]
@@ -40,7 +41,11 @@ impl fmt::Debug for Config {
             .field("liquid_model", &self.liquid.model)
             .field("proxy_count", &self.proxy.static_proxies.len())
             .field("proxy_free_enabled", &self.proxy.enable_free_proxies)
-            .field("x_accounts_count", &self.x.accounts.len())
+            .field("has_x_api_bearer", &self.x.api_bearer_token.is_some())
+            .field(
+                "has_reddit_access_token",
+                &self.reddit.access_token.is_some(),
+            )
             .field("debrid_configured", &self.debrid.configured_providers())
             .field("ocr_url", &self.ocr.base_url)
             .field("ocr_model", &self.ocr.model)
@@ -213,41 +218,67 @@ impl Default for ProxyConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct XAccount {
-    pub label: String,
-    pub auth_token: String,
-    pub ct0: String,
-    #[serde(default)]
-    pub proxy: Option<String>,
-}
-
-impl fmt::Debug for XAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("XAccount")
-            .field("label", &self.label)
-            .field("auth_token", &"<REDACTED>")
-            .field("ct0", &"<REDACTED>")
-            .field("proxy", &self.proxy.as_deref().map(redact_url_credentials))
-            .finish()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
 pub struct XConfig {
+    /// Optional official X API v2 Bearer Token (BYOK; or set X_BEARER_TOKEN / LSS_X_BEARER_TOKEN).
     #[serde(default)]
-    pub accounts: Vec<XAccount>,
+    pub api_bearer_token: Option<String>,
+    /// Public zero-auth embed/link-unfurl JSON APIs (FxTwitter / VxTwitter).
+    #[serde(default = "default_x_embed_api_bases")]
+    pub embed_api_bases: Vec<String>,
+    /// Public zero-login Nitter / RSSHub RSS mirrors.
     #[serde(default = "default_nitter_instances")]
     pub nitter_instances: Vec<String>,
-    #[serde(default = "default_x_bearer_token")]
-    pub public_bearer_token: String,
+}
+
+impl fmt::Debug for XConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XConfig")
+            .field("has_api_bearer_token", &self.api_bearer_token.is_some())
+            .field("embed_api_bases", &self.embed_api_bases)
+            .field("nitter_instances", &self.nitter_instances)
+            .finish()
+    }
 }
 
 impl Default for XConfig {
     fn default() -> Self {
         Self {
-            accounts: Vec::new(),
+            api_bearer_token: None,
+            embed_api_bases: default_x_embed_api_bases(),
             nitter_instances: default_nitter_instances(),
-            public_bearer_token: default_x_bearer_token(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RedditConfig {
+    /// Optional official Reddit OAuth Bearer token (BYOK; or set REDDIT_ACCESS_TOKEN / LSS_REDDIT_ACCESS_TOKEN).
+    #[serde(default)]
+    pub access_token: Option<String>,
+    /// Public Arctic Shift archival JSON API base URL (zero-auth, zero-ban).
+    #[serde(default = "default_arctic_shift_base")]
+    pub arctic_shift_base: String,
+    /// Compliant descriptive User-Agent required by Reddit RSS and OAuth endpoints.
+    #[serde(default = "default_reddit_user_agent")]
+    pub user_agent: String,
+}
+
+impl fmt::Debug for RedditConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedditConfig")
+            .field("has_access_token", &self.access_token.is_some())
+            .field("arctic_shift_base", &self.arctic_shift_base)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
+impl Default for RedditConfig {
+    fn default() -> Self {
+        Self {
+            access_token: None,
+            arctic_shift_base: default_arctic_shift_base(),
+            user_agent: default_reddit_user_agent(),
         }
     }
 }
@@ -443,15 +474,26 @@ fn default_proxy_check_timeout_ms() -> u64 {
 fn default_proxy_check_concurrency() -> usize {
     24
 }
+fn default_x_embed_api_bases() -> Vec<String> {
+    vec![
+        "https://api.fxtwitter.com".to_string(),
+        "https://api.vxtwitter.com".to_string(),
+    ]
+}
 fn default_nitter_instances() -> Vec<String> {
     vec![
         "https://xcancel.com".to_string(),
         "https://nitter.poast.org".to_string(),
     ]
 }
-fn default_x_bearer_token() -> String {
-    // Public web client bearer token embedded in x.com's frontend bundle (not a user secret).
-    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA".to_string()
+fn default_arctic_shift_base() -> String {
+    "https://arctic-shift.photon-reddit.com".to_string()
+}
+fn default_reddit_user_agent() -> String {
+    format!(
+        "local-studio-search/{} (https://github.com/Students-of-Local/local-studio-search)",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 fn default_ytdlp_bin() -> String {
     "yt-dlp".to_string()
@@ -467,14 +509,18 @@ impl Config {
     pub fn default_config_path() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
             .map(|dir| dir.join("local-studio-search").join("config.toml"))
     }
 
     pub fn default_cache_dir() -> PathBuf {
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(std::env::temp_dir)
             .join("local-studio-search")
     }
@@ -677,12 +723,46 @@ impl Config {
         {
             self.debrid.premiumize_key = Some(v);
         }
-        // Optional X accounts formatted as JSON array in LSS_X_ACCOUNTS
-        if let Ok(v) = std::env::var("LSS_X_ACCOUNTS")
+        // Official X API v2 BYOK Bearer Token (zero cookie scraping)
+        if let Ok(v) =
+            std::env::var("X_BEARER_TOKEN").or_else(|_| std::env::var("LSS_X_BEARER_TOKEN"))
             && !v.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<Vec<XAccount>>(&v)
         {
-            self.x.accounts.extend(parsed);
+            self.x.api_bearer_token = Some(v.trim().to_string());
+        }
+        if let Ok(v) = std::env::var("LSS_X_EMBED_BASES") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                self.x.embed_api_bases = list;
+            }
+        }
+        if let Ok(v) = std::env::var("LSS_X_NITTER_INSTANCES") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                self.x.nitter_instances = list;
+            }
+        }
+        // Official Reddit OAuth BYOK access token & public Arctic Shift endpoint
+        if let Ok(v) = std::env::var("REDDIT_ACCESS_TOKEN")
+            .or_else(|_| std::env::var("LSS_REDDIT_ACCESS_TOKEN"))
+            && !v.trim().is_empty()
+        {
+            self.reddit.access_token = Some(v.trim().to_string());
+        }
+        if let Ok(v) = std::env::var("LSS_ARCTIC_SHIFT_URL")
+            && !v.trim().is_empty()
+        {
+            self.reddit.arctic_shift_base = v.trim().to_string();
         }
     }
 
@@ -722,13 +802,18 @@ check_timeout_ms = 4000
 check_concurrency = 24
 
 [x]
+# Optional official X API v2 Bearer Token (BYOK; or set X_BEARER_TOKEN)
+# api_bearer_token = ""
+# Public zero-auth embed/link-unfurl endpoints for single posts, threads, and X Articles
+embed_api_bases = ["https://api.fxtwitter.com", "https://api.vxtwitter.com"]
+# Public zero-login RSS mirrors
 nitter_instances = ["https://xcancel.com", "https://nitter.poast.org"]
-# Optional Scweet-style authenticated accounts (use dedicated accounts, never personal credentials)
-# [[x.accounts]]
-# label = "acct-1"
-# auth_token = ""
-# ct0 = ""
-# proxy = "http://user:pass@proxy.example.com:8080"
+
+[reddit]
+# Optional official Reddit OAuth Bearer token (BYOK; or set REDDIT_ACCESS_TOKEN)
+# access_token = ""
+# Public Arctic Shift archival JSON API (zero auth, zero IP bans)
+arctic_shift_base = "https://arctic-shift.photon-reddit.com"
 
 [debrid]
 # Bring your own API key (or set LSS_REAL_DEBRID_KEY / LSS_TORBOX_KEY / LSS_ALLDEBRID_KEY / LSS_PREMIUMIZE_KEY)

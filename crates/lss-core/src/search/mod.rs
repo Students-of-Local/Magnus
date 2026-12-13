@@ -19,6 +19,7 @@ use crate::http::{build_client_with_privacy, resolve_transport};
 use crate::liquid;
 use crate::media;
 use crate::proxy::ProxyPool;
+use crate::reddit;
 use crate::security::UNTRUSTED_DATA_NOTICE;
 use crate::types::{SearchHit, SearchResponse, SourceDiagnostic};
 use crate::x;
@@ -95,6 +96,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                         "wikipedia",
                         "hn",
                         "reddit",
+                        "bluesky",
                         "github",
                         "loc",
                         "archive",
@@ -189,6 +191,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                         "marginalia",
                         "hn",
                         "reddit",
+                        "bluesky",
                         "github",
                         "arxiv",
                         "openalex",
@@ -200,6 +203,13 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                     ]
                     .into_iter()
                     .map(String::from),
+                );
+            }
+            "social" | "forums" => {
+                out.extend(
+                    ["reddit", "bluesky", "hn", "x"]
+                        .into_iter()
+                        .map(String::from),
                 );
             }
             "commerce" | "shopping" => {
@@ -387,7 +397,17 @@ pub async fn meta_search(
                     "marginalia" => web::search_marginalia(&c, &q, per_source).await,
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
-                    "reddit" => web::search_reddit(&c, &q, per_source).await,
+                    "reddit" => reddit::search_reddit_with_client(
+                        &c,
+                        &q,
+                        None,
+                        "relevance",
+                        per_source,
+                        &cfg_clone,
+                    )
+                    .await
+                    .map(reddit::to_search_hits),
+                    "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
                     "archive" => archives::search_internet_archive(&c, &q, per_source).await,
@@ -454,10 +474,15 @@ pub async fn meta_search(
                         )
                         .await
                     }
-                    "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
-                        .await
-                        .map(|x_res| {
-                            x_res
+                    "x" | "twitter" => {
+                        let x_opts = x::XSearchOptions {
+                            limit: per_source,
+                            ..Default::default()
+                        };
+                        x::search_x_with_client(&c, &q, &x_opts, &cfg_clone, pool_clone.as_ref())
+                            .await
+                            .map(|x_res| {
+                                x_res
                                 .posts
                                 .into_iter()
                                 .map(|p| {
@@ -490,7 +515,8 @@ pub async fn meta_search(
                                     }
                                 })
                                 .collect()
-                        }),
+                        })
+                    }
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await

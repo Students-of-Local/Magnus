@@ -28,6 +28,7 @@ pub struct ScrapeOptions {
     pub private_mode: bool,
     pub use_tor: bool,
     pub max_markdown_chars: usize,
+    pub include_raw_html: bool,
 }
 
 impl Default for ScrapeOptions {
@@ -39,6 +40,7 @@ impl Default for ScrapeOptions {
             private_mode: false,
             use_tor: false,
             max_markdown_chars: 32_000,
+            include_raw_html: false,
         }
     }
 }
@@ -142,6 +144,7 @@ pub async fn scrape_url(
             true,
             false,
             opts.max_markdown_chars,
+            opts.include_raw_html,
             started,
         ));
     }
@@ -184,6 +187,7 @@ pub async fn scrape_url(
                     &transport,
                     cfg,
                     opts.max_markdown_chars,
+                    opts.include_raw_html,
                     started,
                 )
                 .await
@@ -239,6 +243,7 @@ pub async fn scrape_url(
             injection_warnings: warnings,
             elapsed_ms: started.elapsed().as_millis() as u64,
             untrusted_source: true,
+            raw_html: None,
         });
     }
 
@@ -269,6 +274,7 @@ pub async fn scrape_url(
             injection_warnings: warnings,
             elapsed_ms: started.elapsed().as_millis() as u64,
             untrusted_source: true,
+            raw_html: opts.include_raw_html.then_some(text),
         });
     }
 
@@ -284,6 +290,7 @@ pub async fn scrape_url(
                 &transport,
                 cfg,
                 opts.max_markdown_chars,
+                opts.include_raw_html,
                 started,
             )
             .await
@@ -317,6 +324,7 @@ pub async fn scrape_url(
             true,
             false,
             opts.max_markdown_chars,
+            opts.include_raw_html,
             started,
         ));
     }
@@ -332,6 +340,7 @@ pub async fn scrape_url(
             &transport,
             cfg,
             opts.max_markdown_chars,
+            opts.include_raw_html,
             started,
         )
         .await
@@ -365,6 +374,7 @@ pub async fn scrape_url(
         injection_warnings: extracted.injection_warnings,
         elapsed_ms: started.elapsed().as_millis() as u64,
         untrusted_source: true,
+        raw_html: opts.include_raw_html.then_some(text),
     })
 }
 
@@ -379,6 +389,7 @@ fn build_scrape_result(
     used_browser: bool,
     used_archive: bool,
     max_chars: usize,
+    include_raw_html: bool,
     started: Instant,
 ) -> ScrapeResult {
     let extracted = markdown::extract_html(html, final_url, max_chars);
@@ -402,6 +413,7 @@ fn build_scrape_result(
         injection_warnings: extracted.injection_warnings,
         elapsed_ms: started.elapsed().as_millis() as u64,
         untrusted_source: true,
+        raw_html: include_raw_html.then(|| html.to_string()),
     }
 }
 
@@ -413,6 +425,7 @@ async fn try_wayback_recovery(
     transport: &crate::http::ResolvedTransport,
     cfg: &Config,
     max_chars: usize,
+    include_raw_html: bool,
     started: Instant,
 ) -> Result<Option<ScrapeResult>> {
     // Do not query Wayback for private/local test hosts or .onion hidden services.
@@ -469,6 +482,7 @@ async fn try_wayback_recovery(
         false,
         true,
         max_chars,
+        include_raw_html,
         started,
     )))
 }

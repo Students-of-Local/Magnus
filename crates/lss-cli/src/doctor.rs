@@ -171,24 +171,48 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         }),
     });
 
-    // 7. X / Scweet Accounts
+    // 7. Social / Forum connectors (TOS-safe, zero cookie scraping)
     checks.push(CheckItem {
-        name: "x_scraper".to_string(),
+        name: "x_lookup".to_string(),
         ok: true,
-        detail: if cfg.x.accounts.is_empty() {
+        detail: if cfg.x.api_bearer_token.is_some() {
             format!(
-                "zero-login mode (syndication + {} Nitter instances + web index)",
+                "official X API v2 BYOK + {} public embed API(s) + {} RSS mirror(s) + Wayback",
+                cfg.x.embed_api_bases.len(),
                 cfg.x.nitter_instances.len()
             )
         } else {
             format!(
-                "{} authenticated GraphQL account(s) + syndication/Nitter fallback",
-                cfg.x.accounts.len()
+                "zero-login public mode ({} embed API(s), syndication, oEmbed, {} RSS mirror(s), Wayback)",
+                cfg.x.embed_api_bases.len(),
+                cfg.x.nitter_instances.len()
             )
         },
-        hint: cfg.x.accounts.is_empty().then(|| {
-            "Optional: add [[x.accounts]] (auth_token + ct0 + sticky proxy) in config.toml for full Scweet-style GraphQL search".to_string()
+        hint: cfg.x.api_bearer_token.is_none().then(|| {
+            "Optional: set X_BEARER_TOKEN for official X API v2 search & post lookup".to_string()
         }),
+    });
+
+    checks.push(CheckItem {
+        name: "reddit_lookup".to_string(),
+        ok: true,
+        detail: if cfg.reddit.access_token.is_some() {
+            "official Reddit OAuth BYOK + old.reddit.com RSS + Arctic Shift".to_string()
+        } else {
+            "zero-ban public mode (old.reddit.com Atom/RSS + Arctic Shift + host-filtered web)"
+                .to_string()
+        },
+        hint: cfg.reddit.access_token.is_none().then(|| {
+            "Optional: set REDDIT_ACCESS_TOKEN for official oauth.reddit.com access".to_string()
+        }),
+    });
+
+    checks.push(CheckItem {
+        name: "bluesky_lookup".to_string(),
+        ok: true,
+        detail: "ready (open zero-auth AppView API at api.bsky.app / public.api.bsky.app)"
+            .to_string(),
+        hint: None,
     });
 
     // 8. Tor SOCKS5 privacy proxy
