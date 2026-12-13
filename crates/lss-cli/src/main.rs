@@ -62,7 +62,7 @@ enum Commands {
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, archives, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, github, wikileaks, archive, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets: web, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
