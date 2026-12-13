@@ -28,12 +28,23 @@ pub async fn search_reddit(
     limit: usize,
     cfg: &Config,
 ) -> Result<RedditSearchResponse> {
+    let client = build_client(&cfg.network, None)?;
+    search_reddit_with_client(&client, query, subreddit, sort, limit, cfg).await
+}
+
+pub async fn search_reddit_with_client(
+    client: &reqwest::Client,
+    query: &str,
+    subreddit: Option<&str>,
+    sort: &str,
+    limit: usize,
+    cfg: &Config,
+) -> Result<RedditSearchResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
     let limit = limit.clamp(1, 50);
     let clean_sub = subreddit.map(clean_subreddit).filter(|s| !s.is_empty());
     let norm_sort = normalize_search_sort(sort);
-    let client = build_client(&cfg.network, None)?;
 
     // Tier 1: Official Reddit OAuth BYOK
     if let Some(token) = cfg
@@ -43,7 +54,7 @@ pub async fn search_reddit(
         .filter(|s| !s.trim().is_empty())
     {
         match search_reddit_oauth(
-            &client,
+            client,
             query,
             clean_sub.as_deref(),
             norm_sort,
@@ -73,7 +84,7 @@ pub async fn search_reddit(
     match tokio::time::timeout(
         Duration::from_millis(3_500),
         search_reddit_rss(
-            &client,
+            client,
             query,
             clean_sub.as_deref(),
             norm_sort,
@@ -104,7 +115,7 @@ pub async fn search_reddit(
         match tokio::time::timeout(
             Duration::from_millis(4_000),
             search_arctic_shift(
-                &client,
+                client,
                 &cfg.reddit.arctic_shift_base,
                 Some(query),
                 clean_sub.as_deref(),
@@ -135,7 +146,7 @@ pub async fn search_reddit(
         Some(sub) => format!("site:reddit.com/r/{sub} {query}"),
         None => format!("site:reddit.com {query}"),
     };
-    let hits = search_ddg(&client, &web_query, limit.min(25)).await?;
+    let hits = search_ddg(client, &web_query, limit.min(25)).await?;
     let posts = filter_web_index_reddit_hits(hits, limit);
 
     Ok(RedditSearchResponse {
@@ -156,6 +167,17 @@ pub async fn fetch_subreddit(
     limit: usize,
     cfg: &Config,
 ) -> Result<RedditSearchResponse> {
+    let client = build_client(&cfg.network, None)?;
+    fetch_subreddit_with_client(&client, subreddit, sort, limit, cfg).await
+}
+
+pub async fn fetch_subreddit_with_client(
+    client: &reqwest::Client,
+    subreddit: &str,
+    sort: &str,
+    limit: usize,
+    cfg: &Config,
+) -> Result<RedditSearchResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
     let sub = clean_subreddit(subreddit);
@@ -167,7 +189,6 @@ pub async fn fetch_subreddit(
     }
     let limit = limit.clamp(1, 50);
     let norm_sort = normalize_listing_sort(sort);
-    let client = build_client(&cfg.network, None)?;
 
     // Tier 1: Official Reddit OAuth
     if let Some(token) = cfg
@@ -177,7 +198,7 @@ pub async fn fetch_subreddit(
         .filter(|s| !s.trim().is_empty())
     {
         match fetch_subreddit_oauth(
-            &client,
+            client,
             &sub,
             norm_sort,
             limit,
@@ -205,7 +226,7 @@ pub async fn fetch_subreddit(
     // Tier 2: Official public RSS feed (`old.reddit.com/r/{sub}/{sort}/.rss`)
     match tokio::time::timeout(
         Duration::from_millis(3_500),
-        fetch_subreddit_rss(&client, &sub, norm_sort, limit, &cfg.reddit.user_agent),
+        fetch_subreddit_rss(client, &sub, norm_sort, limit, &cfg.reddit.user_agent),
     )
     .await
     {
@@ -229,7 +250,7 @@ pub async fn fetch_subreddit(
     match tokio::time::timeout(
         Duration::from_millis(4_000),
         search_arctic_shift(
-            &client,
+            client,
             &cfg.reddit.arctic_shift_base,
             None,
             Some(&sub),
@@ -255,7 +276,7 @@ pub async fn fetch_subreddit(
     }
 
     // Tier 4: Host-filtered web search
-    let hits = search_ddg(&client, &format!("site:reddit.com/r/{sub}"), limit.min(25)).await?;
+    let hits = search_ddg(client, &format!("site:reddit.com/r/{sub}"), limit.min(25)).await?;
     let posts = filter_web_index_reddit_hits(hits, limit);
     Ok(RedditSearchResponse {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
@@ -274,6 +295,16 @@ pub async fn fetch_thread(
     limit: usize,
     cfg: &Config,
 ) -> Result<RedditThreadResponse> {
+    let client = build_client(&cfg.network, None)?;
+    fetch_thread_with_client(&client, url_or_id, limit, cfg).await
+}
+
+pub async fn fetch_thread_with_client(
+    client: &reqwest::Client,
+    url_or_id: &str,
+    limit: usize,
+    cfg: &Config,
+) -> Result<RedditThreadResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
     let limit = limit.clamp(1, 100);
@@ -282,7 +313,6 @@ pub async fn fetch_thread(
             field: "thread".to_string(),
             message: format!("could not extract Reddit post ID from '{url_or_id}'"),
         })?;
-    let client = build_client(&cfg.network, None)?;
 
     // Tier 1: Official Reddit OAuth
     if let Some(token) = cfg
@@ -292,7 +322,7 @@ pub async fn fetch_thread(
         .filter(|s| !s.trim().is_empty())
     {
         match fetch_thread_oauth(
-            &client,
+            client,
             sub_hint.as_deref(),
             &post_id,
             limit,
@@ -320,7 +350,7 @@ pub async fn fetch_thread(
     match tokio::time::timeout(
         Duration::from_millis(3_500),
         fetch_thread_rss(
-            &client,
+            client,
             sub_hint.as_deref(),
             &post_id,
             limit,
@@ -347,7 +377,7 @@ pub async fn fetch_thread(
     // Tier 3: Arctic Shift archival JSON API (post + comments concurrently)
     match tokio::time::timeout(
         Duration::from_millis(4_500),
-        fetch_thread_arctic_shift(&client, &cfg.reddit.arctic_shift_base, &post_id, limit),
+        fetch_thread_arctic_shift(client, &cfg.reddit.arctic_shift_base, &post_id, limit),
     )
     .await
     {
@@ -974,44 +1004,49 @@ async fn fetch_thread_arctic_shift(
         urlencoding_component(post_id),
         limit.clamp(1, 100)
     );
+    let host = url::Url::parse(&post_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_else(|| "arctic-shift.photon-reddit.com".to_string());
     pace_url(&post_url, REDDIT_PACING, REDDIT_MAX_WAIT).await?;
 
-    let (post_resp, cmt_resp) = tokio::join!(
-        client
-            .get(&post_url)
-            .header(ACCEPT, "application/json")
-            .send(),
-        client
-            .get(&comments_url)
-            .header(ACCEPT, "application/json")
-            .send(),
-    );
-
-    let post_val: Value = post_resp
+    let post_resp = client
+        .get(&post_url)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
         .map_err(|e| LssError::Upstream {
             provider: "arctic_shift".to_string(),
             message: e.to_string(),
-        })?
-        .json()
-        .await
-        .map_err(|e| LssError::Parse {
-            source_name: "arctic_shift".to_string(),
-            message: e.to_string(),
         })?;
+    handle_reddit_status(&host, "arctic_shift", &post_resp)?;
+
+    let post_val: Value = post_resp.json().await.map_err(|e| LssError::Parse {
+        source_name: "arctic_shift".to_string(),
+        message: e.to_string(),
+    })?;
     let posts = parse_arctic_shift_posts(&post_val, 1);
     let post = posts.into_iter().next().ok_or_else(|| LssError::Parse {
         source_name: "arctic_shift".to_string(),
         message: format!("Arctic Shift has no post with id '{post_id}'"),
     })?;
 
-    let comments = match cmt_resp {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .map(|v| parse_arctic_shift_comments(&v, limit))
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    pace_url(&comments_url, REDDIT_PACING, REDDIT_MAX_WAIT).await?;
+    let cmt_resp = client
+        .get(&comments_url)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| LssError::Upstream {
+            provider: "arctic_shift".to_string(),
+            message: e.to_string(),
+        })?;
+    handle_reddit_status(&host, "arctic_shift", &cmt_resp)?;
+    let comments = cmt_resp
+        .json::<Value>()
+        .await
+        .map(|v| parse_arctic_shift_comments(&v, limit))
+        .unwrap_or_default();
     Ok((post, comments))
 }
 
@@ -1099,37 +1134,60 @@ pub fn filter_web_index_reddit_hits(hits: Vec<SearchHit>, limit: usize) -> Vec<R
         .collect()
 }
 
+fn validate_reddit_post_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix("t3_").unwrap_or(raw.trim());
+    let without_ext = trimmed
+        .strip_suffix(".json")
+        .or_else(|| trimmed.strip_suffix(".rss"))
+        .unwrap_or(trimmed);
+    if (4..=12).contains(&without_ext.len())
+        && without_ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        Some(without_ext.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn parse_reddit_thread_target(input: &str) -> Option<(Option<String>, String)> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(u) = url::Url::parse(trimmed) {
+        if !matches!(u.scheme(), "http" | "https") {
+            return None;
+        }
         let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        if !(host == "reddit.com" || host.ends_with(".reddit.com") || host == "redd.it") {
+            return None;
+        }
         let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
         if host == "redd.it" {
-            return segs.first().map(|id| (None, (*id).to_string()));
+            let id = validate_reddit_post_id(segs.first().copied()?)?;
+            return Some((None, id));
         }
         // /r/{sub}/comments/{id}/... or /comments/{id}/...
         for (i, seg) in segs.iter().enumerate() {
             if *seg == "comments"
-                && let Some(id) = segs.get(i + 1)
+                && let Some(raw_id) = segs.get(i + 1)
             {
+                let id = validate_reddit_post_id(raw_id)?;
                 let sub = if i >= 2 && segs[i - 2] == "r" {
-                    Some(segs[i - 1].to_string())
+                    let cleaned = clean_subreddit(segs[i - 1]);
+                    if cleaned.is_empty() || cleaned != segs[i - 1] {
+                        return None;
+                    }
+                    Some(cleaned)
                 } else {
                     None
                 };
-                return Some((sub, (*id).to_string()));
+                return Some((sub, id));
             }
         }
         return None;
     }
-    let clean = trimmed.strip_prefix("t3_").unwrap_or(trimmed);
-    if (4..=12).contains(&clean.len()) && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Some((None, clean.to_string()));
-    }
-    None
+    validate_reddit_post_id(trimmed).map(|id| (None, id))
 }
 
 fn clean_subreddit(raw: &str) -> String {
@@ -1412,5 +1470,18 @@ mod tests {
         );
         assert!(is_reddit_host("https://old.reddit.com/r/rust"));
         assert!(!is_reddit_host("https://example.com/reddit"));
+        // Reject non-http schemes, path traversal, and non-Reddit hosts; strip .json suffix.
+        assert_eq!(
+            parse_reddit_thread_target("x://redd.it/..\\api\\v1\\me"),
+            None
+        );
+        assert_eq!(
+            parse_reddit_thread_target("https://example.com/blog/comments/1abcde"),
+            None
+        );
+        assert_eq!(
+            parse_reddit_thread_target("https://old.reddit.com/r/rust/comments/1abcde.json"),
+            Some((Some("rust".to_string()), "1abcde".to_string()))
+        );
     }
 }

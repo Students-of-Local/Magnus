@@ -397,11 +397,16 @@ pub async fn meta_search(
                     "marginalia" => web::search_marginalia(&c, &q, per_source).await,
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
-                    "reddit" => {
-                        reddit::search_reddit(&q, None, "relevance", per_source, &cfg_clone)
-                            .await
-                            .map(reddit::to_search_hits)
-                    }
+                    "reddit" => reddit::search_reddit_with_client(
+                        &c,
+                        &q,
+                        None,
+                        "relevance",
+                        per_source,
+                        &cfg_clone,
+                    )
+                    .await
+                    .map(reddit::to_search_hits),
                     "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
@@ -469,10 +474,15 @@ pub async fn meta_search(
                         )
                         .await
                     }
-                    "x" | "twitter" => x::search_x(&q, per_source, &cfg_clone, pool_clone.as_ref())
-                        .await
-                        .map(|x_res| {
-                            x_res
+                    "x" | "twitter" => {
+                        let x_opts = x::XSearchOptions {
+                            limit: per_source,
+                            ..Default::default()
+                        };
+                        x::search_x_with_client(&c, &q, &x_opts, &cfg_clone, pool_clone.as_ref())
+                            .await
+                            .map(|x_res| {
+                                x_res
                                 .posts
                                 .into_iter()
                                 .map(|p| {
@@ -505,7 +515,8 @@ pub async fn meta_search(
                                     }
                                 })
                                 .collect()
-                        }),
+                        })
+                    }
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await

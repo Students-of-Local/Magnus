@@ -63,12 +63,22 @@ pub async fn search_x_with_options(
     query: &str,
     opts: &XSearchOptions,
     cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+) -> Result<XSearchResponse> {
+    let client = build_client(&cfg.network, None)?;
+    search_x_with_client(&client, query, opts, cfg, proxy_pool).await
+}
+
+pub async fn search_x_with_client(
+    client: &reqwest::Client,
+    query: &str,
+    opts: &XSearchOptions,
+    cfg: &Config,
     _proxy_pool: Option<&ProxyPool>,
 ) -> Result<XSearchResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
     let limit = opts.limit.clamp(1, 100);
-    let client = build_client(&cfg.network, None)?;
 
     // Tier 1: Official X API v2 BYOK (zero cookie scraping, full TOS compliance).
     if let Some(token) = cfg
@@ -77,7 +87,7 @@ pub async fn search_x_with_options(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        match search_x_api_v2(&client, query, opts, token).await {
+        match search_x_api_v2(client, query, opts, token).await {
             Ok(posts) if !posts.is_empty() => {
                 return Ok(XSearchResponse {
                     safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
@@ -135,7 +145,7 @@ pub async fn search_x_with_options(
 
     // Tier 3: Zero-key indexed search fallback, strictly filtered to x.com / twitter.com URLs.
     let fallback_query = build_web_index_x_query(query);
-    let hits = search_ddg(&client, &fallback_query, limit.min(30)).await?;
+    let hits = search_ddg(client, &fallback_query, limit.min(30)).await?;
     let posts = filter_web_index_x_hits(hits, limit);
 
     Ok(XSearchResponse {
@@ -168,23 +178,50 @@ pub async fn fetch_post(tweet_id_or_url: &str, cfg: &Config) -> Result<XPost> {
     fetch_tweet_by_id(tweet_id_or_url, cfg).await
 }
 
+pub async fn fetch_post_with_client(
+    client: &reqwest::Client,
+    tweet_id_or_url: &str,
+    cfg: &Config,
+) -> Result<XPost> {
+    match lookup_tweet_outcome_with_client(client, tweet_id_or_url, cfg, false).await? {
+        XLookupOutcome::Found(post) => Ok(*post),
+        XLookupOutcome::Missing { id, reason } => Err(LssError::Parse {
+            source_name: "x_lookup".to_string(),
+            message: format!("post {id} is unavailable ({reason})"),
+        }),
+    }
+}
+
 pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result<XLookupOutcome> {
+    let client = build_client(&cfg.network, None)?;
+    lookup_tweet_outcome_with_client(&client, tweet_id_or_url, cfg, false).await
+}
+
+async fn lookup_tweet_outcome_with_client(
+    client: &reqwest::Client,
+    tweet_id_or_url: &str,
+    cfg: &Config,
+    require_article: bool,
+) -> Result<XLookupOutcome> {
     let tweet_id = extract_tweet_id(tweet_id_or_url).ok_or_else(|| LssError::InvalidArgument {
         field: "tweet".to_string(),
         message: format!("could not extract numeric post ID from '{tweet_id_or_url}'"),
     })?;
     let hint_handle = extract_handle_hint(tweet_id_or_url);
-    let client = build_client(&cfg.network, None)?;
 
-    // Tier 1: Official X API v2 BYOK
+    // Tier 1: Official X API v2 BYOK (skipped if caller requires attached X Article body not returned by v2)
+    let mut fallback_post: Option<Box<XPost>> = None;
     if let Some(token) = cfg
         .x
         .api_bearer_token
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        && let Ok(XLookupOutcome::Found(post)) = fetch_tweet_api_v2(&client, &tweet_id, token).await
+        && let Ok(XLookupOutcome::Found(post)) = fetch_tweet_api_v2(client, &tweet_id, token).await
     {
-        return Ok(XLookupOutcome::Found(post));
+        if !require_article || post.article.is_some() {
+            return Ok(XLookupOutcome::Found(post));
+        }
+        fallback_post = Some(post);
     }
 
     // Tier 2: Race primary public embed API (FxTwitter) + X Syndication concurrently for lowest latency.
@@ -195,7 +232,7 @@ pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result
             match primary_embed.as_deref() {
                 Some(base) => tokio::time::timeout(
                     Duration::from_millis(3_500),
-                    fetch_tweet_embed_api(&client, base, hint_handle.as_deref(), &tweet_id),
+                    fetch_tweet_embed_api(client, base, hint_handle.as_deref(), &tweet_id),
                 )
                 .await
                 .ok()
@@ -206,7 +243,7 @@ pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result
         async {
             tokio::time::timeout(
                 Duration::from_millis(3_500),
-                fetch_tweet_syndication(&client, &tweet_id),
+                fetch_tweet_syndication(client, &tweet_id),
             )
             .await
             .ok()
@@ -214,29 +251,58 @@ pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result
         }
     );
 
-    if let Some(XLookupOutcome::Found(post)) = embed_res {
-        return Ok(XLookupOutcome::Found(post));
+    let mut embed_missing: Option<(String, String)> = None;
+    match embed_res {
+        Some(XLookupOutcome::Found(post)) => {
+            if !require_article || post.article.is_some() {
+                return Ok(XLookupOutcome::Found(post));
+            }
+            if fallback_post.is_none() {
+                fallback_post = Some(post);
+            }
+        }
+        Some(XLookupOutcome::Missing { id, reason }) => embed_missing = Some((id, reason)),
+        None => {}
     }
-    if let Some(XLookupOutcome::Found(post)) = synd_res {
-        return Ok(XLookupOutcome::Found(post));
+    let mut synd_missing: Option<(String, String)> = None;
+    match synd_res {
+        Some(XLookupOutcome::Found(post)) => {
+            if !require_article || post.article.is_some() {
+                return Ok(XLookupOutcome::Found(post));
+            }
+            if fallback_post.is_none() {
+                fallback_post = Some(post);
+            }
+        }
+        Some(XLookupOutcome::Missing { id, reason }) => synd_missing = Some((id, reason)),
+        None => {}
     }
 
     // Secondary configured embed bases (e.g. VxTwitter)
     for base in cfg.x.embed_api_bases.iter().skip(1) {
         if let Ok(Ok(XLookupOutcome::Found(post))) = tokio::time::timeout(
             Duration::from_millis(3_000),
-            fetch_tweet_embed_api(&client, base, hint_handle.as_deref(), &tweet_id),
+            fetch_tweet_embed_api(client, base, hint_handle.as_deref(), &tweet_id),
         )
         .await
         {
-            return Ok(XLookupOutcome::Found(post));
+            if !require_article || post.article.is_some() {
+                return Ok(XLookupOutcome::Found(post));
+            }
+            if fallback_post.is_none() {
+                fallback_post = Some(post);
+            }
         }
+    }
+
+    if let Some(post) = fallback_post {
+        return Ok(XLookupOutcome::Found(post));
     }
 
     // Tier 2c: Public oEmbed fallback (zero auth, returns author + HTML blockquote text)
     if let Ok(Ok(XLookupOutcome::Found(post))) = tokio::time::timeout(
         Duration::from_millis(3_000),
-        fetch_tweet_oembed(&client, hint_handle.as_deref(), &tweet_id),
+        fetch_tweet_oembed(client, hint_handle.as_deref(), &tweet_id),
     )
     .await
     {
@@ -246,17 +312,17 @@ pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result
     // Tier 4: Wayback Machine CDX snapshot recovery when live public endpoints miss or return tombstone
     if let Ok(Ok(Some(post))) = tokio::time::timeout(
         Duration::from_millis(4_000),
-        fetch_tweet_wayback(&client, hint_handle.as_deref(), &tweet_id),
+        fetch_tweet_wayback(client, hint_handle.as_deref(), &tweet_id),
     )
     .await
     {
         return Ok(XLookupOutcome::Found(Box::new(post)));
     }
 
-    if let Some(XLookupOutcome::Missing { id, reason }) = synd_res {
+    if let Some((id, reason)) = synd_missing {
         return Ok(XLookupOutcome::Missing { id, reason });
     }
-    if let Some(XLookupOutcome::Missing { id, reason }) = embed_res {
+    if let Some((id, reason)) = embed_missing {
         return Ok(XLookupOutcome::Missing { id, reason });
     }
 
@@ -269,6 +335,16 @@ pub async fn lookup_tweet_outcome(tweet_id_or_url: &str, cfg: &Config) -> Result
 /// Walk upward through `in_reply_to_id` to reconstruct an X thread oldest-first.
 /// Cycle-safe and bounded by `max_depth` (clamped to 1..=50).
 pub async fn fetch_thread(
+    tweet_id_or_url: &str,
+    max_depth: usize,
+    cfg: &Config,
+) -> Result<XThreadResponse> {
+    let client = build_client(&cfg.network, None)?;
+    fetch_thread_with_client(&client, tweet_id_or_url, max_depth, cfg).await
+}
+
+pub async fn fetch_thread_with_client(
+    client: &reqwest::Client,
     tweet_id_or_url: &str,
     max_depth: usize,
     cfg: &Config,
@@ -290,7 +366,7 @@ pub async fn fetch_thread(
         if !visited.insert(current_id.clone()) {
             break;
         }
-        match lookup_tweet_outcome(&current_target, cfg).await? {
+        match lookup_tweet_outcome_with_client(client, &current_target, cfg, false).await? {
             XLookupOutcome::Found(post) => {
                 let next_parent = post.in_reply_to_id.clone();
                 let next_handle = post.in_reply_to_handle.clone();
@@ -341,7 +417,24 @@ pub async fn fetch_thread(
 
 /// Extract an X Article (title, preview, full body text, cover/inline media) from a post URL or ID.
 pub async fn fetch_article(tweet_id_or_url: &str, cfg: &Config) -> Result<(XPost, XArticle)> {
-    let post = fetch_tweet_by_id(tweet_id_or_url, cfg).await?;
+    let client = build_client(&cfg.network, None)?;
+    fetch_article_with_client(&client, tweet_id_or_url, cfg).await
+}
+
+pub async fn fetch_article_with_client(
+    client: &reqwest::Client,
+    tweet_id_or_url: &str,
+    cfg: &Config,
+) -> Result<(XPost, XArticle)> {
+    let post = match lookup_tweet_outcome_with_client(client, tweet_id_or_url, cfg, true).await? {
+        XLookupOutcome::Found(post) => *post,
+        XLookupOutcome::Missing { id, reason } => {
+            return Err(LssError::Parse {
+                source_name: "x_article".to_string(),
+                message: format!("post {id} is unavailable ({reason})"),
+            });
+        }
+    };
     let article = post.article.clone().ok_or_else(|| LssError::Parse {
         source_name: "x_article".to_string(),
         message: format!("post {} does not contain an attached X Article", post.id),
@@ -381,7 +474,7 @@ async fn search_x_api_v2(
         let remaining = limit - all_posts.len();
         let max_results = remaining.clamp(10, 100);
         let mut url = format!(
-            "{X_API_V2_BASE}/tweets/search/recent?query={}&max_results={max_results}&sort_order={sort_order}&expansions=author_id,attachments.media_keys,referenced_tweets.id&tweet.fields=created_at,lang,public_metrics,entities,note_tweet,referenced_tweets,conversation_id&user.fields=username,name,verified&media.fields=type,url,preview_image_url,alt_text,variants",
+            "{X_API_V2_BASE}/tweets/search/recent?query={}&max_results={max_results}&sort_order={sort_order}&expansions=author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id,in_reply_to_user_id&tweet.fields=created_at,lang,public_metrics,entities,note_tweet,referenced_tweets,conversation_id&user.fields=username,name,verified&media.fields=type,url,preview_image_url,alt_text,variants",
             urlencoding_component(query),
         );
         if let Some(tok) = next_token.as_deref() {
@@ -452,7 +545,7 @@ async fn fetch_tweet_api_v2(
             .map_err(|e| LssError::Config(format!("invalid X API v2 bearer token: {e}")))?,
     );
     let url = format!(
-        "{X_API_V2_BASE}/tweets/{tweet_id}?expansions=author_id,attachments.media_keys,referenced_tweets.id&tweet.fields=created_at,lang,public_metrics,entities,note_tweet,referenced_tweets,conversation_id&user.fields=username,name,verified&media.fields=type,url,preview_image_url,alt_text,variants"
+        "{X_API_V2_BASE}/tweets/{tweet_id}?expansions=author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id,in_reply_to_user_id&tweet.fields=created_at,lang,public_metrics,entities,note_tweet,referenced_tweets,conversation_id&user.fields=username,name,verified&media.fields=type,url,preview_image_url,alt_text,variants"
     );
     let resp = client
         .get(&url)
@@ -791,17 +884,12 @@ fn parse_fxtwitter_tweet_inner(tweet: &Value, fallback_id: &str, nested: bool) -
         .unwrap_or(fallback_id)
         .to_string();
     let raw_text = tweet
-        .pointer("/raw_text/text")
-        .or_else(|| tweet.get("text"))
+        .get("text")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| tweet.pointer("/raw_text/text").and_then(|v| v.as_str()))
         .unwrap_or("");
     let article = parse_fxtwitter_article(tweet);
-    if raw_text.trim().is_empty() && article.is_none() {
-        return Err(LssError::Parse {
-            source_name: "fxtwitter".to_string(),
-            message: "FxTwitter JSON missing 'text' and 'article'".to_string(),
-        });
-    }
 
     let handle = tweet
         .pointer("/author/screen_name")
@@ -867,6 +955,13 @@ fn parse_fxtwitter_tweet_inner(tweet: &Value, fallback_id: &str, nested: bool) -
             })
             .map(Box::new)
     };
+
+    if raw_text.trim().is_empty() && article.is_none() && media.is_empty() && quoted.is_none() {
+        return Err(LssError::Parse {
+            source_name: "fxtwitter".to_string(),
+            message: "FxTwitter JSON missing text, article, media, and quote".to_string(),
+        });
+    }
 
     let display_text = if raw_text.trim().is_empty() {
         article
@@ -1399,46 +1494,62 @@ pub fn parse_oembed_tweet(val: &Value, fallback_id: &str) -> Result<XPost> {
 // Tier 4: Wayback Machine CDX Snapshot Recovery
 // ---------------------------------------------------------------------------
 
+fn wayback_cdx_candidates(handle_hint: Option<&str>, tweet_id: &str) -> Vec<String> {
+    match handle_hint.filter(|h| !h.is_empty()) {
+        Some(h) => vec![
+            format!("x.com/{h}/status/{tweet_id}"),
+            format!("twitter.com/{h}/status/{tweet_id}"),
+        ],
+        None => vec![
+            format!("x.com/i/web/status/{tweet_id}"),
+            format!("twitter.com/i/web/status/{tweet_id}"),
+        ],
+    }
+}
+
 async fn fetch_tweet_wayback(
     client: &reqwest::Client,
     handle_hint: Option<&str>,
     tweet_id: &str,
 ) -> Result<Option<XPost>> {
-    pace_host("web.archive.org", Duration::from_millis(500), X_MAX_WAIT).await?;
-    let pattern = match handle_hint.filter(|h| !h.is_empty()) {
-        Some(h) => format!("x.com/{h}/status/{tweet_id}"),
-        None => format!("twitter.com/*/status/{tweet_id}"),
-    };
-    let cdx = format!(
-        "https://web.archive.org/cdx/search/cdx?url={}&output=json&limit=1&filter=statuscode:200&fastLatest=true",
-        urlencoding_component(&pattern)
-    );
-    let resp = client
-        .get(&cdx)
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "wayback".to_string(),
-            message: e.to_string(),
-        })?;
-    if !resp.status().is_success() {
-        return Ok(None);
+    let mut found: Option<(String, String)> = None;
+    for candidate in wayback_cdx_candidates(handle_hint, tweet_id) {
+        pace_host("web.archive.org", Duration::from_millis(500), X_MAX_WAIT).await?;
+        let cdx = format!(
+            "https://web.archive.org/cdx/search/cdx?url={}&output=json&limit=1&filter=statuscode:200&fastLatest=true",
+            urlencoding_component(&candidate)
+        );
+        let resp = client
+            .get(&cdx)
+            .send()
+            .await
+            .map_err(|e| LssError::Upstream {
+                provider: "wayback".to_string(),
+                message: e.to_string(),
+            })?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let rows: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(arr) = rows.as_array() else {
+            continue;
+        };
+        if arr.len() < 2 {
+            continue;
+        }
+        let ts = arr[1].get(1).and_then(|v| v.as_str()).unwrap_or("");
+        let orig = arr[1].get(2).and_then(|v| v.as_str()).unwrap_or("");
+        if !ts.is_empty() && !orig.is_empty() {
+            found = Some((ts.to_string(), orig.to_string()));
+            break;
+        }
     }
-    let rows: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    let Some(arr) = rows.as_array() else {
+    let Some((ts, orig)) = found else {
         return Ok(None);
     };
-    if arr.len() < 2 {
-        return Ok(None);
-    }
-    let ts = arr[1].get(1).and_then(|v| v.as_str()).unwrap_or("");
-    let orig = arr[1].get(2).and_then(|v| v.as_str()).unwrap_or("");
-    if ts.is_empty() || orig.is_empty() {
-        return Ok(None);
-    }
     let snapshot_url = format!("https://web.archive.org/web/{ts}id_/{orig}");
     let page = client
         .get(&snapshot_url)
@@ -1452,46 +1563,50 @@ async fn fetch_tweet_wayback(
         return Ok(None);
     }
     let html = page.text().await.unwrap_or_default();
-    let (handle, _) = parse_x_url_parts(orig);
-    let extracted = extract_wayback_og_description(&html)
-        .or_else(|| {
-            let stripped = strip_simple_html_tags(&html);
-            let t = stripped.trim();
-            (!t.is_empty()).then(|| t.chars().take(1200).collect())
-        })
-        .unwrap_or_default();
-    if extracted.trim().is_empty() {
+    let (handle, _) = parse_x_url_parts(&orig);
+    let Some(extracted) = extract_wayback_og_description(&html) else {
         return Ok(None);
-    }
+    };
     Ok(Some(XPost {
         id: tweet_id.to_string(),
         url: snapshot_url,
         author_handle: handle,
         text: sanitize_external_text(extracted.trim(), 4000),
-        created_at: Some(ts.to_string()),
+        created_at: Some(ts),
         mode: "wayback".to_string(),
         ..Default::default()
     }))
+}
+
+fn is_x_shell_boilerplate(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "javascript is not available",
+        "javascript is disabled",
+        "something went wrong",
+        "from breaking news and entertainment",
+        "log in to x",
+        "sign up for x",
+        "join the conversation",
+        "don’t miss what’s happening",
+        "don't miss what's happening",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn extract_wayback_og_description(html: &str) -> Option<String> {
     let doc = scraper::Html::parse_document(html);
     for sel_str in [
         "meta[property='og:description']",
-        "meta[name='description']",
-        "title",
+        "meta[name='twitter:description']",
     ] {
         if let Ok(sel) = scraper::Selector::parse(sel_str)
             && let Some(el) = doc.select(&sel).next()
         {
-            let text = if sel_str == "title" {
-                el.text().collect::<Vec<_>>().join(" ")
-            } else {
-                el.value().attr("content").unwrap_or("").to_string()
-            };
-            let trimmed = text.trim();
-            if trimmed.len() >= 8 {
-                return Some(trimmed.to_string());
+            let text = el.value().attr("content").unwrap_or("").trim();
+            if text.len() >= 8 && !is_x_shell_boilerplate(text) {
+                return Some(text.to_string());
             }
         }
     }
@@ -2078,5 +2193,59 @@ mod tests {
             "https://x.com/alice/status/1900000000000000123"
         );
         assert_eq!(posts[0].text, "Hello & welcome");
+    }
+
+    #[test]
+    fn fxtwitter_accepts_media_only_and_quote_only_posts() {
+        let media_only = serde_json::json!({
+            "tweet": {
+                "id": "1900000000000000501",
+                "text": "",
+                "author": { "screen_name": "artist", "name": "Artist" },
+                "media": {
+                    "all": [{ "type": "photo", "url": "https://pbs.twimg.com/media/abc.jpg" }]
+                }
+            }
+        });
+        let post = parse_fxtwitter_tweet(&media_only, "1900000000000000501").unwrap();
+        assert_eq!(post.media_urls, vec!["https://pbs.twimg.com/media/abc.jpg"]);
+
+        let quote_only = serde_json::json!({
+            "tweet": {
+                "id": "1900000000000000502",
+                "text": "",
+                "author": { "screen_name": "curator", "name": "Curator" },
+                "quote": {
+                    "id": "1900000000000000501",
+                    "text": "",
+                    "author": { "screen_name": "artist" },
+                    "media": {
+                        "all": [{ "type": "photo", "url": "https://pbs.twimg.com/media/abc.jpg" }]
+                    }
+                }
+            }
+        });
+        let qp = parse_fxtwitter_tweet(&quote_only, "1900000000000000502").unwrap();
+        assert!(qp.quoted.is_some());
+    }
+
+    #[test]
+    fn wayback_candidates_avoid_wildcards_and_reject_js_shell() {
+        let with_handle = wayback_cdx_candidates(Some("jack"), "20");
+        assert_eq!(
+            with_handle,
+            vec!["x.com/jack/status/20", "twitter.com/jack/status/20"]
+        );
+        let no_handle = wayback_cdx_candidates(None, "20");
+        assert!(no_handle.iter().all(|c| !c.contains('*')));
+
+        let js_shell = r#"<html><head><title>JavaScript is not available.</title><meta property="og:description" content="JavaScript is not available. We’ve detected that JavaScript is disabled."></head><body>Please enable JavaScript</body></html>"#;
+        assert_eq!(extract_wayback_og_description(js_shell), None);
+
+        let real_snap = r#"<html><head><meta property="og:description" content="“just setting up my twttr”"></head></html>"#;
+        assert_eq!(
+            extract_wayback_og_description(real_snap).as_deref(),
+            Some("“just setting up my twttr”")
+        );
     }
 }

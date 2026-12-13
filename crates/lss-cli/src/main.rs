@@ -1120,17 +1120,20 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::X { action } => {
-            if global_private || global_tor {
-                let _ = resolve_transport(
-                    global_private,
-                    global_tor,
-                    false,
-                    None,
-                    &cfg,
-                    Some(&proxies),
-                )
-                .await?;
-            }
+            let transport = resolve_transport(
+                global_private,
+                global_tor,
+                false,
+                None,
+                &cfg,
+                Some(&proxies),
+            )
+            .await?;
+            let client = build_client_with_privacy(
+                &cfg.network,
+                transport.proxy_url.as_deref(),
+                transport.private_mode,
+            )?;
             match action {
                 XAction::Search {
                     query,
@@ -1143,7 +1146,8 @@ async fn run(cli: Cli) -> Result<()> {
                         latest,
                         max_pages,
                     };
-                    let res = x::search_x_with_options(&query, &opts, &cfg, Some(&proxies)).await?;
+                    let res = x::search_x_with_client(&client, &query, &opts, &cfg, Some(&proxies))
+                        .await?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else {
@@ -1164,7 +1168,7 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 XAction::Post { target } => {
-                    let post = x::fetch_post(&target, &cfg).await?;
+                    let post = x::fetch_post_with_client(&client, &target, &cfg).await?;
                     if cli.json {
                         println!(
                             "{}",
@@ -1194,7 +1198,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 XAction::Thread { target, max_depth } => {
-                    let thread = x::fetch_thread(&target, max_depth, &cfg).await?;
+                    let thread =
+                        x::fetch_thread_with_client(&client, &target, max_depth, &cfg).await?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&thread).unwrap());
                     } else {
@@ -1225,7 +1230,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 XAction::Article { target } => {
-                    let (post, article) = x::fetch_article(&target, &cfg).await?;
+                    let (post, article) =
+                        x::fetch_article_with_client(&client, &target, &cfg).await?;
                     if cli.json {
                         println!(
                             "{}",
@@ -1254,17 +1260,20 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Reddit { action } => {
-            if global_private || global_tor {
-                let _ = resolve_transport(
-                    global_private,
-                    global_tor,
-                    false,
-                    None,
-                    &cfg,
-                    Some(&proxies),
-                )
-                .await?;
-            }
+            let transport = resolve_transport(
+                global_private,
+                global_tor,
+                false,
+                None,
+                &cfg,
+                Some(&proxies),
+            )
+            .await?;
+            let client = build_client_with_privacy(
+                &cfg.network,
+                transport.proxy_url.as_deref(),
+                transport.private_mode,
+            )?;
             match action {
                 RedditAction::Search {
                     query,
@@ -1272,9 +1281,15 @@ async fn run(cli: Cli) -> Result<()> {
                     sort,
                     limit,
                 } => {
-                    let res =
-                        reddit::search_reddit(&query, subreddit.as_deref(), &sort, limit, &cfg)
-                            .await?;
+                    let res = reddit::search_reddit_with_client(
+                        &client,
+                        &query,
+                        subreddit.as_deref(),
+                        &sort,
+                        limit,
+                        &cfg,
+                    )
+                    .await?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else {
@@ -1303,7 +1318,10 @@ async fn run(cli: Cli) -> Result<()> {
                     sort,
                     limit,
                 } => {
-                    let res = reddit::fetch_subreddit(&subreddit, &sort, limit, &cfg).await?;
+                    let res = reddit::fetch_subreddit_with_client(
+                        &client, &subreddit, &sort, limit, &cfg,
+                    )
+                    .await?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else {
@@ -1329,7 +1347,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 RedditAction::Thread { target, limit } => {
-                    let res = reddit::fetch_thread(&target, limit, &cfg).await?;
+                    let res =
+                        reddit::fetch_thread_with_client(&client, &target, limit, &cfg).await?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else {
