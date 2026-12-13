@@ -142,6 +142,12 @@ test("MCP server over stdio exposes all 18 tools, manages custom sources, scans 
       "x_search",
     ]);
 
+    const searchTool = listed.tools.find((t) => t.name === "search");
+    const sourcesDesc = searchTool?.inputSchema?.properties?.sources?.description ?? "";
+    for (const token of ["assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
+      assert.ok(sourcesDesc.includes(token), `expected search.sources description to advertise ${token}`);
+    }
+
     // Verify dynamic agent-extensible custom source registration + removal via MCP.
     const addSrc = await mcp.callTool({
       name: "source_manage",

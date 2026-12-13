@@ -1,11 +1,79 @@
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use url::Url;
 
 use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
-use crate::security::sanitize_external_text;
+use crate::security::{sanitize_external_text, strip_tracking_params};
 use crate::types::SearchHit;
+
+fn clean_asset_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    Url::parse(trimmed)
+        .map(|u| strip_tracking_params(&u).to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+pub fn sanitize_archive_query(query: &str) -> String {
+    let stripped: String = query
+        .chars()
+        .map(|ch| match ch {
+            '+' | '-' | '&' | '|' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '"' | '~'
+            | '*' | '?' | ':' | '\\' | '/' => ' ',
+            _ => ch,
+        })
+        .collect();
+    stripped
+        .split_whitespace()
+        .map(|tok| match tok {
+            "AND" | "OR" | "NOT" | "TO" => tok.to_ascii_lowercase(),
+            _ => tok.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn archive_license_label(license_url: &str) -> Option<String> {
+    let parsed = Url::parse(license_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("creativecommons.org")
+        && !host.eq_ignore_ascii_case("www.creativecommons.org")
+    {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let version = |idx: usize| -> Option<&str> {
+        segs.get(idx).copied().filter(|v| {
+            !v.is_empty()
+                && v.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+    };
+    match segs.as_slice() {
+        ["publicdomain", "zero", ..] => Some(match version(2) {
+            Some(ver) => format!("CC0 {ver}"),
+            None => "CC0".to_string(),
+        }),
+        ["publicdomain", "mark", ..] => Some(match version(2) {
+            Some(ver) => format!("Public Domain Mark {ver}"),
+            None => "Public Domain Mark".to_string(),
+        }),
+        ["licenses", code, ..]
+            if !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
+            let upper = code.to_ascii_uppercase();
+            Some(match version(2) {
+                Some(ver) => format!("CC {upper} {ver}"),
+                None => format!("CC {upper}"),
+            })
+        }
+        _ => None,
+    }
+}
 
 fn strip_html_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -97,12 +165,12 @@ pub fn parse_wikimedia_json(
         else {
             continue;
         };
-        let asset_url = ii.get("url").and_then(Value::as_str).unwrap_or("").trim();
-        let desc_url = ii
-            .get("descriptionurl")
-            .and_then(Value::as_str)
-            .unwrap_or(asset_url)
-            .trim();
+        let asset_url = clean_asset_url(ii.get("url").and_then(Value::as_str).unwrap_or(""));
+        let desc_url = clean_asset_url(
+            ii.get("descriptionurl")
+                .and_then(Value::as_str)
+                .unwrap_or(&asset_url),
+        );
         if asset_url.is_empty() && desc_url.is_empty() {
             continue;
         }
@@ -237,12 +305,12 @@ pub fn parse_openverse_json(val: &Value, endpoint: &str, limit: usize) -> Vec<Se
         if hits.len() >= limit {
             break;
         }
-        let asset_url = item.get("url").and_then(Value::as_str).unwrap_or("").trim();
-        let landing = item
-            .get("foreign_landing_url")
-            .and_then(Value::as_str)
-            .unwrap_or(asset_url)
-            .trim();
+        let asset_url = clean_asset_url(item.get("url").and_then(Value::as_str).unwrap_or(""));
+        let landing = clean_asset_url(
+            item.get("foreign_landing_url")
+                .and_then(Value::as_str)
+                .unwrap_or(&asset_url),
+        );
         if asset_url.is_empty() && landing.is_empty() {
             continue;
         }
@@ -341,7 +409,11 @@ pub async fn search_archive_media(
     } else {
         "movies"
     };
-    let scoped_q = format!("({query}) AND mediatype:{mt}");
+    let clean_query = sanitize_archive_query(query);
+    if clean_query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scoped_q = format!("({clean_query}) AND mediatype:{mt}");
     let url = format!(
         "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=licenseurl&rows={}&page=1&output=json",
         urlencoding_component(&scoped_q),
@@ -366,6 +438,17 @@ pub async fn search_archive_media(
         source_name: "archive.org".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("msg")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("archive.org search error");
+        return Err(LssError::Upstream {
+            provider: "archive.org".to_string(),
+            message: sanitize_external_text(msg, 240),
+        });
+    }
     Ok(parse_archive_media_json(&val, mt, limit))
 }
 
@@ -413,6 +496,7 @@ pub fn parse_archive_media_json(val: &Value, mt: &str, limit: usize) -> Vec<Sear
             .get("licenseurl")
             .and_then(Value::as_str)
             .map(|s| sanitize_external_text(s, 200));
+        let license = license_url.as_deref().and_then(archive_license_label);
 
         let mut meta = BTreeMap::new();
         meta.insert("identifier".to_string(), Value::from(id));
@@ -421,14 +505,23 @@ pub fn parse_archive_media_json(val: &Value, mt: &str, limit: usize) -> Vec<Sear
             "download_page".to_string(),
             Value::from(format!("https://archive.org/download/{id}")),
         );
+        if let Some(ref lic) = license {
+            meta.insert("license".to_string(), Value::from(lic.as_str()));
+        }
         if let Some(ref lu) = license_url {
             meta.insert("license_url".to_string(), Value::from(lu.as_str()));
         }
 
+        let snippet = match (license.as_deref(), desc.is_empty()) {
+            (Some(lic), true) => sanitize_external_text(&format!("License: {lic}"), 420),
+            (Some(lic), false) => sanitize_external_text(&format!("License: {lic} | {desc}"), 420),
+            (None, _) => desc,
+        };
+
         hits.push(SearchHit {
             title,
             url: format!("https://archive.org/details/{id}"),
-            snippet: desc,
+            snippet,
             source: source_name.to_string(),
             category: "creative_asset".to_string(),
             published_at: doc
@@ -536,5 +629,90 @@ mod tests {
             hits[0].meta.get("download_page").and_then(Value::as_str),
             Some("https://archive.org/download/apollo-11-launch-1969")
         );
+        assert_eq!(
+            hits[0].meta.get("license").and_then(Value::as_str),
+            Some("Public Domain Mark 1.0")
+        );
+        assert!(
+            hits[0]
+                .snippet
+                .starts_with("License: Public Domain Mark 1.0 | ")
+        );
+    }
+
+    #[test]
+    fn strips_tracking_params_from_wikimedia_and_openverse_urls() {
+        let sample = serde_json::json!({
+            "query": {
+                "pages": {
+                    "7": {
+                        "index": 1,
+                        "title": "File:Ocean_waves.ogv",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/wikipedia/commons/e/ee/Ocean_waves.ogv?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Ocean_waves.ogv?utm_medium=api",
+                            "mime": "application/ogg"
+                        }]
+                    }
+                }
+            }
+        });
+        let hits = parse_wikimedia_json(&sample, Some("video"), 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].meta.get("asset_url").and_then(Value::as_str),
+            Some("https://upload.wikimedia.org/wikipedia/commons/e/ee/Ocean_waves.ogv")
+        );
+        assert_eq!(
+            hits[0].url,
+            "https://commons.wikimedia.org/wiki/File:Ocean_waves.ogv"
+        );
+
+        let ov = serde_json::json!({
+            "results": [{
+                "title": "Rain",
+                "url": "https://cdn.example.org/rain.mp3?utm_source=openverse&keep=1",
+                "foreign_landing_url": "https://freesound.org/s/7/?utm_campaign=ov"
+            }]
+        });
+        let ov_hits = parse_openverse_json(&ov, "audio", 5);
+        assert_eq!(
+            ov_hits[0].meta.get("asset_url").and_then(Value::as_str),
+            Some("https://cdn.example.org/rain.mp3?keep=1")
+        );
+        assert_eq!(ov_hits[0].url, "https://freesound.org/s/7/");
+    }
+
+    #[test]
+    fn sanitizes_archive_lucene_metacharacters_and_dangling_operators() {
+        assert_eq!(sanitize_archive_query("10:30 (rain)"), "10 30 rain");
+        assert_eq!(sanitize_archive_query("music OR"), "music or");
+        assert_eq!(
+            sanitize_archive_query("C++ [test]: \"a\"^2 ~*!"),
+            "C test a 2"
+        );
+        assert_eq!(sanitize_archive_query("  ::: ()  "), "");
+    }
+
+    #[test]
+    fn derives_short_license_labels_from_archive_license_urls() {
+        assert_eq!(
+            archive_license_label("https://creativecommons.org/publicdomain/zero/1.0/").as_deref(),
+            Some("CC0 1.0")
+        );
+        assert_eq!(
+            archive_license_label("https://creativecommons.org/publicdomain/mark/1.0/").as_deref(),
+            Some("Public Domain Mark 1.0")
+        );
+        assert_eq!(
+            archive_license_label("https://creativecommons.org/licenses/by-sa/4.0/deed.en")
+                .as_deref(),
+            Some("CC BY-SA 4.0")
+        );
+        assert_eq!(
+            archive_license_label("http://creativecommons.org/licenses/by/3.0/us/").as_deref(),
+            Some("CC BY 3.0")
+        );
+        assert_eq!(archive_license_label("https://example.com/custom"), None);
     }
 }
