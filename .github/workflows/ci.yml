@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  verify:
+  verify-os:
+    name: verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -45,3 +46,10 @@ jobs:
           else
             ls -lh target/release/lss
           fi
+
+  verify:
+    needs: verify-os
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm all OS checks passed
+        run: echo "All 3 OS verification jobs passed."
