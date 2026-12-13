@@ -2,6 +2,7 @@ pub mod amazon;
 pub mod archives;
 pub mod assets;
 pub mod custom_sources;
+pub mod datasets;
 pub mod knowledge;
 pub mod operators;
 pub mod searxng;
@@ -240,6 +241,34 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                         .map(String::from),
                 );
             }
+            "datasets" | "ml_datasets" => {
+                out.extend(
+                    ["huggingface", "zenodo", "dataverse", "github", "arxiv"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "models" | "ml_models" => {
+                out.extend(
+                    ["hf_models", "github", "arxiv"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+            "ml" | "ai_research" => {
+                out.extend(
+                    [
+                        "huggingface",
+                        "hf_models",
+                        "arxiv",
+                        "openalex",
+                        "github",
+                        "zenodo",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
             other if !other.is_empty() => out.push(other.to_string()),
             _ => {}
         }
@@ -461,6 +490,16 @@ pub async fn meta_search(
                     }
                     "archive_audio" => {
                         assets::search_archive_media(&c, &q, per_source, "audio").await
+                    }
+                    "huggingface" | "hf" | "hf_datasets" => {
+                        datasets::search_huggingface_datasets(&c, &q, per_source).await
+                    }
+                    "hf_models" | "huggingface_models" => {
+                        datasets::search_huggingface_models(&c, &q, per_source).await
+                    }
+                    "zenodo" => datasets::search_zenodo_datasets(&c, &q, per_source).await,
+                    "dataverse" | "harvard_dataverse" => {
+                        datasets::search_harvard_dataverse(&c, &q, per_source).await
                     }
                     "amazon" => {
                         amazon::search_amazon_with_config(
@@ -1149,5 +1188,24 @@ mod tests {
         )];
         let fused = fuse_rrf_for_query("Liquid AI d1-Omni-2B", vec![l1, l2], true);
         assert_eq!(fused[0].title, "Liquid AI d1-Omni-2B Decision Model");
+    }
+
+    #[test]
+    fn expand_sources_supports_datasets_models_and_ml_presets() {
+        let cfg = Config::default();
+        let ds = expand_sources(&["datasets".to_string()], &cfg);
+        assert!(ds.contains(&"huggingface".to_string()));
+        assert!(ds.contains(&"zenodo".to_string()));
+        assert!(ds.contains(&"dataverse".to_string()));
+        assert!(ds.contains(&"arxiv".to_string()));
+
+        let md = expand_sources(&["models".to_string()], &cfg);
+        assert!(md.contains(&"hf_models".to_string()));
+        assert!(md.contains(&"github".to_string()));
+
+        let ml = expand_sources(&["ml".to_string()], &cfg);
+        assert!(ml.contains(&"huggingface".to_string()));
+        assert!(ml.contains(&"hf_models".to_string()));
+        assert!(ml.contains(&"openalex".to_string()));
     }
 }
