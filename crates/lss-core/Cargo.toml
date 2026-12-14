@@ -11,19 +11,25 @@ description = "Ultralightweight Rust search, crawl, archive, X, media, proxy, de
 [dependencies]
 aho-corasick = "1"
 base64 = "0.22"
+cfb = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 futures = "0.3"
+goblin = "0.10"
+md-5 = "0.11"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "socks", "rustls-tls", "charset", "http2"] }
 ring = "0.17"
 scraper = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "fs", "io-util", "sync"] }
 toml = "0.8"
 url = { version = "2", features = ["serde"] }
+yara-x = ">=1.20, <1.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 axum = "0.8"
