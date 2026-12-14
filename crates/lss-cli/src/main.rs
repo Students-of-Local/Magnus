@@ -1917,8 +1917,10 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-            let mut limits = scanner::UnpackLimits::default();
-            limits.max_depth = max_depth;
+            let limits = scanner::UnpackLimits {
+                max_depth,
+                ..Default::default()
+            };
             let opts = scanner::ScanOptions {
                 custom_db: custom_db.as_ref(),
                 yara_engine: yara_engine.as_ref(),
