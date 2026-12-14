@@ -399,16 +399,17 @@ fn unpack_ole2(
         if raw_bytes.is_empty() {
             continue;
         }
-        let child_path = format!("{parent_path}!ole2:{sp}");
+        let normalized_sp = sp.replace('\\', "/");
+        let child_path = format!("{parent_path}!ole2:{normalized_sp}");
 
-        let lower = sp.to_ascii_lowercase();
+        let lower = normalized_sp.to_ascii_lowercase();
         let is_vba_stream = lower.contains("/vba/") || lower.contains("macros/");
         if is_vba_stream && seen.insert(format!("Macro.OLE2.VbaStream:{parent_path}")) {
             findings.push(ThreatFinding {
                 rule: "Macro.OLE2.VbaMacroStorage".to_string(),
                 category: ThreatCategory::MacroPayload,
                 severity: ThreatSeverity::Medium,
-                detail: format!("OLE2 container contains VBA macro stream '{sp}'"),
+                detail: format!("OLE2 container contains VBA macro stream '{normalized_sp}'"),
                 offset: None,
                 container_path: Some(child_path.clone()),
             });
