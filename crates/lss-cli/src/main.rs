@@ -301,16 +301,31 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Ultrafast Rust ClamAV-compatible malware, exploit, zip-bomb, and AI prompt-injection scanner (SIMD Aho-Corasick + SHA-256)
+    /// Ultrafast Rust ClamAV (.cvd/.cld/.hdb/.hsb/.mdb/.ndb/.ldb) + YARA-X + recursive unpacker + PE/ELF/Mach-O + AI prompt-injection scanner
     Scan {
         /// File or directory path to scan (omit when using --text)
         path: Option<PathBuf>,
         /// Scan raw text directly (e.g. scraped page or prompt payload)
         #[arg(long)]
         text: Option<String>,
-        /// Optional ClamAV .hsb (SHA-256) or .ndb (hex body) signature database file
+        /// ClamAV signature file or directory (.cvd, .cld, .hdb, .hsb, .mdb, .ndb, .ldb, .fp)
         #[arg(long)]
         sigs: Option<PathBuf>,
+        /// Auto-load system ClamAV databases (/opt/homebrew/var/lib/clamav or /var/lib/clamav)
+        #[arg(long)]
+        clamav_system: bool,
+        /// Additional YARA-X rule file(s) or directory(ies) (.yar / .yara)
+        #[arg(long = "yara")]
+        yara_rules: Vec<PathBuf>,
+        /// Disable embedded YARA-X ruleset (use only explicit --yara rules if given)
+        #[arg(long)]
+        no_builtin_yara: bool,
+        /// Disable recursive container unpacking (ZIP/DOCX/XLSX/JAR/GZIP/TAR/OLE2/PDF streams)
+        #[arg(long)]
+        no_unpack: bool,
+        /// Maximum recursive container unpack depth (default 5)
+        #[arg(long, default_value_t = 5)]
+        max_depth: usize,
         /// Exit with status code 2 if any threat or prompt-injection finding is detected
         #[arg(long)]
         fail_on_threat: bool,
@@ -1875,21 +1890,48 @@ async fn run(cli: Cli) -> Result<()> {
             path,
             text,
             sigs,
+            clamav_system,
+            yara_rules,
+            no_builtin_yara,
+            no_unpack,
+            max_depth,
             fail_on_threat,
             no_hash,
         } => {
             let custom_db = match sigs.as_deref() {
                 Some(p) => Some(CustomSigDb::load_clamav_file(p)?),
+                None if clamav_system => match CustomSigDb::load_system_clamav() {
+                    Some(res) => Some(res?),
+                    None => {
+                        return Err(LssError::Io {
+                            path: "/opt/homebrew/var/lib/clamav".to_string(),
+                            message: "no system ClamAV database directory found".to_string(),
+                        });
+                    }
+                },
                 None => None,
             };
-            let compute_sha256 = !no_hash;
+            let yara_engine = if !yara_rules.is_empty() {
+                let refs: Vec<&std::path::Path> = yara_rules.iter().map(|p| p.as_path()).collect();
+                Some(scanner::YaraEngine::from_paths(&refs, !no_builtin_yara)?)
+            } else {
+                None
+            };
+            let limits = scanner::UnpackLimits {
+                max_depth,
+                ..Default::default()
+            };
+            let opts = scanner::ScanOptions {
+                custom_db: custom_db.as_ref(),
+                yara_engine: yara_engine.as_ref(),
+                use_builtin_yara: !no_builtin_yara && !no_hash,
+                compute_sha256: !no_hash,
+                unpack_containers: !no_unpack && !no_hash,
+                inspect_binaries: !no_hash,
+                unpack_limits: limits,
+            };
             if let Some(raw_text) = text {
-                let report = scanner::scan_bytes_with_options(
-                    raw_text.as_bytes(),
-                    "<text>",
-                    custom_db.as_ref(),
-                    compute_sha256,
-                );
+                let report = scanner::scan_bytes_advanced(raw_text.as_bytes(), "<text>", &opts);
                 let infected = !report.clean;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1902,18 +1944,19 @@ async fn run(cli: Cli) -> Result<()> {
                         report.findings.len()
                     );
                     for f in &report.findings {
-                        println!("  [{:?}] {}: {}", f.severity, f.rule, f.detail);
+                        let loc = f
+                            .container_path
+                            .as_deref()
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default();
+                        println!("  [{:?}] {}{}: {}", f.severity, f.rule, loc, f.detail);
                     }
                 }
                 if fail_on_threat && infected {
                     std::process::exit(2);
                 }
             } else if let Some(target_path) = path {
-                let batch = scanner::scan_path_with_options(
-                    &target_path,
-                    custom_db.as_ref(),
-                    compute_sha256,
-                )?;
+                let batch = scanner::scan_path_advanced(&target_path, &opts)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&batch).unwrap());
                 } else {
@@ -1929,7 +1972,15 @@ async fn run(cli: Cli) -> Result<()> {
                         if !r.clean {
                             println!("  [THREAT] {} ({})", r.target, r.detected_magic);
                             for f in &r.findings {
-                                println!("    - [{:?}] {}: {}", f.severity, f.rule, f.detail);
+                                let loc = f
+                                    .container_path
+                                    .as_deref()
+                                    .map(|c| format!(" [{c}]"))
+                                    .unwrap_or_default();
+                                println!(
+                                    "    - [{:?}] {}{}: {}",
+                                    f.severity, f.rule, loc, f.detail
+                                );
                             }
                         }
                     }
