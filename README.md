@@ -131,6 +131,12 @@ lss crawl "https://docs.rs/tokio" --depth 2 --max-pages 15 --include "/tokio" --
 lss map "https://example.org" --limit 100 --json
 ```
 
+#### Find text on a scan locally
+
+Run `lss ocr scan.pdf --local-find "station 37" --max-pages 8 --json` for a case-insensitive phrase on one line. Use a regular local PDF, PNG or JPEG up to 32 MiB. Stills are capped at 16 megapixels and 8192 pixels per side. This path always uses English Tesseract and bypasses configured model endpoints. PDFs additionally need Poppler's `pdfinfo` and `pdftoppm`. Up to three pages run at a time. A failed page fails the lookup. The default is eight pages, with a maximum of 40. Compare `pages_searched` with `total_pages` before concluding anything about coverage.
+
+Results include up to 12 matching lines in page order. The one-based page and top-left pixel rectangle `line_xywh` refer to the rendered `image_size`. PDF pages use a 2048-pixel long edge. The box covers the line, and `clipped` flags a shortened excerpt. Verify the underlying scan. OCR can misread digits or split words. Empty results mean no recognized match in the pages searched.
+
 ### 4. Liquid AI `d1-Omni-2B` multimodal decision engine
 
 `lss decide` and `--rerank` speak Liquid AI's `/v1/systemone` endpoint directly over local `llama-server` (`llama.cpp` b11960 / v0.8.0+) to evaluate `noul`, `choice`, and `score` questions over text, JSON, images, audio clips, and video files in a single forward pass.

@@ -67,6 +67,8 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss scrape "https://example.com/article" --raw-html --json
    lss extract "https://example.com/page" --fields "title,author,date,price,license,summary" --json
    lss ocr ./scan.pdf --mode grounding --json
+   # Local literal line lookup. Check the page limit and reported boxes.
+   lss ocr ./scan.pdf --local-find "station 37" --max-pages 8 --json
    lss ingest "https://arxiv.org/pdf/1706.03762" --query "multi-head attention" --top-chunks 4 --json
    lss index "https://arxiv.org/pdf/1706.03762" --json
    lss recall "multi-head attention" --json

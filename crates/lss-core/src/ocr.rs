@@ -715,3 +715,336 @@ mod tests {
         assert!(md.contains("| 2025 | $12M |"));
     }
 }
+
+/// A bounded local-only search. Input and output stay on pipes, even for PDFs.
+pub async fn find_local(path: &std::path::Path, text: &str, max_pages: usize) -> Result<Value> {
+    use tokio::io::AsyncReadExt;
+    let started = Instant::now();
+    let bad = || {
+        LssError::InvalidArgument {
+        field: "local-find".into(),
+        message: "expected a local PDF, PNG or JPEG up to 32 MiB, 1..40 pages and a 1..120 character phrase".into(),
+    }
+    };
+    let needle = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let limit = 32 * 1024 * 1024;
+    if needle.is_empty()
+        || needle.chars().count() > 120
+        || !(1..=40).contains(&max_pages)
+        || !tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() <= limit)
+    {
+        return Err(bad());
+    }
+    let mut data = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|_| bad())?
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .await
+        .map_err(|_| bad())?;
+    if data.len() as u64 > limit {
+        return Err(bad());
+    }
+    let pdf = data.starts_with(b"%PDF-");
+    let total = if pdf {
+        let info = local_pipe("pdfinfo", &["-"], &data, 128 * 1024).await?;
+        pdf_page_count(&info).ok_or_else(bad)?
+    } else if bounded_still(&data) {
+        1
+    } else {
+        return Err(bad());
+    };
+    let count = total.min(max_pages);
+    let mut results = stream::iter(1..=count)
+        .map(|page| {
+            let data = &data;
+            let needle = &needle;
+            async move {
+                let png;
+                let input = if pdf {
+                    let n = page.to_string();
+                    png = local_pipe(
+                        "pdftoppm",
+                        &[
+                            "-png",
+                            "-singlefile",
+                            "-scale-to",
+                            "2048",
+                            "-f",
+                            &n,
+                            "-l",
+                            &n,
+                            "-",
+                        ],
+                        data,
+                        20 * 1024 * 1024,
+                    )
+                    .await?;
+                    &png
+                } else {
+                    data
+                };
+                let tsv = local_pipe(
+                    "tesseract",
+                    &["stdin", "stdout", "--psm", "3", "-l", "eng", "tsv"],
+                    input,
+                    4 * 1024 * 1024,
+                )
+                .await?;
+                match_lines(page, &tsv, needle)
+            }
+        })
+        .buffered(3);
+    let mut hits = Vec::new();
+    let mut found = 0;
+    while let Some(page) = results.next().await {
+        let matches = page?;
+        found += matches.len();
+        hits.extend(matches.into_iter().take(12 - hits.len()));
+    }
+    Ok(
+        json!({"engine":"tesseract","safety_notice":UNTRUSTED_DATA_NOTICE,
+        "pages_searched":count,"total_pages":total,"omitted_lines":found-hits.len(),
+        "matches":hits,"elapsed_ms":started.elapsed().as_millis()}),
+    )
+}
+
+async fn local_pipe(tool: &str, args: &[&str], data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let failed = || LssError::Upstream {
+        provider: tool.into(),
+        message: "local process missing, failed, timed out or exceeded output limit".into(),
+    };
+    let mut child = Command::new(tool)
+        .args(args)
+        .env("OMP_THREAD_LIMIT", "1")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| failed())?;
+    let mut input = child.stdin.take().ok_or_else(failed)?;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(failed)?
+        .take(limit as u64 + 1);
+    let mut diagnostics = child.stderr.take().ok_or_else(failed)?.take(8193);
+    let mut stderr = Vec::new();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let write = async move { input.write_all(data).await };
+        let (_, n, errors) = tokio::try_join!(
+            write,
+            out.read_to_end(&mut buf),
+            diagnostics.read_to_end(&mut stderr)
+        )
+        .map_err(|_| failed())?;
+        // Poppler can return a blank raster and exit zero on a broken image.
+        // Never forward document-controlled diagnostics to the caller.
+        if errors > 8192 || (tool != "tesseract" && !stderr.is_empty()) {
+            return Err(failed());
+        }
+        if n == 0 || n > limit || !child.wait().await.map_err(|_| failed())?.success() {
+            return Err(failed());
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| failed())?
+}
+
+fn match_lines(page: usize, tsv: &[u8], needle: &str) -> Result<Vec<Value>> {
+    use crate::security::wrap_untrusted_content;
+    let malformed = || LssError::Parse {
+        source_name: "tesseract".into(),
+        message: "invalid line coordinates".into(),
+    };
+    let tsv = std::str::from_utf8(tsv).map_err(|_| malformed())?;
+    let mut size = None;
+    let mut bbox = None;
+    let mut line_id = None;
+    let mut words = Vec::new();
+    let mut matches = Vec::new();
+    for row in tsv.lines().skip(1).chain(std::iter::once("")) {
+        let cells: Vec<_> = row.splitn(12, '\t').collect();
+        if !row.is_empty()
+            && (cells.len() != 12 || !matches!(cells[0], "1" | "2" | "3" | "4" | "5"))
+        {
+            return Err(malformed());
+        }
+        if cells[0] == "5" {
+            if bbox.is_none() || line_id.as_deref() != Some(&cells[1..5]) {
+                return Err(malformed());
+            }
+            words.push(*cells.get(11).ok_or_else(malformed)?);
+            continue;
+        }
+        if let Some(rect) = bbox.take() {
+            let line = words.join(" ");
+            if line.to_lowercase().contains(needle) {
+                let safe = sanitize_external_text(&line, 240);
+                matches.push(json!({"page":page,"image_size":size,"line_xywh":rect,
+                    "text":wrap_untrusted_content("OCR",&safe),"clipped":line.chars().count()>240}));
+            }
+            words.clear();
+        }
+        if !matches!(cells[0], "1" | "4") {
+            continue;
+        }
+        let coord = |i: usize| {
+            cells
+                .get(i)
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(malformed)
+        };
+        let (x, y, w, h) = (coord(6)?, coord(7)?, coord(8)?, coord(9)?);
+        if w == 0 || h == 0 {
+            return Err(malformed());
+        }
+        if cells[0] == "1" {
+            if size.replace([w, h]).is_some() {
+                return Err(malformed());
+            }
+        } else {
+            let [iw, ih] = size.ok_or_else(malformed)?;
+            if w > iw || h > ih || x > iw - w || y > ih - h {
+                return Err(malformed());
+            }
+            bbox = Some([x, y, w, h]);
+            line_id = Some(cells[1..5].to_vec());
+        }
+    }
+    size.ok_or_else(malformed)?;
+    Ok(matches)
+}
+
+#[test]
+fn local_lines_preserve_page_and_region() {
+    let input = "header\n1\t1\t0\t0\t0\t0\t0\t0\t200\t300\t-1\t\n4\t1\t1\t1\t1\t0\t10\t20\t80\t12\t-1\t\n5\t1\t1\t1\t1\t1\t10\t20\t80\t12\t91\tMap\n5\t1\t1\t1\t1\t2\t10\t20\t80\t12\t91\t7319";
+    let hits = match_lines(3, input.as_bytes(), "map 7319").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["page"], 3);
+    assert_eq!(hits[0]["line_xywh"], json!([10, 20, 80, 12]));
+    assert!(
+        hits[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[BEGIN UNTRUSTED")
+    );
+    assert!(match_lines(3, input.replace("5\t1", "5x\t1").as_bytes(), "map").is_err());
+    assert!(match_lines(3, input.as_bytes(), "7318").unwrap().is_empty());
+    assert!(match_lines(3, input.replace("200", "50").as_bytes(), "map").is_err());
+}
+// Bound decoded stills before starting Tesseract. Parse only the PNG IHDR
+// or JPEG start-of-frame marker. Unknown formats fail closed.
+fn bounded_still(data: &[u8]) -> bool {
+    fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+            let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+            return Some((w, h));
+        }
+        let mut rest = data.strip_prefix(&[0xff, 0xd8])?;
+        while rest.first() == Some(&0xff) {
+            while rest.first() == Some(&0xff) {
+                rest = &rest[1..];
+            }
+            let (tag, body) = rest.split_first()?;
+            let read = |n| Some(u16::from_be_bytes(body.get(n..n + 2)?.try_into().ok()?));
+            let len = usize::from(read(0)?);
+            if len < 2 || len > body.len() {
+                return None;
+            }
+            match *tag {
+                0xc0..=0xc2 if len >= 8 => return Some((read(5)?.into(), read(3)?.into())),
+                0xda | 0xd9 => return None,
+                _ => rest = &body[len..],
+            }
+        }
+        None
+    }
+    dimensions(data).is_some_and(|(w, h)| {
+        (1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 16_000_000
+    })
+}
+
+fn pdf_page_count(data: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut counts = text.lines().filter_map(|s| s.strip_prefix("Pages:"));
+    let count = counts.next()?.trim().parse().ok()?;
+    (counts.next().is_none() && count > 0).then_some(count)
+}
+
+#[test]
+fn reject_oversized_stills_and_ambiguous_page_counts() {
+    let png = |n: u32| {
+        [
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(),
+            &n.to_be_bytes(),
+            &n.to_be_bytes(),
+        ]
+        .concat()
+    };
+    assert!(bounded_still(&png(4000)));
+    assert!(!bounded_still(&png(4001)));
+    assert!(!bounded_still(&png(20000)));
+    assert!(!bounded_still(&png(0)));
+    let jpg = [
+        0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 8, 8, 0, 32, 0, 64, 1,
+    ];
+    assert!(bounded_still(&jpg));
+    assert!(!bounded_still(&jpg[..13]));
+    assert_eq!(pdf_page_count(b"Pages: 1\nPages: 8\n"), None);
+    assert_eq!(pdf_page_count(b"Title: Atlas\nPages: 8\n"), Some(8));
+}
+
+#[tokio::test]
+async fn missing_pdf_image_is_a_failed_lookup() {
+    for name in ["pdfinfo", "pdftoppm", "tesseract"] {
+        if Command::new(name).arg("-v").output().await.is_err() {
+            return;
+        }
+    }
+    let make_pdf = |commands: &str| {
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        let content = format!(
+            "<< /Length {} >>\nstream\n{commands}\nendstream",
+            commands.len()
+        );
+        for obj in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R >>",
+            &content,
+        ] {
+            offsets.push(pdf.len());
+            pdf += &format!("{} 0 obj\n{obj}\nendobj\n", offsets.len());
+        }
+        let start = pdf.len();
+        pdf += "xref\n0 5\n0000000000 65535 f \n";
+        for pos in offsets {
+            pdf += &format!("{pos:010} 00000 n \n");
+        }
+        pdf + &format!("trailer << /Root 1 0 R /Size 5 >>\nstartxref\n{start}\n%%EOF\n")
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.pdf");
+    std::fs::write(&path, make_pdf("q Q")).unwrap();
+    assert_eq!(
+        find_local(&path, "example", 1).await.unwrap()["matches"],
+        json!([])
+    );
+    std::fs::write(&path, make_pdf("q /Missing Do Q")).unwrap();
+    assert!(find_local(&path, "example", 1).await.is_err());
+}
