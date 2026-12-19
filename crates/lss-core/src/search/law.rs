@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 fn citation(code: &str, query: &str) -> Option<String> {
     let parts: Vec<_> = query.split_whitespace().filter(|s| *s != "§").collect();
     let numeric = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|c| c.is_ascii_digit());
-    let tag = |s: &str| (2..=8).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphabetic());
+
     let section = parts.last()?.trim_start_matches('§');
     if section.len() > 40
         || !section.starts_with(|c: char| c.is_ascii_digit())
@@ -40,15 +40,29 @@ fn citation(code: &str, query: &str) -> Option<String> {
         ("va", [_]) if section.contains('-') => {
             Some(format!("https://law.lis.virginia.gov/vacode/{section}/"))
         }
-        ("ca", [book, _]) if tag(book) => Some(format!(
-            "https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode={}&sectionNum={section}.",
-            book.to_ascii_uppercase()
-        )),
-        ("ny", [book, _]) if tag(book) => Some(format!(
-            "https://www.nysenate.gov/legislation/laws/{}/{}",
-            book.to_ascii_uppercase(),
-            section.to_ascii_uppercase()
-        )),
+        ("ca", [book, _])
+            if matches!(
+                book.to_ascii_uppercase().as_str(),
+                "CIV" | "PEN" | "CCP" | "LAB" | "GOV" | "VEH" | "EDC" | "BPC" | "FAM" | "HSC"
+            ) =>
+        {
+            Some(format!(
+                "https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode={}&sectionNum={section}.",
+                book.to_ascii_uppercase()
+            ))
+        }
+        ("ny", [book, _])
+            if matches!(
+                book.to_ascii_uppercase().as_str(),
+                "RPP" | "RPA" | "PEN" | "CPL" | "CVP" | "LAB" | "EDN" | "GBS" | "VTL"
+            ) =>
+        {
+            Some(format!(
+                "https://www.nysenate.gov/legislation/laws/{}/{}",
+                book.to_ascii_uppercase(),
+                section.to_ascii_uppercase()
+            ))
+        }
         _ => None,
     }
 }
@@ -110,18 +124,29 @@ pub(super) async fn search(
         message: "jurisdiction index unavailable. Search for directory to get the code portal."
             .into(),
     };
+    if super::operators::is_engine_suspended("bing") {
+        return Err(failed());
+    }
     let body = fetch(format!(
         "https://www.bing.com/search?format=rss&count=25&q={terms}"
     ))
     .await
+    .inspect_err(|_| super::operators::record_engine_outcome("bing", false))
     .map_err(|_| failed())?;
     if body.status != 200 {
+        super::operators::record_engine_outcome("bing", false);
         return Err(failed());
     }
     let xml = std::str::from_utf8(&body.bytes).map_err(|_| failed())?;
-    if !xml.contains("<rss") || !xml.contains("</rss>") {
+    if !xml.contains("<rss")
+        || !xml.contains("</rss>")
+        || xml.matches("<item>").count() != xml.matches("</item>").count()
+        || xml.matches("<channel>").count() != xml.matches("</channel>").count()
+    {
+        super::operators::record_engine_outcome("bing", false);
         return Err(failed());
     }
+    super::operators::record_engine_outcome("bing", true);
     Ok(super::web::parse_bing_rss(xml, 25)
         .into_iter()
         .filter(|hit| scoped(&hit.url, host))
@@ -154,7 +179,16 @@ mod tests {
             ("wa", "59.18.060"),
             ("oh", "3105.01"),
         ] {
-            assert!(citation(key, text).is_some());
+            let host = match key {
+                "ca" => "leginfo.legislature.ca.gov",
+                "va" => "law.lis.virginia.gov",
+                "ny" => "www.nysenate.gov",
+                "wa" => "app.leg.wa.gov",
+                "oh" => "codes.ohio.gov",
+                _ => unreachable!(),
+            };
+            assert!(scoped(&citation(key, text).unwrap(), host));
+            assert!(scoped(SITES.iter().find(|x| x.0 == key).unwrap().2, host));
         }
         for text in [
             "17 USC 10/7",
@@ -239,4 +273,54 @@ async fn focused_lookup_keeps_the_good_jurisdiction_and_reports_the_bad_one() {
     assert_eq!(d.hits[0].source, "law:wa");
     assert_eq!(d.diagnostics.len(), 2);
     assert!(d.diagnostics.iter().any(|r| r.source == "law:xx" && !r.ok));
+}
+
+#[test]
+fn bills_and_keywords_do_not_form_code_citations() {
+    for state in ["ca", "ny"] {
+        for q in ["AB 1234", "SB 42", "rent 2026", "chapter 7", "taxes 2026"] {
+            assert_eq!(citation(state, q), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legal_fusion_keeps_the_jurisdiction_in_either_order() {
+    let rows = search("law:oh", "3105.01", 1, async |_| panic!())
+        .await
+        .unwrap();
+    let mut generic = rows[0].clone();
+    generic.meta.clear();
+    generic.source = "bing".into();
+    generic.category = "web".into();
+    generic.published_at = Some("unknown".into());
+    generic.snippet = "news".repeat(80);
+    for list in [
+        vec![generic.clone(), rows[0].clone()],
+        vec![rows[0].clone(), generic],
+    ] {
+        let fused = super::fuse_rrf(vec![list], false);
+        assert_eq!(fused[0].meta["jurisdiction"], "Ohio");
+        assert_eq!(fused[0].category, "legal_locator");
+        assert_eq!(fused[0].published_at, None);
+        assert_eq!(fused[0].snippet, rows[0].snippet);
+    }
+}
+
+#[tokio::test]
+async fn malformed_source_does_not_share_valid_cached_results() {
+    let mut opts = super::SearchOptions {
+        sources: vec!["law:oh".into(), "law:wa".into()],
+        ..Default::default()
+    };
+    let run = async |opts: &super::SearchOptions| {
+        super::meta_search("directory", &Default::default(), None, opts)
+            .await
+            .unwrap()
+    };
+    assert_eq!(run(&opts).await.hits.len(), 2);
+    opts.sources = vec!["law:oh,law:wa".into()];
+    let bad = run(&opts).await;
+    assert!(bad.hits.is_empty());
+    assert!(!bad.diagnostics[0].ok);
 }

@@ -327,7 +327,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = opts.no_cache || transport.private_mode;
+    let effective_no_cache =
+        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -863,8 +864,14 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
+            if hit.source.starts_with("law:") {
+                hit.score = existing.score + rrf_delta;
+                hit.source = format!("{}+{}", hit.source, existing.source);
+                *existing = hit;
+                continue;
+            }
             existing.score += rrf_delta;
-            if existing.snippet.len() < hit.snippet.len() {
+            if !existing.source.starts_with("law:") && existing.snippet.len() < hit.snippet.len() {
                 existing.snippet = hit.snippet;
             }
             if !existing.source.contains(&hit.source) {
