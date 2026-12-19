@@ -70,7 +70,8 @@ pub(super) async fn search(
         else {
             continue;
         };
-        let Some(url) = citation("oh", id) else {
+        let Some(url) = citation("oh", id).filter(|url| url.ends_with(&format!("section-{id}")))
+        else {
             continue;
         };
         let title = text(link, 300);
@@ -106,7 +107,25 @@ pub(super) async fn search(
         return Err(unavailable());
     }
     let key = phrase.to_lowercase();
-    rows.sort_by_key(|h| !h.title.to_lowercase().contains(&key));
+    let phrase = regex::Regex::new(&format!(
+        r"(?i)(?:^|[^[:alnum:]]){}(?:$|[^[:alnum:]])",
+        regex::escape(&key)
+    ))
+    .map_err(|_| unavailable())?;
+    rows.sort_by_key(|h| {
+        let title = h
+            .title
+            .split_once(" | ")
+            .map_or("", |(_, v)| v)
+            .trim_end_matches('.');
+        if title.eq_ignore_ascii_case(&key) {
+            0
+        } else if phrase.is_match(title) {
+            1
+        } else {
+            2
+        }
+    });
     rows.truncate(limit);
     Ok(rows)
 }
@@ -166,6 +185,51 @@ mod tests {
                 "https://codes.ohio.gov/ohio-revised-code/section-234.56"
             );
             assert_eq!(rows[0].meta["verified_in_force"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_exact_title_and_require_matching_canonical_sections() {
+        let rows = table(&[
+            (
+                "/ohio-revised-code/section-123.45",
+                "Section 123.45 | Parental obligations",
+            ),
+            (
+                "/ohio-revised-code/section-345.67",
+                "Section 345.67 | Rent in court",
+            ),
+            (
+                "/ohio-revised-code/section-§123.45",
+                "Section §123.45 | Rent",
+            ),
+            ("/ohio-revised-code/section-234.56", "Section 111.11 | Rent"),
+            (
+                "/ohio-revised-code/section-234.56",
+                "Section 234.56 | Rent.",
+            ),
+            (
+                "/ohio-revised-code/section-234.56",
+                "Section 234.56 | Rent.",
+            ),
+        ]);
+        for limit in [1, 10] {
+            let hits = search("rent", limit, BTreeMap::new(), async |url| {
+                page(url, &rows).map(|mut b| {
+                    b.bytes = String::from_utf8(b.bytes)
+                        .unwrap()
+                        .replace("&quot;rent &amp; fees&quot;", "rent")
+                        .into_bytes();
+                    b
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(hits.len(), limit.min(3));
+            assert_eq!(hits[0].meta["section"], "234.56");
+            if limit > 1 {
+                assert_eq!(hits[1].meta["section"], "345.67");
+            }
         }
     }
 

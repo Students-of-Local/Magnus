@@ -331,7 +331,11 @@ pub async fn meta_search(
         opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
-        "search",
+        if sources.iter().any(|s| s == "law:oh") {
+            "search-ohio-direct"
+        } else {
+            "search"
+        },
         &[
             query,
             &sources.join(","),
