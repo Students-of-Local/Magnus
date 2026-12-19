@@ -27,7 +27,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .array(z.string())
         .optional()
         .describe(
-          "Use builtin:frontier alone for broad public discovery. Other sources: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Use one source alone for broad discovery (builtin:frontier) or recent posts (reddit:NAME). Sources: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),

@@ -45,6 +45,7 @@ impl Default for ResearchOptions {
 
 fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<String>)> {
     if crate::search::frontier::selected(&opts.sources)
+        || crate::search::community::explicit(&opts.sources)
         || crate::search::youtube::selected(&opts.sources)
         || crate::search::law_lookup(&opts.sources)
         || !(opts.auto_research || opts.hidden_gems)
@@ -58,6 +59,8 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
 fn frontier_suppresses_all_generated_queries() {
     let mut opts = ResearchOptions::default();
     assert!(!automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["reddit:rust".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["builtin:youtube".into()];
     assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["builtin:frontier".into()];
@@ -81,6 +84,7 @@ pub async fn deep_research(
 
     // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
     let wide = crate::search::frontier::selected(&opts.sources);
+    let community = crate::search::community::explicit(&opts.sources);
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
         limit: opts.limit.max(10),
@@ -146,14 +150,18 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = if wide {
+    let mut fused = if wide || community {
         all_lists.remove(0)
     } else {
         fuse_rrf_for_query(query, all_lists, opts.hidden_gems)
     };
     let mut reranked_with_liquid = false;
 
-    if opts.rerank_with_liquid && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {
+    if !community
+        && opts.rerank_with_liquid
+        && !fused.is_empty()
+        && liquid::check_health(&cfg.liquid).await
+    {
         let top_n = fused.len().min(16);
         if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
             .await

@@ -61,6 +61,19 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(len(self.cli("search", "piano", "--source", "youtube")["hits"]), 1)
         self.assertEqual(self.cli("search", "piano OR action")["hits"], [])
 
+    def test_long_comment_id_survives_thread_and_link_import(self):
+        cid = "c123456789012"
+        doc = dict(thread, comments=[dict(id=cid, body="mallet")])
+        self.cli("add", "thread", doc=doc)
+        url = post + "_/" + cid + "/"
+        self.cli("add", "links", doc=dict(hits=[dict(title="damper", url=url, snippet="felt")]))
+        for term in ("mallet", "damper"):
+            self.assertEqual(self.cli("search", term)["hits"][0]["url"], url)
+        for invalid in ("../" + cid, cid + "abcd"):
+            doc["comments"][0]["id"] = invalid
+            self.cli("add", "thread", doc=doc, ok=False)
+        self.assertTrue(self.cli("search", "mallet")["hits"])
+
     def test_atomic_replacement_and_deduplication(self):
         for name in ("copy", "original"):
             self.cli("add", name, doc=clip)
