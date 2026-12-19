@@ -201,8 +201,9 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((html, "browserless_cdp".to_string())));
     }
 
-    // Tier 2: Explicitly configured Local Studio Use CLI (only when not private_mode, as CLI has no proxy flag)
-    if !private_mode
+    // The CLI and HTTP renderer cannot enforce a requested proxy.
+    let direct = !private_mode && proxy_url.is_none();
+    if direct
         && let Some(bin) = browser_cfg
             .local_studio_browser_bin
             .as_deref()
@@ -212,7 +213,7 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((text, cli_kind(bin).to_string())));
     }
 
-    if let Some(bin) = automatic_lsc(browser_cfg, private_mode, find_in_path)
+    if let Some(bin) = automatic_lsc(browser_cfg, !direct, find_in_path)
         && let Ok(html) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
         && !html.trim().is_empty()
     {
@@ -228,7 +229,7 @@ pub async fn fetch_via_browser_escalation_with_transport(
     }
 
     // Tier 5: Generic HTTP renderer (e.g. Lightpanda / Splash)
-    if !private_mode
+    if direct
         && let Some(renderer) = browser_cfg
             .renderer_url
             .as_deref()
@@ -485,6 +486,75 @@ async fn fetch_via_local_studio_use(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_rendering_respects_transport_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        // A child test gets its own PATH. Other tests can discover browsers concurrently.
+        if let Ok(mode) = std::env::var("LSS_TEST_RENDER_CASE") {
+            let proxy = (mode == "proxy").then_some("socks5h://127.0.0.1:1234");
+            let (html, kind) = fetch_via_browser_escalation_with_transport(
+                "https://example.org/",
+                &BrowserConfig::default(),
+                &NetworkConfig::default(),
+                proxy,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                kind,
+                if mode == "auto" {
+                    "local_studio_computer"
+                } else {
+                    "headless_chromium"
+                }
+            );
+            assert_eq!(
+                html.contains("--proxy-server=socks5://127.0.0.1:1234"),
+                proxy.is_some()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            (
+                "lsc",
+                r#"echo called > "$PATH/called"
+[ "$LSS_TEST_RENDER_CASE" != fallback ] || exit 1
+echo '<main>LSC</main>'"#,
+            ),
+            ("chromium", r#"printf '%0250d %s' 0 "$*""#),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for mode in ["proxy", "auto", "fallback"] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "crawl::browser::tests::automatic_rendering_respects_transport_and_fallback",
+                ])
+                .env("PATH", dir.path())
+                .env("LSS_TEST_RENDER_CASE", mode)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            let called = dir.path().join("called");
+            assert_eq!(called.exists(), mode != "proxy");
+            if called.exists() {
+                std::fs::remove_file(called).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn public_auto_rendering_uses_only_lsc_and_preserves_explicit_chrome() {
