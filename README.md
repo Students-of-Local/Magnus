@@ -88,6 +88,21 @@ Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bi
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
+#### Offline public-domain book search
+
+For a local index, use Python 3.11+ with SQLite FTS5. Download the [official RDF feed](https://www.gutenberg.org/cache/epub/feeds/rdf-files.tar.zip) from [Project Gutenberg](https://www.gutenberg.org/ebooks/offline_catalogs.html). Supply its Last-Modified date. For example, for a November 15 snapshot run the following from the checkout.
+
+```sh
+python3 scripts/build_catalog.py /path/to/rdf-files.tar.zip 2026-11-15
+python3 scripts/lss-library --author Austen --language en "pride and prejudice"
+python3 scripts/lss-library id:1342
+python3 -B scripts/check-library.py
+```
+
+Build from a trusted, completed download in a private checkout. Keep the source file unchanged during import. Record the printed count and SHA-256 digest. Rerun to update `data/gutenberg.db` atomically. Keep the old feed for rollback. An invalid archive, insufficient space or fewer than 10,000 qualifying IDs blocks replacement. The tool accepts one raw TAR in a ZIP up to 350 MB, up to 5 GB expanded, 300,000 regular RDF files of at most 8 MB each and a 256 MiB index.
+
+Only records marked Text and public domain in the US qualify. The date is the ebook release. Check the actual edition, rights notice and local law. The companion searches metadata offline using literal words across title, author, subjects and language. It ranks up to 100 candidates. Results default to four. `--limit` allows 1 through 20. The 16 KiB JSON budget drops whole results and counts these in `omitted`. No network fallback.
+
 ### 2. Zero-ban social and forum engine (X, Reddit, Bluesky)
 
 Every social connector avoids cookie hijacking and ban-prone internal scraping endpoints, and applies polite per-host pacing plus `Retry-After` cooldowns:

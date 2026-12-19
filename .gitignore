@@ -7,3 +7,5 @@
 *.log
 .DS_Store
 config.local.toml
+
+/data/gutenberg.db
