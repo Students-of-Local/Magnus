@@ -755,15 +755,8 @@ pub async fn find_local(path: &std::path::Path, text: &str, max_pages: usize) ->
     let pdf = data.starts_with(b"%PDF-");
     let total = if pdf {
         let info = local_pipe("pdfinfo", &["-"], &data, 128 * 1024).await?;
-        std::str::from_utf8(&info)
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
-            })
-            .filter(|n| *n > 0)
-            .ok_or_else(bad)?
-    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") || data.starts_with(b"\xff\xd8\xff") {
+        pdf_page_count(&info).ok_or_else(bad)?
+    } else if bounded_still(&data) {
         1
     } else {
         return Err(bad());
@@ -871,6 +864,11 @@ fn match_lines(page: usize, tsv: &[u8], needle: &str) -> Result<Vec<Value>> {
     let mut matches = Vec::new();
     for row in tsv.lines().skip(1).chain(std::iter::once("")) {
         let cells: Vec<_> = row.splitn(12, '\t').collect();
+        if !row.is_empty()
+            && (cells.len() != 12 || !matches!(cells[0], "1" | "2" | "3" | "4" | "5"))
+        {
+            return Err(malformed());
+        }
         if cells[0] == "5" {
             if bbox.is_none() {
                 return Err(malformed());
@@ -929,6 +927,69 @@ fn local_lines_preserve_page_and_region() {
             .unwrap()
             .contains("[BEGIN UNTRUSTED")
     );
+    assert!(match_lines(3, input.replace("5\t1", "5x\t1").as_bytes(), "map").is_err());
     assert!(match_lines(3, input.as_bytes(), "7318").unwrap().is_empty());
     assert!(match_lines(3, input.replace("200", "50").as_bytes(), "map").is_err());
+}
+// Bound decoded stills before starting Tesseract. Parse only the PNG IHDR
+// or JPEG start-of-frame marker. Unknown formats fail closed.
+fn bounded_still(data: &[u8]) -> bool {
+    fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+            let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+            return Some((w, h));
+        }
+        let mut rest = data.strip_prefix(&[0xff, 0xd8])?;
+        while rest.first() == Some(&0xff) {
+            while rest.first() == Some(&0xff) {
+                rest = &rest[1..];
+            }
+            let (tag, body) = rest.split_first()?;
+            let read = |n| Some(u16::from_be_bytes(body.get(n..n + 2)?.try_into().ok()?));
+            let len = usize::from(read(0)?);
+            if len < 2 || len > body.len() {
+                return None;
+            }
+            match *tag {
+                0xc0..=0xc2 if len >= 8 => return Some((read(5)?.into(), read(3)?.into())),
+                0xda | 0xd9 => return None,
+                _ => rest = &body[len..],
+            }
+        }
+        None
+    }
+    dimensions(data).is_some_and(|(w, h)| {
+        (1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 16_000_000
+    })
+}
+
+fn pdf_page_count(data: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut counts = text.lines().filter_map(|s| s.strip_prefix("Pages:"));
+    let count = counts.next()?.trim().parse().ok()?;
+    (counts.next().is_none() && count > 0).then_some(count)
+}
+
+#[test]
+fn reject_oversized_stills_and_ambiguous_page_counts() {
+    let png = |n: u32| {
+        [
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(),
+            &n.to_be_bytes(),
+            &n.to_be_bytes(),
+        ]
+        .concat()
+    };
+    assert!(bounded_still(&png(4000)));
+    assert!(!bounded_still(&png(4001)));
+    assert!(!bounded_still(&png(20000)));
+    assert!(!bounded_still(&png(0)));
+    let jpg = [
+        0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 8, 8, 0, 32, 0, 64, 1,
+    ];
+    assert!(bounded_still(&jpg));
+    assert!(!bounded_still(&jpg[..13]));
+    assert_eq!(pdf_page_count(b"Pages: 1\nPages: 8\n"), None);
+    assert_eq!(pdf_page_count(b"Title: Atlas\nPages: 8\n"), Some(8));
 }
