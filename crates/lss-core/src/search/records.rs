@@ -190,19 +190,30 @@ mod tests {
         }
         for (preset, src, host, empty) in [
             (
-                "journals",
+                "builtin:crossref",
                 "crossref",
                 "api.crossref.org",
                 json!({"message":{"items":[]}}),
             ),
             (
-                "records",
+                "builtin:federal_register",
                 "federal_register",
                 "www.federalregister.gov",
                 json!({"results":[]}),
             ),
         ] {
-            assert_eq!(expand(&[preset.into(), src.into()]), [src]);
+            assert_eq!(expand(&[preset.into()]), [preset]);
+            assert_ne!(
+                super::super::custom_sources::normalize_source_name(preset).unwrap(),
+                preset
+            );
+            for old in ["journals", "records", "crossref", "federal_register"] {
+                assert!(
+                    !expand(&[old.into()])
+                        .iter()
+                        .any(|s| s.starts_with("builtin:"))
+                );
+            }
             let mut calls = Vec::new();
             let hits = search(src, "snow & rain", 100, async |url| {
                 calls.push(url);
@@ -214,7 +225,24 @@ mod tests {
             assert_eq!(calls.len(), 1);
             let url = url::Url::parse(&calls[0]).unwrap();
             assert_eq!(url.host_str(), Some(host));
-            assert!(url.query_pairs().any(|(_, v)| v == "snow & rain"));
+            let param = if src == "crossref" {
+                "query.bibliographic"
+            } else {
+                "conditions[term]"
+            };
+            assert!(
+                url.query_pairs()
+                    .any(|(k, v)| k == param && v == "snow & rain")
+            );
+            assert!(
+                search(src, "q", 1, async |_| {
+                    let mut r = body(json!({"results":[],"message":{"items":[]}}))?;
+                    r.status = 429;
+                    Ok(r)
+                })
+                .await
+                .is_err()
+            );
             assert!(calls[0].ends_with("=25"));
             let err = search(src, "private query", 1, async |url| {
                 Err(LssError::Config(url))
@@ -243,6 +271,11 @@ mod tests {
         assert_eq!(hits[0].url, "https://doi.org/10.1234/t%231");
         assert_eq!(hits[0].meta["journal"], "Journal");
         assert_eq!(hits[0].published_at.as_deref(), Some("2025"));
+        let mut mirror = hits[0].clone();
+        mirror.source = "web".into();
+        mirror.meta.clear();
+        let merged = super::super::fuse_rrf_for_query("balloon", vec![vec![mirror], hits], false);
+        assert_eq!(merged[0].meta["doi"], "10.1234/t#1");
         let doc = json!({"title":"Airworthiness Directives","type":"Rule","document_number":"2025-19532",
             "publication_date":"2025-10-10","html_url":"https://www.federalregister.gov/documents/2025/10/10/2025-19532/airworthiness-directives",
             "pdf_url":"https://www.govinfo.gov/content/pkg/FR-2025-10-10/pdf/2025-19532.pdf"});
