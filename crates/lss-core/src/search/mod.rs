@@ -336,7 +336,11 @@ pub async fn meta_search(
         || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
-        "search",
+        if opts.sources.len() == 1 && opts.sources[0].trim().eq_ignore_ascii_case("reddit") {
+            "reddit-direct"
+        } else {
+            "search"
+        },
         &[
             query,
             &sources.join(","),
@@ -406,6 +410,7 @@ pub async fn meta_search(
                 );
             }
             let t0 = Instant::now();
+            let mut reading_archive = false;
             let fut = async {
                 match src_name.as_str() {
                     "ddg" => web::search_ddg(&c, &q, per_source).await,
@@ -474,9 +479,9 @@ pub async fn meta_search(
                     .await
                     .map(reddit::to_search_hits);
                         match (result,fallback) {
-                            (Ok(posts),Some(name)) if posts.is_empty()=>community::sample(name,&q,per_source,true,async |url|{
+                            (Ok(posts),Some(name)) if posts.is_empty()=>{ reading_archive=true; community::sample(name,&q,per_source,true,async |url|{
                                 crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
-                            }).await,
+                            }).await },
                             (result,_)=>result
                         }
                     }
@@ -703,7 +708,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    if !src_name.starts_with("law:") && !matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive"){operators::record_engine_outcome(&src_name, false);}
+                    if !reading_archive && !src_name.starts_with("law:") && !matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive"){operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {

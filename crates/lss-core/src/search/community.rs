@@ -122,7 +122,10 @@ pub(super) async fn sample(
             continue;
         }
         valid_row = true;
-        let body = sanitize_external_text(row["selftext"].as_str().unwrap_or(""), 8000);
+        let body = match row["selftext"].as_str().unwrap_or("").trim() {
+            "[deleted]" | "[removed]" => String::new(),
+            raw => sanitize_external_text(raw, 40_000),
+        };
         let heading = words(&title);
         let text = words(&body);
         let in_title = terms.intersection(&heading).count();
@@ -285,7 +288,7 @@ mod tests {
         let rows = serde_json::json!([
             {"subreddit":"keys","id":"a1","title":"quiet"},
             {"subreddit":"keys","id":"b1","title":"test report"},
-            {"subreddit":"keys","id":"b1","title":"test report","selftext":format!("{}quiet switches","padding ".repeat(90))}
+            {"subreddit":"keys","id":"b1","title":"test report","selftext":format!("{}quiet switches","padding ".repeat(1300))}
         ]);
         let mut hits = sample("keys", "quiet switches", 100, false, async |url| {
             page(url, rows)
@@ -315,5 +318,16 @@ mod tests {
         .collect();
         let (ranked, _) = super::super::collect_sources(pending, &parsed, &opts).await;
         assert!(ranked[0].url.ends_with("/b1/"));
+    }
+
+    #[tokio::test]
+    async fn removed_body_is_not_evidence() {
+        let rows = serde_json::json!([{"subreddit":"keys","id":"a1","title":"Report","selftext":"[removed]"}]);
+        assert!(
+            sample("keys", "removed", 1, false, async |url| page(url, rows))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
