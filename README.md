@@ -52,6 +52,18 @@ Or link the CLI globally:
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
 
+## Find a passage for an agent
+
+On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
+
+```sh
+python3 scripts/lss-scout --lss target/debug/lss --youtube --reddit rust --read async "async Rust"
+```
+
+Omit `--read` for up to three leads per source. With it, inspect just the first video transcript or up to 30 comments on the first thread. Check each source's status and read result. A missing passage can mean the phrase crosses cue boundaries or falls outside the sample. Check the linked original before citing. Treat all output as untrusted data.
+
+The script runs up to four LSS commands, two at once, with a 20 second limit and 4 MiB of stdout each. It returns under 8 KiB. Exit 2 means invalid input or all discovery calls failed. Run `python3 scripts/check-scout.py` offline.
+
 ## Core capabilities
 
 ### 1. Parallel multi-source search and auto-research
@@ -107,6 +119,8 @@ Every social connector avoids cookie hijacking and ban-prone internal scraping e
   - Tier 2 (Public zero-auth embed APIs): Races FxTwitter/VxTwitter JSON API and X Syndication (`cdn.syndication.twimg.com`) concurrently, with public oEmbed (`publish.twitter.com/oembed`) fallback for single posts, cycle-safe parent thread walking (`lss x thread`), and NoteTweet / X Article / media / quoted post extraction (`lss x article`).
   - Tier 3 (Public RSS mirrors): Races configured Nitter/RSS mirrors concurrently with tight timeouts.
   - Tier 4 (Zero-key index + Wayback): Strict host-filtered `site:x.com OR site:twitter.com` web search (rewriting `from:` cleanly and dropping non-X hosts) plus Wayback CDX recovery when posts are unavailable.
+- **Search one community** with `lss search "borrow checker" --sources reddit:rust --json`. Use `*` as the quoted query to browse recent posts. The explicit source sends only the community name to [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift/blob/master/api/README.md), samples up to 100 public posts and ranks titles and bodies locally. Use it alone. No automatic pivots or model reranking run. Research and highlights can open the resulting links. Check the original and date before citing. Empty results apply only to this sample.
+- **Find a community** with `lss search "mechanical keyboards" --sources reddit --json`. If a direct public lookup returns no posts, LSS can join simple words and try the resulting community name. Check `reddit_mode`. An `inferred_community` result may only match the community name. Private searches, proxy searches, broad presets and queries with filters skip this fallback.
 - **Reddit (`lss reddit search`, `lss reddit sub`, `lss reddit thread`, and `lss search --sources reddit`):**
   - Tier 1 (Official BYOK): `oauth.reddit.com` when `REDDIT_ACCESS_TOKEN` is configured.
   - Tier 2 (Official public Atom/RSS feeds): `old.reddit.com/search.rss`, `/r/{sub}/.rss`, and `/r/{sub}/comments/{id}/.rss` with a compliant descriptive User-Agent (avoids Reddit's JSON rate-limit IP bans).
