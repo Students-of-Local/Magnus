@@ -57,6 +57,7 @@ pub async fn deep_research(
     let started = Instant::now();
 
     // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
+    let community = crate::search::community::explicit(&opts.sources);
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
         limit: opts.limit.max(10),
@@ -73,10 +74,10 @@ pub async fn deep_research(
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
     let wave2_fut = async {
-        if crate::search::youtube::selected(&opts.sources) {
-            return Vec::new();
-        }
-        if crate::search::law_lookup(&opts.sources) {
+        if community
+            || crate::search::youtube::selected(&opts.sources)
+            || crate::search::law_lookup(&opts.sources)
+        {
             return Vec::new();
         }
         if !(opts.auto_research || opts.hidden_gems) {
@@ -131,10 +132,18 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = fuse_rrf_for_query(query, all_lists, opts.hidden_gems);
+    let mut fused = if community {
+        all_lists.remove(0)
+    } else {
+        fuse_rrf_for_query(query, all_lists, opts.hidden_gems)
+    };
     let mut reranked_with_liquid = false;
 
-    if opts.rerank_with_liquid && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {
+    if !community
+        && opts.rerank_with_liquid
+        && !fused.is_empty()
+        && liquid::check_health(&cfg.liquid).await
+    {
         let top_n = fused.len().min(16);
         if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
             .await

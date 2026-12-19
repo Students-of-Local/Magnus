@@ -91,6 +91,8 @@ For an existing private index, run `lss-evidence --db evidence.db search "terms"
    lss x post "https://x.com/user/status/1234567890" --json
    lss x thread "https://x.com/user/status/1234567890" --max-depth 20 --json
    lss x article "https://x.com/user/status/1234567890" --json
+   # Local keyword search of up to 100 recent public posts. Verify the thread.
+   lss search "async" --sources reddit:rust --json
    lss reddit search "rust async" --subreddit rust --json
    lss reddit sub rust --sort hot --limit 10 --json
    lss reddit thread "https://www.reddit.com/r/rust/comments/1abcde/" --limit 30 --json

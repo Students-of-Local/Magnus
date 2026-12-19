@@ -1,6 +1,7 @@
 pub mod amazon;
 pub mod archives;
 pub mod assets;
+pub(crate) mod community;
 pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
@@ -100,7 +101,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
-        if key.starts_with("law:") {
+        if key.starts_with("law:") || key.starts_with("reddit:") {
             out.push(key);
             continue;
         }
@@ -326,6 +327,7 @@ pub async fn meta_search(
         &opts.exclude_domains,
         opts.filetype.as_deref(),
     );
+    community::check(&opts.sources, &parsed_q.clean_query)?;
     let sources = expand_sources(&opts.sources, cfg);
     let restricted_video =
         opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
@@ -351,12 +353,17 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache =
-        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
+    let effective_no_cache = opts.no_cache
+        || transport.private_mode
+        || (sources.iter().any(|s| s == "reddit")
+            && (opts.use_proxy || transport.proxy_url.is_some()))
+        || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         if sources.iter().any(|s| s == "law:oh") {
             "search-ohio-direct"
+        } else if opts.sources.len() == 1 && opts.sources[0].trim().eq_ignore_ascii_case("reddit") {
+            "reddit-direct"
         } else {
             "search"
         },
@@ -385,7 +392,17 @@ pub async fn meta_search(
         transport.private_mode,
     )?;
 
+    let inferred = community::inferred(
+        &opts.sources,
+        query,
+        opts.use_proxy
+            || transport.private_mode
+            || transport.via_tor
+            || transport.proxy_url.is_some()
+            || parsed_q.has_filters(),
+    );
     let futures = sources.iter().map(|src| {
+        let fallback=inferred.as_deref();
         let src_name = src.clone();
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
@@ -419,6 +436,7 @@ pub async fn meta_search(
                 );
             }
             let t0 = Instant::now();
+            let mut reading_archive = false;
             let fut = async {
                 match src_name.as_str() {
                     "ddg" => web::search_ddg(&c, &q, per_source).await,
@@ -472,7 +490,11 @@ pub async fn meta_search(
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
-                    "reddit" => reddit::search_reddit_with_client(
+                    sub if sub.starts_with("reddit:")=> community::sample(&sub[7..],&q,100,false,async |url|{
+                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                    }).await,
+                    "reddit" => {
+                        let result=reddit::search_reddit_with_client(
                         &c,
                         &q,
                         None,
@@ -481,7 +503,14 @@ pub async fn meta_search(
                         &cfg_clone,
                     )
                     .await
-                    .map(reddit::to_search_hits),
+                    .map(reddit::to_search_hits);
+                        match (result,fallback) {
+                            (Ok(posts),Some(name)) if posts.is_empty()=>{ reading_archive=true; community::sample(name,&q,per_source,true,async |url|{
+                                crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                            }).await },
+                            (result,_)=>result
+                        }
+                    }
                     "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
@@ -706,7 +735,12 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    if !(src_name.starts_with("law:") || src_name=="builtin:youtube" && matches!(e,crate::error::LssError::InvalidArgument{..})) {operators::record_engine_outcome(&src_name, false);}
+                    let skip_penalty = reading_archive || src_name.starts_with("law:")
+                        || matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive")
+                        || src_name=="builtin:youtube" && matches!(e,crate::error::LssError::InvalidArgument{..});
+                    if !skip_penalty {
+                        operators::record_engine_outcome(&src_name, false);
+                    }
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -742,7 +776,7 @@ pub async fn meta_search(
 
     let mut reranked_with_liquid = false;
 
-    if opts.rerank_with_liquid && !fused.is_empty() {
+    if !community::explicit(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,
@@ -839,6 +873,18 @@ async fn collect_sources(
         let Some((hits, diag)) = next_item else {
             break;
         };
+        if total_sources == 1 && community::explicit(&opts.sources) {
+            let ranked = hits
+                .into_iter()
+                .filter(|h| filters.is_none_or(|q| q.matches_hit(h)))
+                .enumerate()
+                .map(|(i, mut h)| {
+                    h.score = 1. / (61. + i as f64);
+                    h
+                })
+                .collect();
+            return (ranked, vec![diag]);
+        }
         add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
         diagnostics.push(diag);
 
