@@ -150,6 +150,9 @@ enum Commands {
         limit: usize,
         #[arg(long, default_value_t = 4)]
         crawl_top: usize,
+        /// Bound research to four hits, two reads, no automatic pivots or model calls.
+        #[arg(long, requires = "json")]
+        lite: bool,
         /// Disable wave-2 automatic hidden-gem pivot queries
         #[arg(long)]
         no_auto: bool,
@@ -933,6 +936,7 @@ async fn run(cli: Cli) -> Result<()> {
             sources,
             limit,
             crawl_top,
+            lite,
             no_auto,
             no_rerank,
             proxy,
@@ -957,8 +961,11 @@ async fn run(cli: Cli) -> Result<()> {
                 use_browser: browser,
                 max_markdown_chars: 16_000,
             };
+            let opts = if lite { opts.lite() } else { opts };
             let dossier = deep_research(&query, &cfg, Some(&proxies), &opts).await?;
-            if cli.json {
+            if lite {
+                println!("{}", lss_core::research::lite_report(&dossier));
+            } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
             } else {
                 let mut body = format!(
