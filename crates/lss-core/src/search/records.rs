@@ -125,6 +125,16 @@ fn record(source: &str, item: &Value) -> Option<SearchHit> {
         {
             return None;
         }
+        let day = parsed
+            .path_segments()?
+            .skip(1)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("/");
+        let parsed_day = chrono::NaiveDate::parse_from_str(&day, "%Y/%m/%d").ok()?;
+        if parsed_day.format("%Y/%m/%d").to_string() != day {
+            return None;
+        }
         meta.insert("document_number".into(), id.into());
         if let Some(kind) = field("/type") {
             meta.insert("document_type".into(), kind.into());
@@ -150,7 +160,7 @@ fn record(source: &str, item: &Value) -> Option<SearchHit> {
         title,
         url,
         snippet: sanitize_external_text(&snippet, 500),
-        source: source.into(),
+        source: format!("builtin:{source}"),
         category: category.into(),
         published_at,
         author,
@@ -183,9 +193,10 @@ mod tests {
             &["all".into(), "papers".into(), "archives".into()],
         ] {
             assert!(
-                expand(names)
-                    .iter()
-                    .all(|s| !matches!(s.as_str(), "crossref" | "federal_register"))
+                expand(names).iter().all(|s| !matches!(
+                    s.as_str(),
+                    "builtin:crossref" | "builtin:federal_register"
+                ))
             );
         }
         for (preset, src, host, empty) in [
@@ -274,7 +285,10 @@ mod tests {
         let mut mirror = hits[0].clone();
         mirror.source = "web".into();
         mirror.meta.clear();
+        mirror.url.push_str("?utm_source=mirror");
         let merged = super::super::fuse_rrf_for_query("balloon", vec![vec![mirror], hits], false);
+        assert_eq!(merged[0].url, "https://doi.org/10.1234/t%231");
+        assert!(merged[0].source.contains("builtin:crossref"));
         assert_eq!(merged[0].meta["doi"], "10.1234/t#1");
         let doc = json!({"title":"Airworthiness Directives","type":"Rule","document_number":"2025-19532",
             "publication_date":"2025-10-10","html_url":"https://www.federalregister.gov/documents/2025/10/10/2025-19532/airworthiness-directives",
@@ -287,7 +301,23 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].meta["pdf_url"], doc["pdf_url"]);
         assert_eq!(hits[0].meta["document_number"], "2025-19532");
+        let mut mirror = hits[0].clone();
+        mirror.source = "web".into();
+        mirror.meta.clear();
+        mirror.url.push_str("?utm_source=x");
+        for lists in [
+            vec![vec![mirror.clone()], hits.clone()],
+            vec![hits, vec![mirror]],
+        ] {
+            let fused = super::super::fuse_rrf_for_query("airworthiness", lists, false);
+            assert_eq!(fused.len(), 1);
+            assert_eq!(fused[0].meta["document_number"], "2025-19532");
+            assert_eq!(fused[0].url, doc["html_url"]);
+        }
         let mut bad = doc;
+        bad["html_url"] =
+            "https://www.federalregister.gov/documents/foo/bar/baz/2025-19532/example".into();
+        assert!(record("federal_register", &bad).is_none());
         bad["html_url"] =
             "https://www.federalregister.gov.example.org/documents/2025/10/10/2025-19532/".into();
         assert!(record("federal_register", &bad).is_none());

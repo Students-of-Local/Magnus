@@ -860,9 +860,15 @@ fn add_source_hits(
 
         if let Some(existing) = by_key.get_mut(&key) {
             existing.score += rrf_delta;
-            if matches!(hit.source.as_str(), "crossref" | "federal_register")
-                && existing.url == hit.url
-            {
+            if matches!(
+                hit.source.as_str(),
+                "builtin:crossref" | "builtin:federal_register" | "loc"
+            ) {
+                // Canonical duplicates may differ in tracking parameters. Keep
+                // the identifier bound to the actual provider link and title.
+                existing.url = hit.url;
+                existing.title = hit.title;
+                existing.category = hit.category;
                 existing.meta.extend(hit.meta);
                 if hit.published_at.is_some() {
                     existing.published_at = hit.published_at;
