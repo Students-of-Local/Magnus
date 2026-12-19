@@ -22,7 +22,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
     "search",
     "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, ban-free Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, public X), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), open-licensed creative assets (Wikimedia Commons, Openverse, Internet Archive video/audio), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
     {
-      query: z.string().min(1).describe("Search query string"),
+      query: z.string().min(1).describe("Search query. With builtin:youtube use topic | creator=Name | min=60 | max=900 (optional, seconds)"),
       sources: z
         .array(z.string())
         .optional()

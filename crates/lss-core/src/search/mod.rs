@@ -10,6 +10,7 @@ mod law_sites;
 pub mod operators;
 pub mod searxng;
 pub mod web;
+pub(crate) mod youtube;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, HashMap};
@@ -102,6 +103,13 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
         let key = item.trim().to_ascii_lowercase();
         if key.starts_with("law:") || key.starts_with("reddit:") {
             out.push(key);
+            continue;
+        }
+        if youtube::route(
+            &key,
+            key == "youtube" && youtube::registered(&custom_registry),
+        ) {
+            out.push("builtin:youtube".into());
             continue;
         }
         // Append any user/agent-registered custom sources subscribed to this preset.
@@ -321,6 +329,14 @@ pub async fn meta_search(
     );
     community::check(&opts.sources, &parsed_q.clean_query)?;
     let sources = expand_sources(&opts.sources, cfg);
+    let restricted_video =
+        opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
+    if restricted_video && sources.iter().any(|s| s == "builtin:youtube") {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "youtube".into(),
+            message: "YouTube search requires direct public access.".into(),
+        });
+    }
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
     } else {
@@ -615,6 +631,7 @@ pub async fn meta_search(
                                 .collect()
                         })
                     }
+                    "builtin:youtube"=>youtube::search(&q,&cfg_clone.media.ytdlp_bin,priv_flag||via_tor_flag||proxy_clone.is_some()).await,
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await
@@ -718,7 +735,12 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    if !reading_archive && !src_name.starts_with("law:") && !matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive"){operators::record_engine_outcome(&src_name, false);}
+                    let skip_penalty = reading_archive || src_name.starts_with("law:")
+                        || matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive")
+                        || src_name=="builtin:youtube" && matches!(e,crate::error::LssError::InvalidArgument{..});
+                    if !skip_penalty {
+                        operators::record_engine_outcome(&src_name, false);
+                    }
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -911,7 +933,12 @@ fn add_source_hits(
         if filters.is_some_and(|query| !query.matches_hit(&hit)) {
             continue;
         }
-        let key = canonical_url_key(&hit.url);
+        let key =
+            if hit.source == "youtube" && hit.url.starts_with("https://www.youtube.com/watch?v=") {
+                hit.url.clone()
+            } else {
+                canonical_url_key(&hit.url)
+            };
         let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
 
         if hidden_gems {
@@ -954,7 +981,22 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
     // Apply fast lexical relevance multiplier so exact query matches always outrank tangential hits.
     if !query_tokens.is_empty() {
         for hit in &mut merged {
-            let lex = lexical_relevance_boost(&query_lower, &query_tokens, hit);
+            let lex = if hit.source == "youtube"
+                && let Some((topic, _)) = query_lower.split_once('|')
+            {
+                let tokens = topic
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|s| s.len() >= 2 && !is_stopword(s))
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                if tokens.is_empty() {
+                    0.
+                } else {
+                    lexical_relevance_boost(topic.trim(), &tokens, hit)
+                }
+            } else {
+                lexical_relevance_boost(&query_lower, &query_tokens, hit)
+            };
             hit.score *= 0.45 + (1.35 * lex);
         }
     }
@@ -990,7 +1032,13 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
 
 /// Fast pure-Rust lexical relevance score in [0.0, 1.0]: weighted title/URL/snippet token coverage + exact phrase bonus.
 fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
-    let title_low = hit.title.to_ascii_lowercase();
+    let mut title_low = hit.title.to_ascii_lowercase();
+    if hit.source == "youtube"
+        && let Some(name) = &hit.author
+    {
+        title_low.push(' ');
+        title_low.push_str(&name.to_ascii_lowercase());
+    }
     let url_low = hit.url.to_ascii_lowercase();
     let snip_low = hit.snippet.to_ascii_lowercase();
 
@@ -1290,5 +1338,48 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+
+    #[test]
+    fn creator_terms_count_when_ranking_youtube() {
+        let mut original = mk_hit(
+            "surface grinding setup",
+            "https://www.youtube.com/watch?v=original123",
+            "youtube",
+            "media",
+        );
+        original.author = Some("Ivy Machines".into());
+        let recap = mk_hit(
+            "Ivy surface grinding",
+            "https://www.youtube.com/watch?v=recap123456",
+            "youtube",
+            "media",
+        );
+        let hits = fuse_rrf_for_query(
+            "Ivy grinding setup surface",
+            vec![vec![recap, original]],
+            false,
+        );
+        assert_eq!(hits[0].author.as_deref(), Some("Ivy Machines"));
+    }
+
+    #[test]
+    fn video_id_case_and_duration_are_not_ranking_terms() {
+        let mut lesson = mk_hit(
+            "rust",
+            "https://www.youtube.com/watch?v=Abcdefghijk",
+            "youtube",
+            "media",
+        );
+        let other = mk_hit(
+            "60 min workout",
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "youtube",
+            "media",
+        );
+        lesson.author = Some("Tutor".into());
+        let hits = fuse_rrf_for_query("rust | min=60", vec![vec![other, lesson]], false);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "rust");
     }
 }

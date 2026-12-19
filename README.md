@@ -217,6 +217,8 @@ Check `d1_probability` and `warnings`. Times locate samples and can miss the res
 
 ### 5. Media, archives, privacy-first downloads, and SIMD threat scanner
 
+- **YouTube metadata** with `lss search "backpropagation | creator=Andrej Karpathy | min=3600" --sources youtube --limit 4 --json`. Use `builtin:youtube` if a custom source owns the short name. The local yt-dlp process searches up to 30 public candidates without downloading videos. At least one topic term must match the title or description. It ignores user configuration and plugins. This source rejects private, proxy and Tor modes. Research skips automatic follow-up searches.
+  - Put optional filters after the topic, separated by pipes. Creator matches the whole display name ignoring case. Display names can repeat. Use `channel=UC…` for an exact 24-character channel ID. Min and max mean inclusive seconds. Missing required metadata excludes a candidate. Creator and channel searches also require a whole topic word in the title or description. Common filler words alone do not qualify when more specific terms are present. An empty list applies only to this sample. Check descriptions against the original video or timestamped transcript.
 - **Video, livestreams, transcripts, and audio (`lss media search|info|transcript|download`):** Wraps `yt-dlp` and `ffmpeg` across 1,000+ platforms with direct search for YouTube, SoundCloud, Rumble, Twitch, Odysee, and podcasts.
 - **Archives and books (`lss archive ...`):** Direct commands for Library of Congress (`loc`), OpenAlex (`openalex`), Europe PMC (`pmc`), arXiv (`arxiv`), Project Gutenberg (`gutenberg`), LibriVox (`librivox`), Open Library (`openlibrary`), DOAB (`doab`), custom OPDS/OpenSearch/HTML catalogs (`catalog`), WikiLeaks (`wikileaks`), Internet Archive (`ia`), Wayback CDX (`wayback`), DocumentCloud (`docs`), and CourtListener (`court`).
 - **Fail-closed private and Tor mode (`--private`, `--tor`, or `LSS_PRIVATE_MODE=1`):** Routes traffic over Tor SOCKS5h (`127.0.0.1:9050` / `9150`) or a verified proxy, disables on-disk response caching, strips tracking parameters, sends `DNT: 1` and `Sec-GPC: 1`, and rejects `.onion` lookups unless `--tor` is active.
@@ -236,6 +238,19 @@ The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 19 stdio
 When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is required (constant-time Bearer auth, 2 MB body cap, strict `no-store`/`nosniff`/`no-referrer` headers).
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
+
+## Search saved evidence offline
+
+The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
+
+```sh
+scripts/lss-evidence --db evidence.db add lesson < transcript.json
+scripts/lss-evidence --db evidence.db add discussion < thread.json
+scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
+scripts/lss-evidence --db evidence.db search "motor" --source reddit
+```
+
+Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Output is capped at 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
 
 ## Checks and CI
 
