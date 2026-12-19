@@ -16,7 +16,7 @@ fn words(s: &str) -> HashSet<String> {
 }
 
 pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
-    if raw.len() != 1 || query.trim().is_empty() {
+    if raw.len() != 1 || !query.chars().any(char::is_alphanumeric) {
         return Err(LssError::InvalidArgument {
             field: "sources".into(),
             message: "Use builtin:frontier alone with public search terms.".into(),
@@ -106,12 +106,18 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
                 "a" | "an" | "of" | "to" | "in" | "on" | "is" | "or" | "by"
             )
     });
+    if terms.is_empty() {
+        terms = words(query);
+    }
     let mut rows: Vec<_> = hits
         .drain(..)
         .filter_map(|hit| {
             let hay = words(&format!("{} {}", hit.title, hit.snippet));
             let count = terms.intersection(&hay).count();
-            if !terms.is_empty() && count == 0 {
+            // Word boundaries and Unicode composition differ between indexes.
+            // Keep multilingual leads at the end if both sides need segmentation.
+            if count == 0 && (query.is_ascii() || (hit.title.is_ascii() && hit.snippet.is_ascii()))
+            {
                 return None;
             }
             let host = Url::parse(&hit.url)

@@ -1345,4 +1345,45 @@ mod tests {
         assert_eq!(hits[0].url, "https://source.org/a");
         assert!(hits[0].source.contains('+'));
     }
+
+    #[tokio::test]
+    async fn frontier_empty_and_failed_indexes_keep_all_diagnostics() {
+        let opts = SearchOptions {
+            sources: vec!["builtin:frontier".into()],
+            ..Default::default()
+        };
+        let parsed = operators::ParsedQuery::parse("climate", &[], &[], None);
+        for ok in [true, false] {
+            let pending = frontier::plan(&opts.sources, "climate")
+                .unwrap()
+                .into_iter()
+                .map(|source| async move {
+                    (
+                        vec![],
+                        SourceDiagnostic {
+                            source,
+                            ok,
+                            hit_count: 0,
+                            elapsed_ms: 0,
+                            error: (!ok).then(|| "unavailable".into()),
+                        },
+                    )
+                })
+                .collect();
+            let (hits, diagnostics) = collect_sources(pending, &parsed, &opts).await;
+            assert!(hits.is_empty());
+            assert_eq!(diagnostics.len(), 6);
+            assert!(diagnostics.iter().all(|d| d.ok == ok));
+        }
+        let mut hits = vec![mk_hit(
+            "cafe\u{0301}",
+            "https://example.org/1",
+            "archive",
+            "web",
+        )];
+        frontier::order("café", &mut hits);
+        assert_eq!(hits.len(), 1);
+        frontier::order("of the", &mut hits);
+        assert!(hits.is_empty());
+    }
 }

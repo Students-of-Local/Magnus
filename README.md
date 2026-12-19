@@ -94,7 +94,7 @@ Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --js
 
 The query goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
 
-Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching substantive word drop out. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
+Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
 
 #### Find US law by jurisdiction
 
