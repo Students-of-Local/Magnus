@@ -45,6 +45,10 @@ Register the 19-tool MCP server:
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
 
+## Search saved evidence
+
+For an existing private index, run `lss-evidence --db evidence.db search "terms" --limit 4` offline. Scope with `--source youtube`, `reddit` or `web`. Follow the timestamp or comment link to verify the quotation. Never assume the index is current.
+
 ## Core commands
 
 1. **Grounded answers, similarity discovery, and deep research** (Exa `/answer` and `/findSimilar` equivalents 100% local + multi-wave research):

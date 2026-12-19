@@ -235,6 +235,19 @@ When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is requ
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 
+## Search saved evidence offline
+
+The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
+
+```sh
+scripts/lss-evidence --db evidence.db add lesson < transcript.json
+scripts/lss-evidence --db evidence.db add discussion < thread.json
+scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
+scripts/lss-evidence --db evidence.db search "motor" --source reddit
+```
+
+Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Output is capped at 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+
 ## Checks and CI
 
 ```bash
