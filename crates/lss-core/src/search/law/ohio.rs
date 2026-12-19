@@ -14,7 +14,8 @@ fn unavailable() -> LssError {
 fn text(row: ElementRef, n: usize) -> String {
     sanitize_external_text(
         &row.text()
-            .flat_map(str::split_whitespace)
+            .collect::<String>()
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
         n,
@@ -102,14 +103,15 @@ pub(super) async fn search(
         && (doc.select(&sel(".search-results td")).next().is_some()
             || !doc
                 .select(&sel(".search-results-empty-container"))
-                .any(|e| text(e, 160).contains("No records found")))
+                .any(|e| text(e, 160) == "No records found"))
     {
         return Err(unavailable());
     }
     let key = phrase.to_lowercase();
     let phrase = regex::Regex::new(&format!(
-        r"(?i)(?:^|[^[:alnum:]]){}(?:$|[^[:alnum:]])",
-        regex::escape(&key)
+        r"(?i)(?:^|[^[:alnum:]]){}{}(?:$|[^[:alnum:]])",
+        regex::escape(&key),
+        if key.ends_with('s') { "" } else { "s?" }
     ))
     .map_err(|_| unavailable())?;
     rows.sort_by_key(|h| {
@@ -193,11 +195,11 @@ mod tests {
         let rows = table(&[
             (
                 "/ohio-revised-code/section-123.45",
-                "Section 123.45 | Parental obligations",
+                "Section 123.45 | Pa<mark>rent</mark>al obligations",
             ),
             (
                 "/ohio-revised-code/section-345.67",
-                "Section 345.67 | Rent in court",
+                "Section 345.67 | Rents in court",
             ),
             (
                 "/ohio-revised-code/section-§123.45",
@@ -242,7 +244,11 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for body in ["<html>challenge</html>", &table(&[("/bad", "Bill")])] {
+        for body in [
+            "<div class=search-results-empty-container>No records found because service unavailable</div>",
+            "<html>challenge</html>",
+            &table(&[("/bad", "Bill")]),
+        ] {
             assert!(
                 search("rent & fees", 4, BTreeMap::new(), async |u| page(u, body))
                     .await
