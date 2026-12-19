@@ -39,6 +39,14 @@ Register the 19-tool MCP server:
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
 
+## Choose a library
+
+- College textbook. Run `lss search calculus --sources builtin:textbooks --json`. Check the University of Minnesota Open Textbook Library record, author, edition, license and chapter. Inspect a worked example and a transfer exercise before assigning it.
+- Reference work. Run `lss search "Oxford English Dictionary" --sources builtin:reference --json`. Check Open Library's edition key, publisher, date and ISBN. Confirm the entry and page in that edition before citing. A catalog listing does not prove reliability or access.
+- Public domain in the US. Run `lss search austen --sources builtin:public-domain --json` or replace the term with `id:1342`. Check the Gutenberg rights notice, translator and illustrations. The filter requires explicit US catalog evidence. Verify local rights separately.
+
+Use a narrower title or author if the first page misses. Check source diagnostics on an empty result. Do not silently substitute a different catalog or claim rights from free access.
+
 ## Core commands
 
 1. **Grounded answers, similarity discovery, and deep research** (Exa `/answer` and `/findSimilar` equivalents 100% local + multi-wave research):

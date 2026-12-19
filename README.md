@@ -115,6 +115,10 @@ lss reddit thread "https://www.reddit.com/r/rust/comments/1abcde/" --limit 30 --
 lss search "open weights" --sources bluesky --json
 ```
 
+#### Search a book catalog
+
+Use `lss search "calculus" --sources builtin:textbooks --json` for the [Open Textbook Library](https://open.umn.edu/opentextbooks/). Use `builtin:reference` for [Open Library](https://openlibrary.org/) edition leads and `builtin:public-domain` for US public-domain book candidates. The latter checks for an explicit false copyright flag in [Gutendex](https://gutendex.com/) on one page or a single Gutenberg ID such as `id:1342`. It excludes unknowns. Check the exact [Gutenberg edition and rights notice](https://www.gutenberg.org/policy/permission.html) before reuse. Each catalog is opt-in. The older `books` and `textbooks` presets still search more broadly.
+
 ### 3. Scraping, structured extraction, VLM OCR, and Qdrant hybrid memory
 
 `lss scrape`, `lss extract`, `lss crawl`, `lss map`, `lss ingest`, and `lss ocr` convert HTML (Readability prose-density scoring, boilerplate pruning, Markdown tables, optional `--raw-html`), PDFs, standalone document images (PNG/JPG/WEBP), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and raw text into clean Markdown, structured JSON (`lss extract`), and BM25 query-ranked agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.

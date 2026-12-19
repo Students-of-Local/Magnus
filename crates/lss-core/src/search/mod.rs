@@ -4,6 +4,7 @@ pub mod assets;
 pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
+mod library;
 pub mod operators;
 pub mod searxng;
 pub mod web;
@@ -83,6 +84,10 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
+        if library::accepts(&key) {
+            out.push(key);
+            continue;
+        }
         // Append any user/agent-registered custom sources subscribed to this preset.
         for cs in &custom_registry {
             if cs.enabled && cs.presets.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
@@ -450,6 +455,11 @@ pub async fn meta_search(
                     "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
                     "pmc" | "europepmc" | "pubmed" => {
                         knowledge::search_europepmc(&c, &q, per_source).await
+                    }
+                    name if library::accepts(name) => {
+                        library::search(name,&q,per_source,async |url| {
+                            crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                        }).await
                     }
                     "gutenberg" | "epub" => knowledge::search_gutenberg(&c, &q, per_source).await,
                     "librivox" | "audiobook" => {
@@ -1207,5 +1217,28 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+}
+
+pub(crate) fn library_lookup(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| library::accepts(&s.trim().to_ascii_lowercase()))
+}
+
+#[test]
+fn direct_catalog_lookups_stay_separate_from_broad_presets() {
+    let config = Config::default();
+    for name in [
+        "builtin:textbooks",
+        "builtin:reference",
+        "builtin:public-domain",
+    ] {
+        let sources = expand_sources(&[name.to_uppercase()], &config);
+        assert_eq!(sources, [name]);
+        assert!(library_lookup(&sources));
+        assert!(
+            !expand_sources(&["books".into(), "all".into()], &config).contains(&name.to_string())
+        );
     }
 }
