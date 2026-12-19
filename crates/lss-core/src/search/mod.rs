@@ -9,6 +9,7 @@ mod law_sites;
 pub mod operators;
 pub mod searxng;
 pub mod web;
+pub(crate) mod youtube;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, HashMap};
@@ -93,6 +94,15 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
         let key = item.trim().to_ascii_lowercase();
         if key.starts_with("law:") {
             out.push(key);
+            continue;
+        }
+        if youtube::route(
+            &key,
+            custom_registry
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case("youtube")),
+        ) {
+            out.push("builtin:youtube".into());
             continue;
         }
         // Append any user/agent-registered custom sources subscribed to this preset.
@@ -311,6 +321,14 @@ pub async fn meta_search(
         opts.filetype.as_deref(),
     );
     let sources = expand_sources(&opts.sources, cfg);
+    let restricted_video =
+        opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
+    if restricted_video && sources.iter().any(|s| s == "builtin:youtube") {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "youtube".into(),
+            message: "YouTube search requires direct public access.".into(),
+        });
+    }
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
     } else {
@@ -574,6 +592,7 @@ pub async fn meta_search(
                                 .collect()
                         })
                     }
+                    "builtin:youtube"=>youtube::search(&q,&cfg_clone.media.ytdlp_bin,priv_flag||via_tor_flag||proxy_clone.is_some()).await,
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await
@@ -677,7 +696,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    if !src_name.starts_with("law:") {operators::record_engine_outcome(&src_name, false);}
+                    if !(src_name.starts_with("law:") || src_name=="builtin:youtube" && matches!(e,crate::error::LssError::InvalidArgument{..})) {operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -937,7 +956,13 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
 
 /// Fast pure-Rust lexical relevance score in [0.0, 1.0]: weighted title/URL/snippet token coverage + exact phrase bonus.
 fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
-    let title_low = hit.title.to_ascii_lowercase();
+    let mut title_low = hit.title.to_ascii_lowercase();
+    if hit.source == "youtube"
+        && let Some(name) = &hit.author
+    {
+        title_low.push(' ');
+        title_low.push_str(&name.to_ascii_lowercase());
+    }
     let url_low = hit.url.to_ascii_lowercase();
     let snip_low = hit.snippet.to_ascii_lowercase();
 
@@ -1237,5 +1262,28 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+
+    #[test]
+    fn creator_terms_count_when_ranking_youtube() {
+        let mut original = mk_hit(
+            "surface grinding setup",
+            "https://www.youtube.com/watch?v=original123",
+            "youtube",
+            "media",
+        );
+        original.author = Some("Ivy Machines".into());
+        let recap = mk_hit(
+            "Ivy surface grinding",
+            "https://www.youtube.com/watch?v=recap123456",
+            "youtube",
+            "media",
+        );
+        let hits = fuse_rrf_for_query(
+            "Ivy grinding setup surface",
+            vec![vec![recap, original]],
+            false,
+        );
+        assert_eq!(hits[0].author.as_deref(), Some("Ivy Machines"));
     }
 }

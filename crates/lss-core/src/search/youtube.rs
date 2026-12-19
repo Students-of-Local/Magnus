@@ -1,0 +1,334 @@
+//! Account-free YouTube discovery. Only a bounded metadata playlist is read.
+use crate::error::{LssError, Result};
+use crate::security::sanitize_external_text;
+use crate::types::SearchHit;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    process::Stdio,
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+const CANDIDATES: usize = 30;
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) fn route(key: &str, custom: bool) -> bool {
+    key == "builtin:youtube" || (key == "youtube" && !custom)
+}
+
+pub(crate) fn selected(raw: &[String]) -> bool {
+    raw.iter().any(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "youtube" | "builtin:youtube"
+        )
+    })
+}
+
+fn bad() -> LssError {
+    LssError::InvalidArgument{field:"youtube".into(),message:"Use topic | creator=Display Name | min=60 | max=900. Times are inclusive seconds. Optional channel=UC… requires the exact channel ID.".into()}
+}
+fn failed() -> LssError {
+    LssError::Upstream {
+        provider: "youtube".into(),
+        message: "No valid metadata response from yt-dlp. Check availability and version.".into(),
+    }
+}
+fn id(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+#[derive(Default)]
+struct Request<'a> {
+    topic: &'a str,
+    creator: Option<&'a str>,
+    channel: Option<&'a str>,
+    min: Option<u32>,
+    max: Option<u32>,
+}
+impl<'a> Request<'a> {
+    fn parse(q: &'a str) -> Result<Self> {
+        let mut parts = q.split('|').map(str::trim);
+        let topic = parts.next().ok_or_else(bad)?;
+        if topic.is_empty() || q.len() > 800 || q.chars().any(char::is_control) {
+            return Err(bad());
+        }
+        let mut req = Self {
+            topic,
+            ..Self::default()
+        };
+        for item in parts {
+            let (k, v) = item.split_once('=').ok_or_else(bad)?;
+            let v = v.trim();
+            match k.trim() {
+                "creator" if !v.is_empty() && v.len() <= 140 && req.creator.is_none() => {
+                    req.creator = Some(v)
+                }
+                "channel" if v.starts_with("UC") && id(v, 24) && req.channel.is_none() => {
+                    req.channel = Some(v)
+                }
+                "min" if req.min.is_none() => req.min = Some(v.parse().map_err(|_| bad())?),
+                "max" if req.max.is_none() => req.max = Some(v.parse().map_err(|_| bad())?),
+                _ => return Err(bad()),
+            }
+        }
+        if matches!((req.min,req.max),(Some(a),Some(b)) if a>b) {
+            return Err(bad());
+        }
+        Ok(req)
+    }
+
+    fn playlist(&self, raw: &[u8]) -> Result<Vec<SearchHit>> {
+        let data: Value = serde_json::from_slice(raw).map_err(|_| failed())?;
+        let rows = data["entries"].as_array().ok_or_else(failed)?;
+        if rows.len() > CANDIDATES {
+            return Err(failed());
+        }
+        let mut hits = vec![];
+        let mut seen = HashSet::new();
+        let mut valid = false;
+        let topic = self.topic.to_lowercase();
+        let words = topic
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() > 1)
+            .collect::<Vec<_>>();
+        for row in rows {
+            if row["ie_key"] != "Youtube" {
+                continue;
+            }
+            let Some(video) = row["id"].as_str().filter(|s| id(s, 11)) else {
+                continue;
+            };
+            let Some(title) = row["title"]
+                .as_str()
+                .map(|s| sanitize_external_text(s.trim(), 260))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            valid = true;
+            let channel = row["channel_id"]
+                .as_str()
+                .filter(|s| s.starts_with("UC") && id(s, 24));
+            let name = row["channel"].as_str().or_else(|| row["uploader"].as_str());
+            let seconds = row["duration"].as_f64().filter(|v| *v >= 0.);
+            let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 320);
+            if (self.creator.is_some() || self.channel.is_some()) && !words.is_empty() {
+                let description = format!("{title} {snippet}").to_lowercase();
+                if !words.iter().any(|w| description.contains(w)) {
+                    continue;
+                }
+            }
+            if self.channel.is_some_and(|v| Some(v) != channel)
+                || self
+                    .creator
+                    .is_some_and(|v| name.is_none_or(|n| n.to_lowercase() != v.to_lowercase()))
+                || self
+                    .min
+                    .is_some_and(|m| !seconds.is_some_and(|s| s >= m as f64))
+                || self
+                    .max
+                    .is_some_and(|m| !seconds.is_some_and(|s| s <= m as f64))
+                || !seen.insert(video)
+            {
+                continue;
+            }
+            let mut meta = BTreeMap::from([("video_id".into(), video.into())]);
+            if let Some(c) = channel {
+                meta.insert("channel_id".into(), c.into());
+            }
+            if let Some(d) = seconds {
+                meta.insert("duration_secs".into(), d.into());
+            }
+            if let Some(n) = row["view_count"].as_u64() {
+                meta.insert("view_count".into(), n.into());
+            }
+            hits.push(SearchHit {
+                title,
+                url: format!("https://www.youtube.com/watch?v={video}"),
+                snippet,
+                source: "youtube".into(),
+                category: "media".into(),
+                author: name.map(|s| sanitize_external_text(s, 140)),
+                published_at: None,
+                meta,
+                score: 0.,
+                decisions: BTreeMap::new(),
+            });
+        }
+        if !rows.is_empty() && !valid {
+            return Err(failed());
+        }
+        Ok(hits)
+    }
+}
+
+fn command(bin: &str, req: &Request) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for key in ["PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .args([
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-cache-dir",
+            "--no-remote-components",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--skip-download",
+            "--no-warnings",
+            "--",
+        ])
+        .arg(
+            format!(
+                "ytsearch{CANDIDATES}:{} {}",
+                req.topic,
+                req.creator.unwrap_or("")
+            )
+            .trim_end(),
+        );
+    cmd
+}
+
+pub(super) async fn search(q: &str, bin: &str, restricted: bool) -> Result<Vec<SearchHit>> {
+    if restricted {
+        return Err(LssError::InvalidArgument {
+            field: "youtube".into(),
+            message: "This metadata subprocess cannot use private, Tor or proxy routing.".into(),
+        });
+    }
+    let req = Request::parse(q)?;
+    let mut child = command(bin, &req)
+        .spawn()
+        .map_err(|_| LssError::ToolMissing {
+            tool: "yt-dlp".into(),
+            hint: "A working local yt-dlp executable is required.".into(),
+        })?;
+    let mut bytes = vec![];
+    child
+        .stdout
+        .take()
+        .ok_or_else(failed)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| failed())?;
+    if bytes.len() as u64 > MAX_BYTES || !child.wait().await.map_err(|_| failed())?.success() {
+        return Err(failed());
+    }
+    req.playlist(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creator_duration_and_identity_are_checked_before_dedup() {
+        let item = serde_json::json!({"ie_key":"Youtube","id":"a1_bc-De123","title":"Lesson","channel":"A B","duration":60,"url":"https://wrong.invalid","channel_id":"UC1234567890123456789012"});
+        let mut rows = vec![];
+        for (key, value) in [
+            ("ie_key", "YoutubeTab"),
+            ("id", "../bad"),
+            ("channel", "A B C"),
+            ("channel_id", "other"),
+            ("duration", "unknown"),
+        ] {
+            let mut row = item.clone();
+            row[key] = value.into();
+            rows.push(row)
+        }
+        let mut unrelated = item.clone();
+        unrelated["title"] = "other topic".into();
+        unrelated["id"] = "abcdefghijk".into();
+        rows.extend([unrelated, item.clone(), item]);
+        let req = Request::parse(
+            "lesson | min=60 | creator=a b | max=60 | channel=UC1234567890123456789012",
+        )
+        .unwrap();
+        let hits = req
+            .playlist(serde_json::json!({"entries":rows}).to_string().as_bytes())
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.youtube.com/watch?v=a1_bc-De123");
+        assert_eq!(hits[0].meta["duration_secs"], 60.);
+    }
+
+    #[test]
+    fn alias_configuration_and_metadata_boundaries() {
+        assert!(
+            route("youtube", false) && !route("youtube", true) && route("builtin:youtube", true)
+        );
+        for q in [
+            "",
+            "x | max=-1",
+            "x | min=2 | max=1",
+            "x | creator=",
+            "x | min=2 | min=1",
+            "x | unknown=y",
+        ] {
+            assert!(Request::parse(q).is_err());
+        }
+        let request = Request::parse("a topic | creator=A B").unwrap();
+        let cmd = command("yt-dlp", &request);
+        assert!(cmd.get_kill_on_drop());
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--ignore-config") && args.contains(&"--no-plugin-dirs"));
+        assert_eq!(args.last(), Some(&"ytsearch30:a topic A B"));
+        assert!(request.playlist(br#"{"entries":[]}"#).unwrap().is_empty());
+        for invalid in [
+            r#"{"entries":[null]}"#.into(),
+            "{}".into(),
+            serde_json::json!({"entries":vec![0;CANDIDATES+1]}).to_string(),
+        ] {
+            assert!(request.playlist(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_launch_when_restricted() {
+        assert!(matches!(
+            search("topic", "nonexistent-ytdlp", true).await,
+            Err(LssError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            search("topic", "nonexistent-ytdlp", false).await,
+            Err(LssError::ToolMissing { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocked_transport_cannot_read_normal_results_or_launch_tools() {
+        for (private_mode, use_proxy, use_tor) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let opts = super::super::SearchOptions {
+                sources: vec!["builtin:youtube".into()],
+                private_mode,
+                use_proxy,
+                use_tor,
+                ..Default::default()
+            };
+            let err =
+                super::super::meta_search("query", &crate::config::Config::default(), None, &opts)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err,LssError::InvalidArgument{ref field,..} if field=="youtube"));
+        }
+    }
+}
