@@ -43,6 +43,32 @@ impl Default for ResearchOptions {
     }
 }
 
+fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<String>)> {
+    if crate::search::frontier::selected(&opts.sources)
+        || crate::search::community::explicit(&opts.sources)
+        || crate::search::youtube::selected(&opts.sources)
+        || crate::search::law_lookup(&opts.sources)
+        || !(opts.auto_research || opts.hidden_gems)
+    {
+        return Vec::new();
+    }
+    generate_hidden_gem_pivots(query)
+}
+
+#[test]
+fn frontier_suppresses_all_generated_queries() {
+    let mut opts = ResearchOptions::default();
+    assert!(!automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["reddit:rust".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["builtin:youtube".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["builtin:frontier".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
+    opts.sources.push("all".into());
+    assert!(automatic_pivots("test", &opts).is_empty());
+}
+
 /// Multi-wave autonomous research engine:
 /// Wave 1: Cross-surface parallel search (web, community, archives, leaks, code, papers).
 /// Wave 2 (Auto-Research / Hidden-Gem Pivot): Generates orthogonal follow-up queries targeting
@@ -57,6 +83,7 @@ pub async fn deep_research(
     let started = Instant::now();
 
     // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
+    let wide = crate::search::frontier::selected(&opts.sources);
     let community = crate::search::community::explicit(&opts.sources);
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
@@ -74,16 +101,7 @@ pub async fn deep_research(
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
     let wave2_fut = async {
-        if community
-            || crate::search::youtube::selected(&opts.sources)
-            || crate::search::law_lookup(&opts.sources)
-        {
-            return Vec::new();
-        }
-        if !(opts.auto_research || opts.hidden_gems) {
-            return Vec::new();
-        }
-        let pivots = generate_hidden_gem_pivots(query);
+        let pivots = automatic_pivots(query, opts);
         stream::iter(pivots)
             .map(|(pivot_q, pivot_sources)| {
                 let cfg_c = cfg.clone();
@@ -132,7 +150,7 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = if community {
+    let mut fused = if wide || community {
         all_lists.remove(0)
     } else {
         fuse_rrf_for_query(query, all_lists, opts.hidden_gems)

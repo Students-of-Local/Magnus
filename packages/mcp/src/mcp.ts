@@ -27,7 +27,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
         .array(z.string())
         .optional()
         .describe(
-          "Use reddit:NAME alone for local search of recent public posts. Sources: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Use one source alone for broad discovery (builtin:frontier) or recent posts (reddit:NAME). Sources: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, brave, marginalia, exa, tavily, wikipedia, hn, reddit, bluesky, bsky, github, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),
@@ -147,7 +147,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
     "Autonomous multi-wave deep research: wide cross-surface sweep + automatic hidden-gem pivot queries (PDFs, WikiLeaks, Archive.org, arXiv, HN, GitHub) + Liquid d1-Omni-2B triage + parallel clean Markdown crawl of top sources.",
     {
       query: z.string().min(1).describe("Research question or topic"),
-      sources: z.array(z.string()).optional().describe("Initial source preset (default: ['gems'])"),
+      sources: z.array(z.string()).optional().describe("Initial sources (default gems). Use builtin:frontier alone for broad public discovery."),
       limit: z.number().int().min(1).max(30).optional().describe("Max ranked hits (default 15)"),
       crawlTop: z.number().int().min(0).max(10).optional().describe("Top pages to crawl into clean Markdown (default 4)"),
       autoResearch: z.boolean().optional().describe("Run wave-2 hidden-gem pivot queries (default true)"),
