@@ -73,7 +73,8 @@ pub async fn deep_research(
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
     let wave2_fut = async {
-        if !(opts.auto_research || opts.hidden_gems) {
+        if crate::search::library_lookup(&opts.sources) || !(opts.auto_research || opts.hidden_gems)
+        {
             return Vec::new();
         }
         let pivots = generate_hidden_gem_pivots(query);

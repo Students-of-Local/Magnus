@@ -4,6 +4,7 @@ pub mod assets;
 pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
+mod library;
 pub mod operators;
 pub mod searxng;
 pub mod web;
@@ -83,6 +84,10 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
+        if key.starts_with("builtin:") {
+            out.push(key);
+            continue;
+        }
         // Append any user/agent-registered custom sources subscribed to this preset.
         for cs in &custom_registry {
             if cs.enabled && cs.presets.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
@@ -315,7 +320,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = opts.no_cache || transport.private_mode;
+    let effective_no_cache =
+        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -450,6 +456,11 @@ pub async fn meta_search(
                     "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
                     "pmc" | "europepmc" | "pubmed" => {
                         knowledge::search_europepmc(&c, &q, per_source).await
+                    }
+                    name if library::accepts(name) => {
+                        library::search(name,&q,per_source,async |url| {
+                            crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                        }).await
                     }
                     "gutenberg" | "epub" => knowledge::search_gutenberg(&c, &q, per_source).await,
                     "librivox" | "audiobook" => {
@@ -657,7 +668,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    operators::record_engine_outcome(&src_name, false);
+                    if !matches!(e, crate::error::LssError::InvalidArgument { .. }) {operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -756,7 +767,10 @@ pub async fn meta_search(
         diagnostics,
     };
 
-    if !effective_no_cache && !response.hits.is_empty() {
+    if !effective_no_cache
+        && !response.hits.is_empty()
+        && (!library_lookup(&opts.sources) || response.diagnostics.iter().all(|d| d.ok))
+    {
         cache::put_cached(&cache_id, &response, 900);
     }
 
@@ -791,6 +805,7 @@ async fn collect_sources(
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
+            && !library_lookup(&opts.sources)
             && total_sources >= 3
             && diagnostics.len() >= total_sources.div_ceil(2)
             && by_key.len() >= opts.limit.max(1)
@@ -842,8 +857,16 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
+            if library::accepts(&hit.source) {
+                hit.score = existing.score + rrf_delta;
+                hit.source = format!("{}+{}", hit.source, existing.source);
+                *existing = hit;
+                continue;
+            }
             existing.score += rrf_delta;
-            if existing.snippet.len() < hit.snippet.len() {
+            if !existing.source.split('+').any(library::accepts)
+                && existing.snippet.len() < hit.snippet.len()
+            {
                 existing.snippet = hit.snippet;
             }
             if !existing.source.contains(&hit.source) {
@@ -1114,6 +1137,119 @@ mod tests {
     }
 
     #[test]
+    fn preserve_whole_edition_on_web_collision() {
+        let mut web = mk_hit(
+            "Another edition",
+            "https://openlibrary.org/books/OL1M",
+            "bing",
+            "web",
+        );
+        web.meta.insert("isbn".into(), "unrelated".into());
+        web.author = Some("Other".into());
+        web.published_at = Some("2003".into());
+        let mut ed = mk_hit(
+            "Dictionary",
+            &web.url,
+            "builtin:reference",
+            "reference_book",
+        );
+        ed.author = Some("Editor".into());
+        ed.published_at = Some("2020".into());
+        for rows in [vec![web.clone(), ed.clone()], vec![ed.clone(), web]] {
+            let hits = fuse_rrf(vec![rows], false);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                (
+                    &hits[0].title,
+                    &hits[0].author,
+                    &hits[0].published_at,
+                    &hits[0].meta
+                ),
+                (&ed.title, &ed.author, &ed.published_at, &ed.meta)
+            );
+        }
+    }
+
+    #[test]
+    fn keep_rights_metadata_in_either_completion_order() {
+        let mut old = mk_hit(
+            "book",
+            "https://www.gutenberg.org/ebooks/1",
+            "gutenberg",
+            "book",
+        );
+        old.snippet = "legacy snippet".repeat(20);
+        let mut new = mk_hit(
+            "book",
+            &old.url,
+            "builtin:public-domain",
+            "ebook_public_domain",
+        );
+        new.meta.insert("copyright".into(), false.into());
+        for rows in [vec![old.clone(), new.clone()], vec![new, old]] {
+            let hits = fuse_rrf(vec![rows], false);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].meta["copyright"], false);
+            assert_eq!(hits[0].snippet, "snippet");
+        }
+    }
+
+    #[tokio::test]
+    async fn focused_catalogs_report_late_failures_and_reject_typos() {
+        let opts = SearchOptions {
+            sources: vec![
+                "builtin:reference".into(),
+                "builtin:public-domain".into(),
+                "builtin:textbooks".into(),
+            ],
+            limit: 1,
+            ..Default::default()
+        };
+        let pending = (0..3)
+            .map(|i| async move {
+                let ok = i != 2;
+                if !ok {
+                    tokio::time::sleep(Duration::from_millis(480)).await;
+                }
+                let hits = if ok {
+                    vec![mk_hit("book", "https://example.org/a", "catalog", "book")]
+                } else {
+                    vec![]
+                };
+                (
+                    hits,
+                    SourceDiagnostic {
+                        source: i.to_string(),
+                        ok,
+                        elapsed_ms: 0,
+                        hit_count: usize::from(ok),
+                        error: (!ok).then(|| "failed".into()),
+                    },
+                )
+            })
+            .collect();
+        let (_, diags) = collect_sources(
+            pending,
+            &operators::ParsedQuery::parse("book", &[], &[], None),
+            &opts,
+        )
+        .await;
+        assert_eq!(diags.len(), 3);
+        assert!(!diags[2].ok);
+        let opts = crate::research::ResearchOptions {
+            sources: vec!["builtin:referenc".into()],
+            crawl_top: 0,
+            rerank_with_liquid: false,
+            ..Default::default()
+        };
+        let d = crate::research::deep_research("book", &Config::default(), None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(d.diagnostics.len(), 1);
+        assert!(!d.diagnostics[0].ok);
+    }
+
+    #[test]
     fn canonical_keys_preserve_order_and_encoding_while_stripping_trackers() {
         for (raw, expected) in [
             (
@@ -1207,5 +1343,28 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+}
+
+pub(crate) fn library_lookup(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| s.trim().to_ascii_lowercase().starts_with("builtin:"))
+}
+
+#[test]
+fn direct_catalog_lookups_stay_separate_from_broad_presets() {
+    let config = Config::default();
+    for name in [
+        "builtin:textbooks",
+        "builtin:reference",
+        "builtin:public-domain",
+    ] {
+        let sources = expand_sources(&[name.to_uppercase()], &config);
+        assert_eq!(sources, [name]);
+        assert!(library_lookup(&sources));
+        assert!(
+            !expand_sources(&["books".into(), "all".into()], &config).contains(&name.to_string())
+        );
     }
 }
