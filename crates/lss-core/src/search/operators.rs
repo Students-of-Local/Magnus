@@ -6,7 +6,7 @@ use url::Url;
 use crate::types::SearchHit;
 
 /// Parsed search operators extracted from a user query plus explicit CLI/API filters.
-/// Supports SearXNG/Google-style `site:domain.com`, `-site:domain.com`, `filetype:pdf`, `ext:epub`, `intitle:word`.
+/// Supports SearXNG/Google-style `site:domain.com`, `-site:domain.com`, `filetype:pdf`, `ext:epub`, `intitle:word`, `intitle:"exact phrase"`.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedQuery {
     /// Query stripped of operator directives for APIs that do not parse Google syntax (OpenAlex, Wikipedia, HN, etc.).
@@ -38,9 +38,10 @@ impl ParsedQuery {
         let mut filetype = extra_filetype
             .map(|f| f.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|f| !f.is_empty());
-        let mut intitle_terms = Vec::new();
+        let mut titles = Vec::new();
+        let mut words = raw.split_whitespace();
 
-        for token in raw.split_whitespace() {
+        while let Some(token) = words.next() {
             let lower = token.to_ascii_lowercase();
             if let Some(dom) = lower.strip_prefix("site:") {
                 let d = normalize_domain(dom);
@@ -60,21 +61,31 @@ impl ParsedQuery {
                 if !f.is_empty() {
                     filetype = Some(f);
                 }
-            } else if let Some(term) = lower.strip_prefix("intitle:") {
-                let t = term.trim_matches(['"', '\'']).to_string();
-                if !t.is_empty() {
-                    intitle_terms.push(t);
+            } else if lower.starts_with("intitle:") {
+                let value = title_value(&token["intitle:".len()..], &mut words);
+                if !value.is_empty() {
+                    titles.push(value);
                 }
             } else {
                 clean_parts.push(token);
             }
         }
 
-        let clean_query = if clean_parts.is_empty() {
-            raw.trim().to_string()
-        } else {
-            clean_parts.join(" ")
-        };
+        // Preserve the existing query for mixed single-word filters. Supply whole
+        // phrases to structured APIs instead of leaking everything after word one.
+        let mut clean_query = clean_parts.join(" ");
+        for title in &titles {
+            if clean_parts.is_empty() || title.contains(' ') {
+                if !clean_query.is_empty() {
+                    clean_query.push(' ');
+                }
+                clean_query.push_str(title);
+            }
+        }
+        if clean_query.is_empty() {
+            clean_query = raw.trim().to_string();
+        }
+        let intitle_terms = titles.into_iter().map(|t| t.to_lowercase()).collect();
 
         Self {
             clean_query,
@@ -95,26 +106,25 @@ impl ParsedQuery {
     /// Deterministically enforce domain, filetype, and intitle constraints post-RRF
     /// so every single engine honors them uniformly.
     pub fn matches_hit(&self, hit: &SearchHit) -> bool {
-        let host = Url::parse(&hit.url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-            .unwrap_or_default();
-
-        if !self.include_domains.is_empty()
-            && !self
-                .include_domains
-                .iter()
-                .any(|d| domain_matches(&host, d))
-        {
-            return false;
-        }
-
-        if self
-            .exclude_domains
-            .iter()
-            .any(|d| domain_matches(&host, d))
-        {
-            return false;
+        if !self.include_domains.is_empty() || !self.exclude_domains.is_empty() {
+            let url = Url::parse(&hit.url).ok();
+            let host = url
+                .as_ref()
+                .and_then(Url::host_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if (!self.include_domains.is_empty()
+                && !self
+                    .include_domains
+                    .iter()
+                    .any(|d| domain_matches(&host, d)))
+                || self
+                    .exclude_domains
+                    .iter()
+                    .any(|d| domain_matches(&host, d))
+            {
+                return false;
+            }
         }
 
         if let Some(ft) = self.filetype.as_deref() {
@@ -137,7 +147,11 @@ impl ParsedQuery {
         }
 
         if !self.intitle_terms.is_empty() {
-            let title_lower = hit.title.to_ascii_lowercase();
+            let mut title_lower = hit.title.to_lowercase();
+            if self.intitle_terms.iter().any(|t| t.contains(' ')) {
+                // Match the whitespace folding performed by split_whitespace in parse.
+                title_lower = title_lower.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
             if !self
                 .intitle_terms
                 .iter()
@@ -149,6 +163,46 @@ impl ParsedQuery {
 
         true
     }
+}
+
+/// Commit lookahead only at a closing quote, so a malformed phrase cannot
+/// consume later site exclusions or other filters.
+fn title_value(term: &str, words: &mut std::str::SplitWhitespace<'_>) -> String {
+    let Some(quote @ ('"' | '\'')) = term.chars().next() else {
+        return term.trim_matches(['"', '\'']).to_owned();
+    };
+    let first = &term[1..];
+    if let Some(single) = first.strip_suffix(quote) {
+        return single.to_owned();
+    }
+    let mut phrase = first.to_owned();
+    let mut rest = words.clone();
+    for word in rest.by_ref() {
+        // A new quoted value marks a malformed phrase. A closing quote
+        // after punctuation or literal operator text still belongs to us.
+        let opens_quote = |s: &str| s.len() > 1 && s.starts_with(quote);
+        if opens_quote(word)
+            || word.split_once(':').is_some_and(|(name, value)| {
+                opens_quote(value)
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "site" | "-site" | "filetype" | "ext" | "intitle"
+                    )
+            })
+        {
+            break;
+        }
+        if !phrase.is_empty() {
+            phrase.push(' ');
+        }
+        if let Some(last) = word.strip_suffix(quote) {
+            phrase.push_str(last);
+            *words = rest;
+            return phrase.trim_end().to_owned();
+        }
+        phrase.push_str(word);
+    }
+    first.to_owned()
 }
 
 fn normalize_domain(raw: &str) -> String {
@@ -261,6 +315,150 @@ mod tests {
             "https://arxiv.org/abs/1706.03762",
             "Attention Is All You Need"
         )));
+    }
+
+    #[test]
+    fn quoted_titles_require_the_whole_phrase_and_preserve_neighboring_filters() {
+        let pq = ParsedQuery::parse(
+            r#"survey INTITLE:"Machine Learning" site:example.org intitle:'case study' filetype:pdf"#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(pq.intitle_terms, ["machine learning", "case study"]);
+        assert_eq!(pq.clean_query, "survey Machine Learning case study");
+        for (title, expected) in [
+            ("A Machine Learning case study", true),
+            ("Case study of MACHINE LEARNING", true),
+            ("Machine translation case study", false),
+            ("Learning machine case study", false),
+            ("Machine learning case law", false),
+            ("Machine assisted learning case study", false),
+        ] {
+            assert_eq!(
+                pq.matches_hit(&sample_hit("https://example.org/paper.pdf", title)),
+                expected,
+                "{title}"
+            );
+        }
+        for wrong_url in [
+            "https://example.org/paper.html",
+            "https://other.org/paper.pdf",
+        ] {
+            assert!(!pq.matches_hit(&sample_hit(wrong_url, "Machine Learning case study")));
+        }
+    }
+
+    #[test]
+    fn title_only_queries_send_searchable_text_to_structured_sources() {
+        for (input, expected) in [
+            (r#"intitle:"New York" -site:example.org"#, "New York"),
+            ("intitle:Rust site:example.org", "Rust"),
+            ("intitle:Rust intitle:Guide", "Rust Guide"),
+            ("hello intitle:Rust", "hello"),
+            ("site:example.org", "site:example.org"),
+            (
+                r#"ordinary "quoted text" here"#,
+                r#"ordinary "quoted text" here"#,
+            ),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(input, &[], &[], None).clean_query,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_titles_support_apostrophes_and_unicode() {
+        let q = ParsedQuery::parse(
+            r#"intitle:'École  d’art' intitle:"Children's Books""#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(q.clean_query, "École d’art Children's Books");
+        assert!(q.matches_hit(&sample_hit(
+            "https://example.org",
+            "Children's books and ÉCOLE d’art"
+        )));
+        assert!(!q.matches_hit(&sample_hit(
+            "https://example.org",
+            "Children's music at École d’art"
+        )));
+    }
+
+    #[test]
+    fn quoted_titles_normalize_whitespace_on_both_sides() {
+        let q = ParsedQuery::parse(r#"intitle:"New  York""#, &[], &[], None);
+        for title in [
+            "New  York",
+            "New\tYork",
+            "New\u{a0}York",
+            "A New York guide",
+        ] {
+            assert!(q.matches_hit(&sample_hit("https://example.org", title)));
+        }
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "New in York")));
+    }
+
+    #[test]
+    fn quoted_titles_can_contain_literal_operator_text() {
+        let q = ParsedQuery::parse(
+            r#"intitle:"Using intitle:Rust effectively""#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(q.clean_query, "Using intitle:Rust effectively");
+        assert_eq!(q.intitle_terms, ["using intitle:rust effectively"]);
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "Using Rust")));
+    }
+
+    #[test]
+    fn domain_filters_still_apply_alone_and_before_title_matching() {
+        for (query, expected) in [
+            ("intitle:paper", true),
+            ("intitle:paper -site:example.org", false),
+            ("intitle:paper site:example.org", true),
+            ("site:other.org", false),
+            ("-site:other.org", true),
+        ] {
+            let q = ParsedQuery::parse(query, &[], &[], None);
+            assert_eq!(
+                q.matches_hit(&sample_hit("https://Sub.Example.org/file", "Paper")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_before_a_closing_quote_is_literal() {
+        let q = ParsedQuery::parse(r#"intitle:"Chapter One:""#, &[], &[], None);
+        assert_eq!(q.intitle_terms, ["chapter one:"]);
+        assert_eq!(q.clean_query, "Chapter One:");
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "Chapter Two")));
+    }
+
+    #[test]
+    fn unclosed_title_quotes_do_not_swallow_other_filters() {
+        let q = ParsedQuery::parse(
+            r#"intitle:"open words -site:example.org "exact phrase""#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(q.intitle_terms, ["open"]);
+        assert_eq!(q.clean_query, r#"words "exact phrase""#);
+        assert_eq!(q.exclude_domains, ["example.org"]);
+        let q = ParsedQuery::parse(r#"intitle:"open words -site:example.org"#, &[], &[], None);
+        assert_eq!(q.intitle_terms, ["open"]);
+        assert_eq!(q.clean_query, "words");
+        assert_eq!(q.exclude_domains, ["example.org"]);
+        let q = ParsedQuery::parse(r#"intitle:"open words -site:"example.org""#, &[], &[], None);
+        assert_eq!(q.intitle_terms, ["open"]);
+        assert_eq!(q.clean_query, "words");
+        assert_eq!(q.exclude_domains, ["example.org"]);
     }
 
     #[test]
