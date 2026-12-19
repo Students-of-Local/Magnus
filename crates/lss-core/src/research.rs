@@ -245,8 +245,7 @@ fn link(raw: &str) -> Option<url::Url> {
 /// Compact triage only. A fetched passage is a candidate, never an endorsement.
 pub fn lite_report(dossier: &ResearchDossier) -> serde_json::Value {
     use serde_json::json;
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::new();
+    let mut candidates = Vec::new();
     for hit in dossier.hits.iter().take(4) {
         let Some(requested) = link(&hit.url) else {
             continue;
@@ -259,6 +258,7 @@ pub fn lite_report(dossier: &ResearchDossier) -> serde_json::Value {
         let excerpt = page.and_then(|p| {
             crate::answer::extract_bm25_highlights(&dossier.query, &p.markdown, 1)
                 .pop()
+                .filter(|x| x.trim() != p.markdown.trim())
                 .map(|x| (p, x))
         });
         let (kind, target, title, text) = match excerpt {
@@ -274,15 +274,22 @@ pub fn lite_report(dossier: &ResearchDossier) -> serde_json::Value {
             continue;
         };
         identity.set_fragment(None);
-        if seen.contains(&identity) {
-            continue;
-        }
         let row = json!({
             "kind":kind,"url":target,
             "title":sanitize_external_text(title, 80),
             "source":sanitize_external_text(&hit.source, 32),
             "text":wrap_untrusted_content(kind,&text),
         });
+        candidates.push((kind == "lead", identity, row));
+    }
+    // Prefer a fetched passage to an earlier lead for the same destination.
+    candidates.sort_by_key(|entry| entry.0);
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for (_, identity, row) in candidates {
+        if seen.contains(&identity) {
+            continue;
+        }
         // Allow room for the envelope and counters even after JSON escaping.
         rows.push(row);
         if serde_json::to_vec(&rows)
@@ -367,6 +374,28 @@ mod tests {
         }
         d.hits.clear();
         assert_eq!(lite_report(&d)["sources"], json!([]));
+    }
+
+    #[test]
+    fn passage_beats_unread_duplicate_without_repeating_whole_pages() {
+        let mut d = fixture();
+        let mut lead = d.hits[0].clone();
+        lead.url = d.crawled_pages[0].final_url.clone();
+        d.hits.insert(0, lead);
+        let report = lite_report(&d);
+        assert_eq!(report["sources"][0]["kind"], "passage");
+        assert_eq!(report["omitted_hits"], 1);
+        d.crawled_pages[0].markdown =
+            "Travel times for passengers fell after a new route opened in October.".into();
+        let report = lite_report(&d);
+        assert!(
+            report["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["kind"] == "lead")
+        );
+        assert!(!report.to_string().contains("new route"));
     }
 
     #[test]
