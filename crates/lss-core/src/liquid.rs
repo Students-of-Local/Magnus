@@ -106,14 +106,24 @@ pub async fn check_health(cfg: &LiquidConfig) -> bool {
 
 /// Call Liquid AI's `/v1/systemone` endpoint with text/JSON state, images, audio, or video files.
 pub async fn decide(req: &DecisionRequest, cfg: &LiquidConfig) -> Result<DecisionResponse> {
-    let started = Instant::now();
+    decide_with(&decision_client(cfg)?, req, cfg).await
+}
+
+fn decision_client(cfg: &LiquidConfig) -> Result<reqwest::Client> {
     let net = NetworkConfig {
         allow_private_urls: true,
         timeout_secs: cfg.timeout_secs.max(10),
         ..Default::default()
     };
-    let client = build_client(&net, None)?;
+    build_client(&net, None)
+}
 
+async fn decide_with(
+    client: &reqwest::Client,
+    req: &DecisionRequest,
+    cfg: &LiquidConfig,
+) -> Result<DecisionResponse> {
+    let started = Instant::now();
     let endpoint = format!("{}/v1/systemone", cfg.base_url.trim_end_matches('/'));
     let mut builder = client
         .post(&endpoint)
@@ -257,10 +267,12 @@ pub async fn rerank_hits_with_d1(
         })
         .collect();
 
+    // One connection pool per batch. The requests remain independent.
+    let client = decision_client(cfg)?;
     let results = stream::iter(items)
         .map(|(idx, state_text)| {
             let qs = questions.clone();
-            let cfg_c = cfg.clone();
+            let client = &client;
             async move {
                 let req = DecisionRequest {
                     state: Value::String(state_text),
@@ -268,7 +280,7 @@ pub async fn rerank_hits_with_d1(
                     files: Vec::new(),
                     questions: qs,
                 };
-                (idx, decide(&req, &cfg_c).await)
+                (idx, decide_with(client, &req, cfg).await)
             }
         })
         .buffer_unordered(4)
@@ -278,17 +290,10 @@ pub async fn rerank_hits_with_d1(
     let mut any_ok = false;
     for (idx, res) in results {
         if let Ok(decision) = res {
+            let Some(combined) = rank_signal(&decision.raw, hidden_gems) else {
+                continue;
+            };
             any_ok = true;
-            let rel = extract_probability_or_score(&decision.raw, "relevance").unwrap_or(0.5);
-            let prim = extract_probability_or_score(&decision.raw, "primary_source").unwrap_or(0.5);
-            let inj =
-                extract_probability_or_score(&decision.raw, "prompt_injection").unwrap_or(0.0);
-            let gem = extract_probability_or_score(&decision.raw, "hidden_gem").unwrap_or(0.0);
-
-            let combined =
-                (rel * 0.55) + (prim * 0.25) + (if hidden_gems { gem * 0.25 } else { 0.0 })
-                    - (inj * 0.80);
-
             hits[idx].score += combined.max(0.0);
             hits[idx]
                 .decisions
@@ -299,10 +304,23 @@ pub async fn rerank_hits_with_d1(
     if !any_ok {
         return Err(LssError::Upstream {
             provider: "liquid_d1".to_string(),
-            message: "Liquid d1 endpoint did not respond for any candidate".to_string(),
+            message: "No complete Liquid d1 ranking response".to_string(),
         });
     }
     Ok(())
+}
+
+// Never promote a result on invented defaults when a question is missing.
+fn rank_signal(raw: &Value, hidden: bool) -> Option<f64> {
+    let rel = extract_probability_or_score(raw, "relevance")?;
+    let prim = extract_probability_or_score(raw, "primary_source")?;
+    let inj = extract_probability_or_score(raw, "prompt_injection")?;
+    let gem = if hidden {
+        extract_probability_or_score(raw, "hidden_gem")?
+    } else {
+        0.0
+    };
+    Some(rel * 0.55 + prim * 0.25 + gem * 0.25 - inj * 0.80)
 }
 
 /// Extract normalized 0.0..=1.0 scalar signal from llama.cpp `/v1/systemone` response shapes.
@@ -313,35 +331,64 @@ pub fn extract_probability_or_score(raw: &Value, key: &str) -> Option<f64> {
         .or_else(|| raw.get("results").and_then(|r| r.get(key)))
         .or_else(|| raw.get(key))?;
 
-    if let Some(f) = node.as_f64() {
-        return Some(f.clamp(0.0, 1.0));
+    let unit = |value: &Value| value.as_f64().filter(|p| (0.0..=1.0).contains(p));
+    if node.is_number() {
+        return unit(node);
     }
-    if let Some(p) = node.get("probability").and_then(|v| v.as_f64()) {
-        return Some(p.clamp(0.0, 1.0));
+    if node.get("type").and_then(Value::as_str) == Some("noul") && node.get("noul").is_some() {
+        return unit(&node["noul"]);
     }
-    if let Some(p) = node.get("yes").and_then(|v| v.as_f64()) {
-        return Some(p.clamp(0.0, 1.0));
+    for field in ["probability", "yes"] {
+        if let Some(p) = node.get(field) {
+            return unit(p);
+        }
     }
-    if let Some(s) = node.get("score").and_then(|v| v.as_f64()) {
-        return Some(if s > 1.0 {
-            (s / 3.0).clamp(0.0, 1.0)
-        } else {
-            s.clamp(0.0, 1.0)
-        });
+    if let Some(probs) = node.get("probabilities") {
+        // llama.cpp emits a numeric-keyed object. Older servers emit an array.
+        let n = match probs {
+            Value::Object(m) => m.len(),
+            Value::Array(a) => a.len(),
+            _ => return None,
+        };
+        if !(2..=256).contains(&n) {
+            return None;
+        }
+        let mut mass = 0.0;
+        let mut weighted = 0.0;
+        for i in 0..n {
+            let v = if probs.is_array() {
+                probs.get(i)?
+            } else {
+                probs.get(i.to_string())?
+            };
+            let p = unit(v)?;
+            mass += p;
+            weighted += i as f64 * p;
+        }
+        if (mass - 1.0).abs() > 0.001 {
+            return None;
+        }
+        return Some((weighted / mass / (n - 1) as f64).clamp(0.0, 1.0));
     }
-    if let Some(probs) = node.get("probabilities").and_then(|v| v.as_array())
-        && probs.len() >= 2
-    {
-        // Expected normalized ordinal value across score buckets.
-        let n = (probs.len() - 1) as f64;
-        let expected: f64 = probs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| v.as_f64().map(|p| (i as f64 / n) * p))
-            .sum();
-        return Some(expected.clamp(0.0, 1.0));
+    let score = node.get("score")?.as_f64()?;
+    // A typed ordinal score of 1 means the second bucket, not certainty.
+    if node["type"] == "score" || node.get("legend").is_some() {
+        let n = match node.get("legend") {
+            Some(Value::Object(m))
+                if (2..=256).contains(&m.len())
+                    && (0..m.len()).all(|i| m.contains_key(&i.to_string())) =>
+            {
+                m.len()
+            }
+            None if key == "relevance" => 4,
+            _ => return None,
+        };
+        return (score.fract() == 0.0 && (0.0..n as f64).contains(&score))
+            .then_some(score / (n - 1) as f64);
     }
-    None
+    (0.0..=3.0)
+        .contains(&score)
+        .then_some(if score > 1.0 { score / 3.0 } else { score })
 }
 
 #[cfg(test)]
@@ -366,4 +413,38 @@ mod tests {
                 < 1e-6
         );
     }
+}
+
+#[test]
+fn native_rank_signal_uses_complete_answers_and_ordered_buckets() {
+    let mut raw = json!({"answers":{
+        "primary_source":{"type":"noul","noul":0.9},
+        "relevance":{"type":"score","score":1.0,"probabilities":{"0":0.0,"1":0.75,"2":0.25,"3":0.0}},
+        "prompt_injection":{"type":"noul","noul":0.0}
+    }});
+    assert!((extract_probability_or_score(&raw, "relevance").unwrap() - 1.25 / 3.0).abs() < 1e-10);
+    assert_eq!(
+        extract_probability_or_score(&raw, "primary_source"),
+        Some(0.9)
+    );
+    assert!(rank_signal(&raw, true).is_none());
+    assert!(rank_signal(&raw, false).unwrap() > 0.4);
+    raw["answers"]["prompt_injection"]["noul"] = json!(1.0);
+    assert!(rank_signal(&raw, false).unwrap() < 0.0);
+    for invalid in [
+        json!({"0":0.5,"2":0.5}),
+        json!([0.1, 0.1]),
+        json!([-1, 2]),
+        json!([1, "bad"]),
+    ] {
+        raw["answers"]["relevance"]["probabilities"] = invalid;
+        assert!(rank_signal(&raw, false).is_none());
+    }
+    raw["answers"]["relevance"] = json!({"type":"score","score":1.0});
+    assert_eq!(
+        extract_probability_or_score(&raw, "relevance"),
+        Some(1.0 / 3.0)
+    );
+    raw["answers"]["primary_source"] = Value::Null;
+    assert!(rank_signal(&raw, false).is_none());
 }
