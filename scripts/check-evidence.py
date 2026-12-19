@@ -41,7 +41,8 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             timeout=10,
         )
         if not ok:
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith(b"Check the LSS response"))
             self.assertNotIn(b"secretvalue", result.stderr)
             return
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -56,6 +57,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(
             self.cli("search", "piano hammer", "--phrase")["hits"][0]["locator"], "2345-3250 ms"
         )
+        self.assertEqual(len(self.cli("search", "piano hammer", "--phrase")["hits"]), 1)
         self.assertEqual(len(self.cli("search", "piano", "--source", "youtube")["hits"]), 1)
         self.assertEqual(self.cli("search", "piano OR action")["hits"], [])
 
@@ -107,6 +109,16 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         )
         self.cli("add", "music", doc=clip)
         self.assertEqual(self.cli("search", "piano")["hits"][0]["source"], "web")
+
+    def test_prose_credentials_and_comment_links(self):
+        text = 'The token budget governs context.\n{"password":"secretvalue"}\n[x](//example.org/article?utm_source=campaign)'
+        data = [dict(title="citation", snippet=text, url=post + "topic/" + c + "/") for c in ("c1", "c2")]
+        self.cli("add", "comments", doc={"hits": data})
+        hits = self.cli("search", "token budget")["hits"]
+        self.assertEqual({x["url"] for x in hits}, {post + "_/c1/", post + "_/c2/"})
+        for fragment in (b"secretvalue", b"utm_source"):
+            self.assertNotIn(fragment, self.db.read_bytes())
+        self.cli("add", "long", doc={"hits": [dict(data[0], snippet="a-" * 500000)]})
 
 
 if __name__ == "__main__":

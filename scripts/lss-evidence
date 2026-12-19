@@ -26,9 +26,9 @@ def clean(text):
     require(isinstance(text, str))
     text = unicodedata.normalize("NFC", text)
     text = "".join(c for c in text if c.isprintable() or c.isspace())
-    text = re.sub(r"(?i)\b(?:[a-z]+://|www\.)\S+", "[link]", text)
+    text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
     text = re.sub(
-        r"(?im)\b(?:authorization|cookie|bearer|password|secret|[\w-]*(?:token|api[_-]?key))\b[\s:=]+[^\r\n]*",
+        r"""(?im)\b(?:bearer[ \t]+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?[ \t]*[:=][ \t]*)[^\r\n]*""",
         "[redacted]",
         text,
     )
@@ -64,9 +64,12 @@ def link(raw):
         require(re.fullmatch(r"[a-zA-Z0-9_-]{11}", video))
         return "youtube", "https://www.youtube.com/watch?v=" + video
     if host in {"reddit.com", "old.reddit.com"}:
-        m = re.fullmatch(r"/r/(\w{2,21})/comments/([a-zA-Z0-9]{2,12})(?:/.*)?", u.path)
+        m = re.fullmatch(
+            r"/r/(\w{2,21})/comments/([a-zA-Z0-9]{2,12})(?:/[^/]+(?:/([a-zA-Z0-9]{2,12}))?)?/?", u.path
+        )
         require(m)
-        return "reddit", f"https://www.reddit.com/r/{m[1]}/comments/{m[2]}/"
+        root = f"https://www.reddit.com/r/{m[1]}/comments/{m[2]}/"
+        return "reddit", root + (f"_/{m[3]}/" if m[3] else "")
     require(
         not u.query
         and not u.fragment
@@ -93,7 +96,7 @@ def rows(doc):
     elif "comments" in doc:
         post = doc["post"]
         source, url = link(post["url"])
-        require(source == "reddit" and type(doc["comments"]) is list)
+        require(source == "reddit" and "/_/" not in url and type(doc["comments"]) is list)
         require("url" not in doc or link(doc["url"])[1] == url)
         title = clean(post["title"])
         yield source, url, title, clean(post.get("selftext", "")), "post"
@@ -126,13 +129,19 @@ def open_db(path, write):
     return db
 
 
+def unique(pairs):
+    data = dict(pairs)
+    require(len(data) == len(pairs))
+    return data
+
+
 def replace(path, label):
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label))
     require(clean(label) == label)
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     records = []
-    for row in rows(json.loads(raw)):
+    for row in rows(json.loads(raw, object_pairs_hook=unique)):
         require(len(records) < 20000 and (row[2] or row[3]))
         records.append((*row, label))
     with open_db(path, True) as db:
