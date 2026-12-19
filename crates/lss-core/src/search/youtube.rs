@@ -16,13 +16,53 @@ pub(super) fn route(key: &str, custom: bool) -> bool {
     key == "builtin:youtube" || (key == "youtube" && !custom)
 }
 
+pub(super) fn registered(custom: &[super::custom_sources::CustomSourceSpec]) -> bool {
+    custom.iter().any(|s| {
+        s.name.eq_ignore_ascii_case("youtube")
+            || (s.enabled && s.presets.iter().any(|p| p.eq_ignore_ascii_case("youtube")))
+    })
+}
+
 pub(crate) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "youtube" | "builtin:youtube"
+        let key = s.trim().to_ascii_lowercase();
+        route(
+            &key,
+            key == "youtube" && registered(&super::custom_sources::load_custom_sources()),
         )
     })
+}
+
+fn topical(s: &str) -> HashSet<&str> {
+    let words = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<HashSet<_>>();
+    let content = words
+        .iter()
+        .copied()
+        .filter(|w| {
+            !super::is_stopword(w)
+                && !matches!(
+                    *w,
+                    "how"
+                        | "to"
+                        | "a"
+                        | "an"
+                        | "in"
+                        | "of"
+                        | "is"
+                        | "what"
+                        | "i"
+                        | "on"
+                        | "do"
+                        | "can"
+                        | "or"
+                        | "by"
+                )
+        })
+        .collect::<HashSet<_>>();
+    if content.is_empty() { words } else { content }
 }
 
 fn bad() -> LssError {
@@ -90,10 +130,7 @@ impl<'a> Request<'a> {
         let mut seen = HashSet::new();
         let mut valid = false;
         let topic = self.topic.to_lowercase();
-        let words = topic
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() > 1)
-            .collect::<Vec<_>>();
+        let words = topical(&topic);
         for row in rows {
             if row["ie_key"] != "Youtube" {
                 continue;
@@ -114,10 +151,10 @@ impl<'a> Request<'a> {
                 .filter(|s| s.starts_with("UC") && id(s, 24));
             let name = row["channel"].as_str().or_else(|| row["uploader"].as_str());
             let seconds = row["duration"].as_f64().filter(|v| *v >= 0.);
-            let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 320);
+            let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 8000);
             if (self.creator.is_some() || self.channel.is_some()) && !words.is_empty() {
                 let description = format!("{title} {snippet}").to_lowercase();
-                if !words.iter().any(|w| description.contains(w)) {
+                if words.is_disjoint(&topical(&description)) {
                     continue;
                 }
             }
@@ -148,7 +185,7 @@ impl<'a> Request<'a> {
             hits.push(SearchHit {
                 title,
                 url: format!("https://www.youtube.com/watch?v={video}"),
-                snippet,
+                snippet: snippet.chars().take(320).collect(),
                 source: "youtube".into(),
                 category: "media".into(),
                 author: name.map(|s| sanitize_external_text(s, 140)),
@@ -244,6 +281,7 @@ mod tests {
             ("duration", "unknown"),
         ] {
             let mut row = item.clone();
+            row["id"] = format!("baditem{:04}", rows.len()).into();
             row[key] = value.into();
             rows.push(row)
         }
@@ -330,5 +368,29 @@ mod tests {
                     .unwrap_err();
             assert!(matches!(err,LssError::InvalidArgument{ref field,..} if field=="youtube"));
         }
+    }
+
+    #[test]
+    fn creator_alone_does_not_make_a_topic_match() {
+        let rows = serde_json::json!({"entries":[
+            {"ie_key":"Youtube","id":"Abcdefghijk","channel":"Workshop","title":"How to bake bread"},
+            {"ie_key":"Youtube","id":"abcdefghijk","channel":"Workshop","title":"How to solder"},
+            {"ie_key":"Youtube","id":"abcdefghijL","channel":"Workshop","title":"solderless boards"}
+        ]});
+        let hits = Request::parse("how to solder | creator=Workshop")
+            .unwrap()
+            .playlist(rows.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "How to solder");
+    }
+
+    #[test]
+    fn named_sources_and_preset_subscriptions_keep_their_custom_route() {
+        for (name, presets) in [("youtube", vec![]), ("lecture", vec!["youtube"])] {
+            let spec=serde_json::from_value(serde_json::json!({"name":name,"presets":presets,"url_template":"https://example.org"})).unwrap();
+            assert!(!route("youtube", registered(&[spec])));
+        }
+        assert!(selected(&["BUILTIN:youtube".into()]));
     }
 }

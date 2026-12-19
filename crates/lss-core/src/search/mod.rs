@@ -98,9 +98,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
         }
         if youtube::route(
             &key,
-            custom_registry
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case("youtube")),
+            key == "youtube" && youtube::registered(&custom_registry),
         ) {
             out.push("builtin:youtube".into());
             continue;
@@ -877,7 +875,12 @@ fn add_source_hits(
         if filters.is_some_and(|query| !query.matches_hit(&hit)) {
             continue;
         }
-        let key = canonical_url_key(&hit.url);
+        let key =
+            if hit.source == "youtube" && hit.url.starts_with("https://www.youtube.com/watch?v=") {
+                hit.url.clone()
+            } else {
+                canonical_url_key(&hit.url)
+            };
         let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
 
         if hidden_gems {
@@ -920,7 +923,22 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
     // Apply fast lexical relevance multiplier so exact query matches always outrank tangential hits.
     if !query_tokens.is_empty() {
         for hit in &mut merged {
-            let lex = lexical_relevance_boost(&query_lower, &query_tokens, hit);
+            let lex = if hit.source == "youtube"
+                && let Some((topic, _)) = query_lower.split_once('|')
+            {
+                let tokens = topic
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|s| s.len() >= 2 && !is_stopword(s))
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                if tokens.is_empty() {
+                    0.
+                } else {
+                    lexical_relevance_boost(topic.trim(), &tokens, hit)
+                }
+            } else {
+                lexical_relevance_boost(&query_lower, &query_tokens, hit)
+            };
             hit.score *= 0.45 + (1.35 * lex);
         }
     }
@@ -1285,5 +1303,25 @@ mod tests {
             false,
         );
         assert_eq!(hits[0].author.as_deref(), Some("Ivy Machines"));
+    }
+
+    #[test]
+    fn video_id_case_and_duration_are_not_ranking_terms() {
+        let mut lesson = mk_hit(
+            "rust",
+            "https://www.youtube.com/watch?v=Abcdefghijk",
+            "youtube",
+            "media",
+        );
+        let other = mk_hit(
+            "60 min workout",
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "youtube",
+            "media",
+        );
+        lesson.author = Some("Tutor".into());
+        let hits = fuse_rrf_for_query("rust | min=60", vec![vec![other, lesson]], false);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "rust");
     }
 }
