@@ -89,12 +89,16 @@ pub(super) async fn search(
         value[key].as_array().ok_or_else(malformed)?.as_slice()
     };
     // Gutendex lists at most 32 results. Check each record's rights locally.
-    Ok(books
+    let hits: Vec<_> = books
         .iter()
         .take(32)
         .filter_map(|b| book(source, b))
         .take(limit.min(25))
-        .collect())
+        .collect();
+    if hits.is_empty() && !books.is_empty() && source != PUBLIC_DOMAIN && limit > 0 {
+        return Err(malformed());
+    }
+    Ok(hits)
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -293,6 +297,17 @@ mod tests {
             assert!(book(PUBLIC_DOMAIN, &b).is_none());
         }
         b["copyright"] = false.into();
+        b["media_type"] = "Sound".into();
+        assert!(book(PUBLIC_DOMAIN, &b).is_none());
+        b["media_type"] = "Text".into();
+        assert!(
+            search(REFERENCE, "art", 1, async |u| body(
+                u,
+                json!({"docs":[{"key":"bad","title":"Art"}]})
+            ))
+            .await
+            .is_err()
+        );
         let hits = search(PUBLIC_DOMAIN, "id:1342", 1, async |u| body(u, b.clone()))
             .await
             .unwrap();

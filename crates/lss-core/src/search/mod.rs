@@ -84,7 +84,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
-        if library::accepts(&key) {
+        if key.starts_with("builtin:") {
             out.push(key);
             continue;
         }
@@ -667,7 +667,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    operators::record_engine_outcome(&src_name, false);
+                    if !matches!(e, crate::error::LssError::InvalidArgument { .. }) {operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -766,7 +766,10 @@ pub async fn meta_search(
         diagnostics,
     };
 
-    if !effective_no_cache && !response.hits.is_empty() {
+    if !effective_no_cache
+        && !response.hits.is_empty()
+        && (!library_lookup(&opts.sources) || response.diagnostics.iter().all(|d| d.ok))
+    {
         cache::put_cached(&cache_id, &response, 900);
     }
 
@@ -801,6 +804,7 @@ async fn collect_sources(
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
+            && !library_lookup(&opts.sources)
             && total_sources >= 3
             && diagnostics.len() >= total_sources.div_ceil(2)
             && by_key.len() >= opts.limit.max(1)
@@ -853,7 +857,13 @@ fn add_source_hits(
 
         if let Some(existing) = by_key.get_mut(&key) {
             existing.score += rrf_delta;
-            if existing.snippet.len() < hit.snippet.len() {
+            if library::accepts(&hit.source) {
+                existing.meta.extend(hit.meta);
+                existing.category = hit.category;
+                existing.snippet = hit.snippet;
+            } else if !existing.source.split('+').any(library::accepts)
+                && existing.snippet.len() < hit.snippet.len()
+            {
                 existing.snippet = hit.snippet;
             }
             if !existing.source.contains(&hit.source) {
@@ -1124,6 +1134,85 @@ mod tests {
     }
 
     #[test]
+    fn keep_rights_metadata_in_either_completion_order() {
+        let mut old = mk_hit(
+            "book",
+            "https://www.gutenberg.org/ebooks/1",
+            "gutenberg",
+            "book",
+        );
+        old.snippet = "legacy snippet".repeat(20);
+        let mut new = mk_hit(
+            "book",
+            &old.url,
+            "builtin:public-domain",
+            "ebook_public_domain",
+        );
+        new.meta.insert("copyright".into(), false.into());
+        for rows in [vec![old.clone(), new.clone()], vec![new, old]] {
+            let hits = fuse_rrf(vec![rows], false);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].meta["copyright"], false);
+            assert_eq!(hits[0].snippet, "snippet");
+        }
+    }
+
+    #[tokio::test]
+    async fn focused_catalogs_report_late_failures_and_reject_typos() {
+        let opts = SearchOptions {
+            sources: vec![
+                "builtin:reference".into(),
+                "builtin:public-domain".into(),
+                "builtin:textbooks".into(),
+            ],
+            limit: 1,
+            ..Default::default()
+        };
+        let pending = (0..3)
+            .map(|i| async move {
+                let ok = i != 2;
+                if !ok {
+                    tokio::time::sleep(Duration::from_millis(480)).await;
+                }
+                let hits = if ok {
+                    vec![mk_hit("book", "https://example.org/a", "catalog", "book")]
+                } else {
+                    vec![]
+                };
+                (
+                    hits,
+                    SourceDiagnostic {
+                        source: i.to_string(),
+                        ok,
+                        elapsed_ms: 0,
+                        hit_count: usize::from(ok),
+                        error: (!ok).then(|| "failed".into()),
+                    },
+                )
+            })
+            .collect();
+        let (_, diags) = collect_sources(
+            pending,
+            &operators::ParsedQuery::parse("book", &[], &[], None),
+            &opts,
+        )
+        .await;
+        assert_eq!(diags.len(), 3);
+        assert!(!diags[2].ok);
+        let opts = crate::research::ResearchOptions {
+            sources: vec!["builtin:referenc".into()],
+            crawl_top: 0,
+            rerank_with_liquid: false,
+            ..Default::default()
+        };
+        let d = crate::research::deep_research("book", &Config::default(), None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(d.diagnostics.len(), 1);
+        assert!(!d.diagnostics[0].ok);
+    }
+
+    #[test]
     fn canonical_keys_preserve_order_and_encoding_while_stripping_trackers() {
         for (raw, expected) in [
             (
@@ -1223,7 +1312,7 @@ mod tests {
 pub(crate) fn library_lookup(sources: &[String]) -> bool {
     sources
         .iter()
-        .any(|s| library::accepts(&s.trim().to_ascii_lowercase()))
+        .any(|s| s.trim().to_ascii_lowercase().starts_with("builtin:"))
 }
 
 #[test]
