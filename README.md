@@ -121,7 +121,7 @@ lss search "open weights" --sources bluesky --json
 
 - **SOTA VLM OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
-- **Browser and Wayback escalation:** Direct Rust HTTP/2 (`rustls`) -> 5-tier browser escalation (Browserless v2, Local Studio Use, headless Chromium/Chrome/Brave/Edge in an isolated ephemeral profile, custom renderer) -> Wayback Machine CDX recovery (`--no-archive` disables it). Anti-bot challenge pages fail closed with `challenge_blocked`; `lss` never attempts to bypass CAPTCHAs.
+- **Browser rendering and archive recovery.** When public pages need JavaScript, automatic discovery tries `lsc` before headless Chromium. Search reads the rendered HTML in a temporary session, including headings and links. Explicit Browserless, CLI and Chromium settings take priority. Private mode skips local CLI rendering. Use the Ardia CLI separately for signed-in tabs. A configured HTTP renderer and Wayback recovery remain available. Pass `--no-archive` to disable archive lookup. Challenge pages return `challenge_blocked`.
 
 ```bash
 lss scrape "https://example.com/article" --raw-html --json
