@@ -12,7 +12,7 @@ description: >-
 
 Single-binary Rust + TypeScript search, crawl, social, archive, media, and multimodal decision engine for AI agents across Linux, macOS, and Windows.
 
-For a public quote on a compatible build, from the checkout run `python3 scripts/lss-scout --lss target/release/lss --youtube --reddit rust --read "phrase" "topic"`. Check the linked timestamp or comment. A lead alone proves nothing.
+For public leads use only the requested source. From the checkout run `python3 scripts/lss-scout --lss target/release/lss --youtube "topic"`. For one community replace `--youtube` with `--reddit NAME`. Add `--read "phrase"` only for a deeper read. Check the timestamp or comment before citing.
 
 ## Safety boundary (mandatory)
 

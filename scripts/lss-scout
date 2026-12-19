@@ -56,7 +56,7 @@ def run(binary, *args, seconds=20):
                 if child.wait(timeout=max(0, deadline - time.monotonic())) != 0:
                     raise subprocess.CalledProcessError(1, "lss")
             finally:
-                if child.returncode is None:
+                if child.returncode != 0:
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
@@ -66,15 +66,15 @@ def run(binary, *args, seconds=20):
 
 def normalize(s):
     require(isinstance(s, str))
-    s = " ".join(s.split())
-    s = "".join(c for c in s if c.isprintable())
     s = re.sub(
-        r"""(?i)\b(?:bearer\s+|(?:password|authorization|cookie|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*).*""",
+        r"""(?is)\b(?:bearer\s+|[\w-]{0,64}(?:password|passwd|authorization|cookie|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\b["']?\s*[:=]\s*).*""",
         "[redacted]",
         s,
     )
     s = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[a-z0-9._-]{12,}", "[redacted]", s)
-    return re.sub(r"(?i)(?:(?:[a-z]{1,12}:)?//|www\.|\?[^\s?]*=)\S+", "[redacted]", s)
+    s = re.sub(r"(?i)(?:[a-z]{1,12}://|//(?=[\w.-]+[./:])|www\.|\?[^\s?]*=)\S+", "[redacted]", s)
+    # Preserve literal offsets. Any nonprinting character breaks the passage.
+    return "".join(c if c.isprintable() else "[redacted]" for c in s)
 
 
 def address(source, url, *, response=False):
@@ -162,7 +162,11 @@ def scout(source, topic, read, call):
             topic,
         )
         diag = doc["diagnostics"]
-        require(len(diag) == 1 and diag[0]["source"] == source and diag[0]["ok"] is True)
+        require(len(diag) == 1 and diag[0]["source"] == source)
+        if diag[0]["ok"] is False:
+            result["error"] = "source unavailable"
+            return result
+        require(diag[0]["ok"] is True)
         require(type(doc["hits"]) is list and len(doc["hits"]) <= 3)
         leads = []
         for h in doc["hits"]:

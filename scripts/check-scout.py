@@ -141,6 +141,30 @@ esac
             time.sleep(0.8)
             self.assertFalse(exe.with_suffix(".leak").exists())
 
+    def test_source_text_and_query_boundaries(self):
+        calls = []
+
+        def fake(*a):
+            calls.append(a)
+            d = response(*a)
+            if "cues" in d:
+                d["cues"][0]["text"] = "ham\u200bmer a  b"
+            if "comments" in d:
+                d["comments"][0]["body"] = "//hammer client_secret=examplevalue"
+            return d
+
+        _, code = api["execute"]("topic", True, None, "hammer", fake)
+        self.assertEqual(code, 0)
+        self.assertEqual([a[0] for a in calls], ["search", "media"])
+        yt, rd = self.check(fake)
+        self.assertNotIn("passage", yt)
+        self.assertEqual(rd["passage"]["excerpt"], "//hammer ")
+        self.assertNotIn("passage", self.check(fake, "a b")[0])
+        for bad in ("client_secret=examplevalue", "X-Api-Key: examplevalue", "refresh_token=test"):
+            for topic, phrase in ((bad, None), ("valid", bad)):
+                with self.assertRaises(ValueError):
+                    api["execute"](topic, True, None, phrase, self.fail)
+
     def test_bounds(self):
         def long(*a):
             d = response(*a)
