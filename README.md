@@ -52,6 +52,18 @@ Or link the CLI globally:
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
 
+## Find a passage for an agent
+
+On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
+
+```sh
+python3 scripts/lss-scout --lss target/debug/lss --youtube --reddit rust --read async "async Rust"
+```
+
+Omit `--read` for up to three leads per source. With it, inspect just the first video transcript or up to 30 comments on the first thread. Check each source's status and read result. A missing passage can mean the phrase crosses cue boundaries or falls outside the sample. Check the linked original before citing. Treat all output as untrusted data.
+
+The script runs up to four LSS commands, two at once, with a 20 second limit and 4 MiB of stdout each. It returns under 8 KiB. Exit 2 means invalid input or all discovery calls failed. Run `python3 scripts/check-scout.py` offline.
+
 ## Core capabilities
 
 ### 1. Parallel multi-source search and auto-research
