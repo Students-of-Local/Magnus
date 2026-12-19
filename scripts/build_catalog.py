@@ -29,18 +29,18 @@ MAX_ARCHIVE, MAX_TAR, MAX_RDF, MAX_MEMBERS = 350_000_000, 5_000_000_000, 8_000_0
 DB = Path(__file__).resolve().parents[1] / "data/gutenberg.db"
 
 
-def record(raw):
+def record(raw, expected_id=None):
     if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw or b"\0" in raw:
         raise ValueError("unsupported XML declaration or encoding")
     root = ET.fromstring(raw)
     items = root.findall("pg:ebook", NS)
     if len(items) != 1:
-        return
+        raise ValueError("ambiguous record")
     item = items[0]
     identity = item.get("{" + NS["rdf"] + "}about", "")
     match = re.fullmatch(r"ebooks/([1-9][0-9]{0,8})", identity)
-    if not match:
-        return
+    if not match or (expected_id is not None and int(match[1]) != expected_id):
+        raise ValueError("mismatched record identity")
 
     def read(path):
         return [
@@ -59,13 +59,15 @@ def record(raw):
         or len(types) != 1
         or rights[0].attrib
         or len(rights[0])
-        or read("dc:rights") != [RIGHTS]
+        or rights[0].text != RIGHTS
+        or item.find("dc:rights", NS) is not rights[0]
         or types[0].attrib
         or len(types[0]) != 1
+        or types[0][0].attrib.keys() - {"{" + NS["rdf"] + "}nodeID"}
         or len(values) != 1
         or values[0].attrib
         or len(values[0])
-        or read("dc:type/*/rdf:value") != ["Text"]
+        or values[0].text != "Text"
     ):
         return
     forbidden = {"{" + NS["dc"] + "}" + name for name in ("rights", "type")}
@@ -116,10 +118,8 @@ def rows(archive):
                 data = src.read(size)
                 if len(data) != size:
                     raise ValueError("truncated entry")
-                row = record(data[: entry.size])
+                row = record(data[: entry.size], int(name[1]))
                 if row:
-                    if row[0] != int(name[1]):
-                        raise ValueError("mismatched id")
                     yield row
 
 

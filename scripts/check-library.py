@@ -1,5 +1,6 @@
 """Offline tests. Run with python3 -B scripts/check-library.py."""
 
+import hashlib
 import io
 import json
 import runpy
@@ -56,6 +57,10 @@ class Library(unittest.TestCase):
                 [(1, rdf()), (2, rdf(2)), (3, rdf(3, "unknown")), (4, rdf(4, kind="Sound"))]
             )
         self.assertEqual((count, len(digest)), (2, 64))
+        self.assertEqual(digest, hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        with sqlite3.connect(self.db) as c:
+            self.assertEqual(c.execute("select sha256 from catalog").fetchone(), (digest,))
+        c.close()
         data = find("maps", author="Waters Jose\u0301", language="en")
         self.assertEqual((data["snapshot"], data["catalog_count"], len(data["hits"])), ("2026-01-02", 2, 1))
         self.assertEqual(find("id:2")["hits"][0]["url"], "https://www.gutenberg.org/ebooks/2")
@@ -71,6 +76,26 @@ class Library(unittest.TestCase):
         self.assertIn("BEGIN UNTRUSTED", parsed["begin"])
         self.assertIn("END UNTRUSTED", parsed["end"])
         self.assertTrue(0 < parsed["omitted"] < 20)
+
+    def test_reject_conflicting_identity_even_on_excluded_work(self):
+        self.db.write_bytes(b"old")
+        with patch.object(cat, "MIN_BOOKS", 1), self.assertRaises(ValueError):
+            self.load([(1, rdf()), (2, rdf(1, rights="Restricted"))])
+        self.assertEqual(self.db.read_bytes(), b"old")
+
+    def test_reject_type_attribute(self):
+        self.assertIsNone(
+            cat.record(rdf().replace(b"<rdf:Description>", b'<rdf:Description rdf:value="Sound">', 1))
+        )
+
+    def test_exact_limits(self):
+        entries = [(1, rdf())]
+        with patch.object(cat, "MIN_BOOKS", 1):
+            self.load(entries)
+            with patch.multiple(
+                cat, MAX_MEMBERS=1, MAX_RDF=len(rdf()), MAX_TAR=10240, MAX_ARCHIVE=self.archive.stat().st_size
+            ):
+                self.assertEqual(self.load(entries)[0], 1)
 
     def test_unambiguous_literals(self):
         sibling = b'<rdf:Description rdf:about="ebooks/1"><d:rights>Restricted</d:rights></rdf:Description>'
