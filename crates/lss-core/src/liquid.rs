@@ -312,6 +312,35 @@ pub async fn rerank_hits_with_d1(
 
 // Never promote a result on invented defaults when a question is missing.
 fn rank_signal(raw: &Value, hidden: bool) -> Option<f64> {
+    for key in ["primary_source", "prompt_injection", "hidden_gem"] {
+        if key == "hidden_gem" && !hidden {
+            continue;
+        }
+        let node = answer(raw, key)?;
+        if node.get("type").is_some() && node["type"] != "noul" {
+            return None;
+        }
+        if node.get("probabilities").is_some() || node.get("score").is_some() {
+            return None;
+        }
+    }
+    let relevance = answer(raw, "relevance")?;
+    if relevance.get("type").is_some() && relevance["type"] != "score" {
+        return None;
+    }
+    if let Some(legend) = relevance.get("legend") {
+        let m = legend.as_object()?;
+        if m.len() != 4 || !(0..4).all(|i| m.contains_key(&i.to_string())) {
+            return None;
+        }
+    }
+    if let Some(dist) = relevance.get("probabilities") {
+        match dist {
+            Value::Array(v) if v.len() == 4 => {}
+            Value::Object(v) if v.len() == 4 => {}
+            _ => return None,
+        }
+    }
     let rel = extract_probability_or_score(raw, "relevance")?;
     let prim = extract_probability_or_score(raw, "primary_source")?;
     let inj = extract_probability_or_score(raw, "prompt_injection")?;
@@ -323,26 +352,24 @@ fn rank_signal(raw: &Value, hidden: bool) -> Option<f64> {
     Some(rel * 0.55 + prim * 0.25 + gem * 0.25 - inj * 0.80)
 }
 
-/// Extract normalized 0.0..=1.0 scalar signal from llama.cpp `/v1/systemone` response shapes.
-pub fn extract_probability_or_score(raw: &Value, key: &str) -> Option<f64> {
-    let node = raw
-        .get("answers")
+fn answer<'a>(raw: &'a Value, key: &str) -> Option<&'a Value> {
+    raw.get("answers")
         .and_then(|a| a.get(key))
-        .or_else(|| raw.get("results").and_then(|r| r.get(key)))
-        .or_else(|| raw.get(key))?;
+        .or_else(|| raw.get("results").and_then(|a| a.get(key)))
+        .or_else(|| raw.get(key))
+}
 
+/// Extract normalized 0.0..=1.0 scalar signal from llama.cpp systemone responses.
+pub fn extract_probability_or_score(raw: &Value, key: &str) -> Option<f64> {
+    let node = answer(raw, key)?;
     let unit = |value: &Value| value.as_f64().filter(|p| (0.0..=1.0).contains(p));
     if node.is_number() {
         return unit(node);
     }
-    if node.get("type").and_then(Value::as_str) == Some("noul") && node.get("noul").is_some() {
+    if node.get("type").and_then(Value::as_str) == Some("noul") {
         return unit(&node["noul"]);
     }
-    for field in ["probability", "yes"] {
-        if let Some(p) = node.get(field) {
-            return unit(p);
-        }
-    }
+
     if let Some(probs) = node.get("probabilities") {
         // llama.cpp emits a numeric-keyed object. Older servers emit an array.
         let n = match probs {
@@ -369,6 +396,9 @@ pub fn extract_probability_or_score(raw: &Value, key: &str) -> Option<f64> {
             return None;
         }
         return Some((weighted / mass / (n - 1) as f64).clamp(0.0, 1.0));
+    }
+    if node["type"] != "score" && node.get("score").is_none() {
+        return unit(node.get("probability").or_else(|| node.get("yes"))?);
     }
     let score = node.get("score")?.as_f64()?;
     // A typed ordinal score of 1 means the second bucket, not certainty.
@@ -447,4 +477,26 @@ fn native_rank_signal_uses_complete_answers_and_ordered_buckets() {
     );
     raw["answers"]["primary_source"] = Value::Null;
     assert!(rank_signal(&raw, false).is_none());
+}
+
+#[test]
+fn rank_only_uses_the_requested_four_levels_and_binary_checks() {
+    let mut data = json!({"answers":{
+        "primary_source":{"type":"noul","noul":0.75},
+        "prompt_injection":{"type":"noul","noul":0},
+        "relevance":{"type":"score","score":1,"probability":1.0,"probabilities":{"0":0,"1":1,"2":0,"3":0}}
+    }});
+    assert!((rank_signal(&data, false).unwrap() - (0.55 / 3.0 + 0.25 * 0.75)).abs() < 1e-10);
+    let good = data.clone();
+    for bad in [
+        json!({"0":0,"1":1}),
+        json!([0, 1, 0]),
+        json!([0, 1, 0, 0, 0]),
+    ] {
+        data["answers"]["relevance"]["probabilities"] = bad;
+        assert!(rank_signal(&data, false).is_none());
+    }
+    data = good;
+    data["answers"]["prompt_injection"] = json!({"type":"score","probabilities":[1,0]});
+    assert!(rank_signal(&data, false).is_none());
 }
