@@ -147,7 +147,11 @@ impl ParsedQuery {
         }
 
         if !self.intitle_terms.is_empty() {
-            let title_lower = hit.title.to_lowercase();
+            let mut title_lower = hit.title.to_lowercase();
+            if self.intitle_terms.iter().any(|t| t.contains(' ')) {
+                // Match the whitespace folding performed by split_whitespace in parse.
+                title_lower = title_lower.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
             if !self
                 .intitle_terms
                 .iter()
@@ -174,11 +178,11 @@ fn title_value(term: &str, words: &mut std::str::SplitWhitespace<'_>) -> String 
     let mut phrase = first.to_owned();
     let mut rest = words.clone();
     for word in rest.by_ref() {
-        // Treat another title operator as a fresh filter, including after
-        // an unclosed quote. This also bounds lookahead on malformed input.
+        // A separately quoted directive starts a new value. Bare operator
+        // text inside a phrase is literal, as in "Using intitle:Rust".
         if word
-            .get(.."intitle:".len())
-            .is_some_and(|p| p.eq_ignore_ascii_case("intitle:"))
+            .split_once(':')
+            .is_some_and(|(_, value)| value.starts_with(quote))
         {
             break;
         }
@@ -379,6 +383,33 @@ mod tests {
     }
 
     #[test]
+    fn quoted_titles_normalize_whitespace_on_both_sides() {
+        let q = ParsedQuery::parse(r#"intitle:"New  York""#, &[], &[], None);
+        for title in [
+            "New  York",
+            "New\tYork",
+            "New\u{a0}York",
+            "A New York guide",
+        ] {
+            assert!(q.matches_hit(&sample_hit("https://example.org", title)));
+        }
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "New in York")));
+    }
+
+    #[test]
+    fn quoted_titles_can_contain_literal_operator_text() {
+        let q = ParsedQuery::parse(
+            r#"intitle:"Using intitle:Rust effectively""#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(q.clean_query, "Using intitle:Rust effectively");
+        assert_eq!(q.intitle_terms, ["using intitle:rust effectively"]);
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "Using Rust")));
+    }
+
+    #[test]
     fn domain_filters_still_apply_alone_and_before_title_matching() {
         for (query, expected) in [
             ("intitle:paper", true),
@@ -398,6 +429,10 @@ mod tests {
     #[test]
     fn unclosed_title_quotes_do_not_swallow_other_filters() {
         let q = ParsedQuery::parse(r#"intitle:"open words -site:example.org"#, &[], &[], None);
+        assert_eq!(q.intitle_terms, ["open"]);
+        assert_eq!(q.clean_query, "words");
+        assert_eq!(q.exclude_domains, ["example.org"]);
+        let q = ParsedQuery::parse(r#"intitle:"open words -site:"example.org""#, &[], &[], None);
         assert_eq!(q.intitle_terms, ["open"]);
         assert_eq!(q.clean_query, "words");
         assert_eq!(q.exclude_domains, ["example.org"]);
