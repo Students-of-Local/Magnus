@@ -95,16 +95,66 @@ pub(super) async fn search(
         .filter_map(|b| book(source, b))
         .take(limit.min(25))
         .collect();
-    if hits.is_empty() && !books.is_empty() && source != PUBLIC_DOMAIN && limit > 0 {
+    let filtered = source == PUBLIC_DOMAIN
+        && books.iter().take(32).any(|b| {
+            b["id"].as_u64().is_some_and(|id| id > 0)
+                && text(&b["title"]).is_some()
+                && b["media_type"].is_string()
+                && (b["media_type"] != "Text" || b["copyright"] != false)
+        });
+    if hits.is_empty() && !books.is_empty() && !filtered && limit > 0 {
         return Err(malformed());
     }
     Ok(hits)
 }
 
 fn text(value: &Value) -> Option<String> {
-    let v = value.as_array().and_then(|a| a.first()).unwrap_or(value);
-    let s = sanitize_external_text(v.as_str()?.trim(), 240);
-    (!s.trim().is_empty()).then_some(s)
+    fields(value).next()
+}
+
+fn fields(value: &Value) -> impl Iterator<Item = String> + '_ {
+    value
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+        .iter()
+        .take(32)
+        .filter_map(Value::as_str)
+        .map(|x| sanitize_external_text(x.trim(), 240))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn field(key: &str, value: &Value) -> Option<String> {
+    if !key.starts_with("isbn") {
+        return text(value);
+    }
+    fields(value).find_map(|raw| {
+        let n: String = raw.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+        let check = match n.len() {
+            13 if key != "isbn10"
+                && (n.starts_with("978") || n.starts_with("979"))
+                && n.bytes().all(|c| c.is_ascii_digit()) =>
+            {
+                n.bytes()
+                    .enumerate()
+                    .map(|(i, c)| usize::from(c - b'0') * (1 + 2 * (i % 2)))
+                    .sum::<usize>()
+                    % 10
+            }
+            10 if key != "isbn13"
+                && n.bytes()
+                    .enumerate()
+                    .all(|(i, c)| c.is_ascii_digit() || (i == 9 && c == b'X')) =>
+            {
+                n.bytes()
+                    .enumerate()
+                    .map(|(i, c)| (if c == b'X' { 10 } else { usize::from(c - b'0') }) * (10 - i))
+                    .sum::<usize>()
+                    % 11
+            }
+            _ => return None,
+        };
+        (check == 0).then_some(n)
+    })
 }
 
 fn ol_key<'a>(item: &'a Value, prefix: &str, suffix: char) -> Option<&'a str> {
@@ -142,7 +192,7 @@ fn book(source: &str, b: &Value) -> Option<SearchHit> {
                 ("isbn10", &b["isbn10"]),
                 ("publisher", &b["publishers"][0]["name"]),
             ] {
-                if let Some(s) = text(v) {
+                if let Some(s) = field(key, v) {
                     meta.insert(key.into(), s.into());
                 }
             }
@@ -187,7 +237,7 @@ fn book(source: &str, b: &Value) -> Option<SearchHit> {
                     ("isbn", "isbn"),
                     ("publisher", "publisher"),
                 ] {
-                    if let Some(s) = text(&ed[k]) {
+                    if let Some(s) = field(out, &ed[k]) {
                         meta.insert(out.into(), s.into());
                     }
                 }
@@ -277,7 +327,7 @@ mod tests {
     fn reference_keeps_edition_fields_together() {
         let mut b = json!({"key":"/works/OL30954828W","title":"Dictionary","first_publish_year":1999,
             "isbn":["unrelated"],"editions":{"docs":[{"key":"/books/OL42523521M","title":"Little Oxford English Dictionary",
-            "publisher":["Oxford"],"publish_date":["Dec 02, 2015"],"isbn":["9780195684490"]}]}});
+            "publisher":["Oxford"],"publish_date":["Dec 02, 2015"],"isbn":["","unrelated","9780195684491","9780195684490"]}]}});
         let h = book(REFERENCE, &b).unwrap();
         assert_eq!(h.url, "https://openlibrary.org/books/OL42523521M");
         assert_eq!(h.meta["isbn"], "9780195684490");
@@ -290,6 +340,14 @@ mod tests {
 
     #[tokio::test]
     async fn only_explicit_false_for_matching_gutenberg_texts() {
+        assert!(
+            search(PUBLIC_DOMAIN, "austen", 3, async |u| body(
+                u,
+                json!({"results":[null,{},{"id":1342,"copyright":false,"media_type":"Text"}]})
+            ))
+            .await
+            .is_err()
+        );
         let mut b = json!({"id":1342,"title":"Pride and Prejudice","media_type":"Text"});
         assert!(book(PUBLIC_DOMAIN, &b).is_none());
         for flag in [json!(true), json!("false"), json!(0), Value::Null] {

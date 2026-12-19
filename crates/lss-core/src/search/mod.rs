@@ -320,7 +320,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = opts.no_cache || transport.private_mode;
+    let effective_no_cache =
+        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -856,12 +857,14 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
-            existing.score += rrf_delta;
             if library::accepts(&hit.source) {
-                existing.meta.extend(hit.meta);
-                existing.category = hit.category;
-                existing.snippet = hit.snippet;
-            } else if !existing.source.split('+').any(library::accepts)
+                hit.score = existing.score + rrf_delta;
+                hit.source = format!("{}+{}", hit.source, existing.source);
+                *existing = hit;
+                continue;
+            }
+            existing.score += rrf_delta;
+            if !existing.source.split('+').any(library::accepts)
                 && existing.snippet.len() < hit.snippet.len()
             {
                 existing.snippet = hit.snippet;
@@ -1131,6 +1134,40 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert!(hits.iter().any(|h| h.source == "d"));
         assert!(!hits.iter().any(|h| h.source == "e"));
+    }
+
+    #[test]
+    fn preserve_whole_edition_on_web_collision() {
+        let mut web = mk_hit(
+            "Another edition",
+            "https://openlibrary.org/books/OL1M",
+            "bing",
+            "web",
+        );
+        web.meta.insert("isbn".into(), "unrelated".into());
+        web.author = Some("Other".into());
+        web.published_at = Some("2003".into());
+        let mut ed = mk_hit(
+            "Dictionary",
+            &web.url,
+            "builtin:reference",
+            "reference_book",
+        );
+        ed.author = Some("Editor".into());
+        ed.published_at = Some("2020".into());
+        for rows in [vec![web.clone(), ed.clone()], vec![ed.clone(), web]] {
+            let hits = fuse_rrf(vec![rows], false);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                (
+                    &hits[0].title,
+                    &hits[0].author,
+                    &hits[0].published_at,
+                    &hits[0].meta
+                ),
+                (&ed.title, &ed.author, &ed.published_at, &ed.meta)
+            );
+        }
     }
 
     #[test]
