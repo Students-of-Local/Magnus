@@ -342,7 +342,7 @@ enum Commands {
         #[arg(long, default_value = "transcribe")]
         mode: String,
         /// Find literal English text locally and return matching line boxes only
-        #[arg(long, requires="json", conflicts_with_all=["mode","json_schema","proxy"])]
+        #[arg(long, conflicts_with_all=["mode","json_schema","proxy"])]
         local_find: Option<String>,
         /// Max PDF pages to rasterize and OCR (default 8)
         #[arg(long, default_value_t = 8)]
@@ -2048,6 +2048,12 @@ async fn run(cli: Cli) -> Result<()> {
             proxy,
         } => {
             if let Some(text) = local_find {
+                if !cli.json {
+                    return Err(LssError::InvalidArgument {
+                        field: "local-find".into(),
+                        message: "use --local-find with --json".into(),
+                    });
+                }
                 let result = lss_core::ocr::find_local(target.as_ref(), &text, max_pages).await?;
                 println!("{result}");
                 return Ok(());
