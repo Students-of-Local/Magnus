@@ -4,6 +4,8 @@ pub mod assets;
 pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
+mod law;
+mod law_sites;
 pub mod operators;
 pub mod searxng;
 pub mod web;
@@ -77,12 +79,22 @@ impl Default for SearchOptions {
     }
 }
 
+pub(crate) fn law_lookup(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| s.trim().to_ascii_lowercase().starts_with("law:"))
+}
+
 /// Expand convenient source presets (`all`, `web`, `archives`, `gems`, `media`, `commerce`).
 pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
+        if key.starts_with("law:") {
+            out.push(key);
+            continue;
+        }
         // Append any user/agent-registered custom sources subscribed to this preset.
         for cs in &custom_registry {
             if cs.enabled && cs.presets.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
@@ -315,7 +327,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = opts.no_cache || transport.private_mode;
+    let effective_no_cache =
+        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -362,7 +375,7 @@ pub async fn meta_search(
         let priv_flag = transport.private_mode;
         let single_source = sources.len() == 1;
         async move {
-            if operators::is_engine_suspended(&src_name) {
+            if !src_name.starts_with("law:") && operators::is_engine_suspended(&src_name) {
                 return (
                     Vec::new(),
                     SourceDiagnostic {
@@ -424,6 +437,11 @@ pub async fn meta_search(
                         }
                     }
                     "marginalia" => web::search_marginalia(&c, &q, per_source).await,
+                    code if code.starts_with("law:") => {
+                        law::search(code,&q,per_source,async |url| {
+                            crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                        }).await
+                    }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
                     "reddit" => reddit::search_reddit_with_client(
@@ -631,13 +649,15 @@ pub async fn meta_search(
             let res: Result<Vec<SearchHit>> =
                 match tokio::time::timeout(effective_timeout, fut).await {
                     Ok(inner) => inner,
-                    Err(_) => Err(crate::error::LssError::Upstream {
+                    Err(_) => {
+                        if src_name.starts_with("law:"){ operators::record_engine_outcome("bing",false); }
+                        Err(crate::error::LssError::Upstream {
                         provider: src_name.clone(),
                         message: format!(
                             "timed out after {}ms budget",
                             effective_timeout.as_millis()
                         ),
-                    }),
+                    })},
                 };
 
             let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -657,7 +677,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    operators::record_engine_outcome(&src_name, false);
+                    if !src_name.starts_with("law:") {operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -756,7 +776,10 @@ pub async fn meta_search(
         diagnostics,
     };
 
-    if !effective_no_cache && !response.hits.is_empty() {
+    if !effective_no_cache
+        && !response.hits.is_empty()
+        && (!law_lookup(&opts.sources) || response.diagnostics.iter().all(|d| d.ok))
+    {
         cache::put_cached(&cache_id, &response, 900);
     }
 
@@ -791,6 +814,7 @@ async fn collect_sources(
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
+            && !law_lookup(&opts.sources)
             && total_sources >= 3
             && diagnostics.len() >= total_sources.div_ceil(2)
             && by_key.len() >= opts.limit.max(1)
@@ -842,8 +866,14 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
+            if hit.source.starts_with("law:") {
+                hit.score = existing.score + rrf_delta;
+                hit.source = format!("{}+{}", hit.source, existing.source);
+                *existing = hit;
+                continue;
+            }
             existing.score += rrf_delta;
-            if existing.snippet.len() < hit.snippet.len() {
+            if !existing.source.starts_with("law:") && existing.snippet.len() < hit.snippet.len() {
                 existing.snippet = hit.snippet;
             }
             if !existing.source.contains(&hit.source) {

@@ -73,6 +73,9 @@ pub async fn deep_research(
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
     let wave2_fut = async {
+        if crate::search::law_lookup(&opts.sources) {
+            return Vec::new();
+        }
         if !(opts.auto_research || opts.hidden_gems) {
             return Vec::new();
         }

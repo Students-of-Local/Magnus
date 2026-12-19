@@ -88,6 +88,12 @@ Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bi
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
+#### Find US law by jurisdiction
+
+`lss search directory --sources law:IL,law:DC --json` returns code portals without sending the terms to a search engine. All 50 states, DC and federal law (`law:US`) have a directory. Direct section formats include `17 USC 107` (US), `CIV 1542` (CA), `RPP 235-B` (NY), `3105.01` (OH), `55.1-1200` (VA) and `59.18.060` (WA). A generated URL is an unverified locator. Some publishers restrict automated reading.
+
+Other queries use a public Bing RSS search limited to the jurisdiction portal host. Only HTTPS links on that exact host survive. Review diagnostics and try the directory if a portal is poorly indexed. A site can include bills, older editions and commentary. Confirm the underlying text, amendments and effective date before relying on any claim. Research requests containing a law source skip automatic query pivots. They can still open links or use configured reranking. Use plain search for a locator.
+
 ### 2. Zero-ban social and forum engine (X, Reddit, Bluesky)
 
 Every social connector avoids cookie hijacking and ban-prone internal scraping endpoints, and applies polite per-host pacing plus `Retry-After` cooldowns:
