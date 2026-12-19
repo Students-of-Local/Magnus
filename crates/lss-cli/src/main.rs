@@ -341,6 +341,9 @@ enum Commands {
         /// OCR mode: transcribe (default), grounding (0..1000 bboxes + chart tables), table, formula
         #[arg(long, default_value = "transcribe")]
         mode: String,
+        /// Find literal English text locally and return matching line boxes only
+        #[arg(long, requires="json", conflicts_with_all=["mode","json_schema","proxy"])]
+        local_find: Option<String>,
         /// Max PDF pages to rasterize and OCR (default 8)
         #[arg(long, default_value_t = 8)]
         max_pages: usize,
@@ -2038,11 +2041,17 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::Ocr {
             target,
+            local_find,
             mode,
             max_pages,
             json_schema,
             proxy,
         } => {
+            if let Some(text) = local_find {
+                let result = lss_core::ocr::find_local(target.as_ref(), &text, max_pages).await?;
+                println!("{result}");
+                return Ok(());
+            }
             extra_cmds::run_ocr_cmd(
                 &target,
                 &mode,

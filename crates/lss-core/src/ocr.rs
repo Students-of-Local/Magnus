@@ -715,3 +715,220 @@ mod tests {
         assert!(md.contains("| 2025 | $12M |"));
     }
 }
+
+/// A bounded local-only search. Input and output stay on pipes, even for PDFs.
+pub async fn find_local(path: &std::path::Path, text: &str, max_pages: usize) -> Result<Value> {
+    use tokio::io::AsyncReadExt;
+    let started = Instant::now();
+    let bad = || {
+        LssError::InvalidArgument {
+        field: "local-find".into(),
+        message: "expected a local PDF, PNG or JPEG up to 32 MiB, 1..40 pages and a 1..120 character phrase".into(),
+    }
+    };
+    let needle = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let limit = 32 * 1024 * 1024;
+    if needle.is_empty()
+        || needle.chars().count() > 120
+        || !(1..=40).contains(&max_pages)
+        || !tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() <= limit)
+    {
+        return Err(bad());
+    }
+    let mut data = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|_| bad())?
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .await
+        .map_err(|_| bad())?;
+    if data.len() as u64 > limit {
+        return Err(bad());
+    }
+    let pdf = data.starts_with(b"%PDF-");
+    let total = if pdf {
+        let info = local_pipe("pdfinfo", &["-"], &data, 128 * 1024).await?;
+        std::str::from_utf8(&info)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
+            })
+            .filter(|n| *n > 0)
+            .ok_or_else(bad)?
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") || data.starts_with(b"\xff\xd8\xff") {
+        1
+    } else {
+        return Err(bad());
+    };
+    let count = total.min(max_pages);
+    let mut results = stream::iter(1..=count)
+        .map(|page| {
+            let data = &data;
+            let needle = &needle;
+            async move {
+                let png;
+                let input = if pdf {
+                    let n = page.to_string();
+                    png = local_pipe(
+                        "pdftoppm",
+                        &[
+                            "-png",
+                            "-singlefile",
+                            "-scale-to",
+                            "2048",
+                            "-f",
+                            &n,
+                            "-l",
+                            &n,
+                            "-",
+                        ],
+                        data,
+                        20 * 1024 * 1024,
+                    )
+                    .await?;
+                    &png
+                } else {
+                    data
+                };
+                let tsv = local_pipe(
+                    "tesseract",
+                    &["stdin", "stdout", "--psm", "3", "-l", "eng", "tsv"],
+                    input,
+                    4 * 1024 * 1024,
+                )
+                .await?;
+                match_lines(page, &tsv, needle)
+            }
+        })
+        .buffered(3);
+    let mut hits = Vec::new();
+    let mut found = 0;
+    while let Some(page) = results.next().await {
+        let matches = page?;
+        found += matches.len();
+        hits.extend(matches.into_iter().take(12 - hits.len()));
+    }
+    Ok(
+        json!({"engine":"tesseract","safety_notice":UNTRUSTED_DATA_NOTICE,
+        "pages_searched":count,"total_pages":total,"omitted_lines":found-hits.len(),
+        "matches":hits,"elapsed_ms":started.elapsed().as_millis()}),
+    )
+}
+
+async fn local_pipe(tool: &str, args: &[&str], data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let failed = || LssError::Upstream {
+        provider: tool.into(),
+        message: "local process missing, failed, timed out or exceeded output limit".into(),
+    };
+    let mut child = Command::new(tool)
+        .args(args)
+        .env("OMP_THREAD_LIMIT", "1")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| failed())?;
+    let mut input = child.stdin.take().ok_or_else(failed)?;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(failed)?
+        .take(limit as u64 + 1);
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let write = async move { input.write_all(data).await };
+        let (_, n) = tokio::try_join!(write, out.read_to_end(&mut buf)).map_err(|_| failed())?;
+        if n == 0 || n > limit || !child.wait().await.map_err(|_| failed())?.success() {
+            return Err(failed());
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| failed())?
+}
+
+fn match_lines(page: usize, tsv: &[u8], needle: &str) -> Result<Vec<Value>> {
+    use crate::security::wrap_untrusted_content;
+    let malformed = || LssError::Parse {
+        source_name: "tesseract".into(),
+        message: "invalid line coordinates".into(),
+    };
+    let tsv = std::str::from_utf8(tsv).map_err(|_| malformed())?;
+    let mut size = None;
+    let mut bbox = None;
+    let mut words = Vec::new();
+    let mut matches = Vec::new();
+    for row in tsv.lines().skip(1).chain(std::iter::once("")) {
+        let cells: Vec<_> = row.splitn(12, '\t').collect();
+        if cells[0] == "5" {
+            if bbox.is_none() {
+                return Err(malformed());
+            }
+            words.push(*cells.get(11).ok_or_else(malformed)?);
+            continue;
+        }
+        if let Some(rect) = bbox.take() {
+            let line = words.join(" ");
+            if line.to_lowercase().contains(needle) {
+                let safe = sanitize_external_text(&line, 240);
+                matches.push(json!({"page":page,"image_size":size,"line_xywh":rect,
+                    "text":wrap_untrusted_content("OCR",&safe),"clipped":line.chars().count()>240}));
+            }
+            words.clear();
+        }
+        if !matches!(cells[0], "1" | "4") {
+            continue;
+        }
+        let coord = |i: usize| {
+            cells
+                .get(i)
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(malformed)
+        };
+        let (x, y, w, h) = (coord(6)?, coord(7)?, coord(8)?, coord(9)?);
+        if w == 0 || h == 0 {
+            return Err(malformed());
+        }
+        if cells[0] == "1" {
+            if size.replace([w, h]).is_some() {
+                return Err(malformed());
+            }
+        } else {
+            let [iw, ih] = size.ok_or_else(malformed)?;
+            if w > iw || h > ih || x > iw - w || y > ih - h {
+                return Err(malformed());
+            }
+            bbox = Some([x, y, w, h]);
+        }
+    }
+    size.ok_or_else(malformed)?;
+    Ok(matches)
+}
+
+#[test]
+fn local_lines_preserve_page_and_region() {
+    let input = "header\n1\t1\t0\t0\t0\t0\t0\t0\t200\t300\t-1\t\n4\t1\t1\t1\t1\t0\t10\t20\t80\t12\t-1\t\n5\t1\t1\t1\t1\t1\t10\t20\t80\t12\t91\tMap\n5\t1\t1\t1\t1\t2\t10\t20\t80\t12\t91\t7319";
+    let hits = match_lines(3, input.as_bytes(), "map 7319").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["page"], 3);
+    assert_eq!(hits[0]["line_xywh"], json!([10, 20, 80, 12]));
+    assert!(
+        hits[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[BEGIN UNTRUSTED")
+    );
+    assert!(match_lines(3, input.as_bytes(), "7318").unwrap().is_empty());
+    assert!(match_lines(3, input.replace("200", "50").as_bytes(), "map").is_err());
+}
