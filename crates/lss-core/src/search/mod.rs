@@ -650,7 +650,7 @@ pub async fn meta_search(
                 match tokio::time::timeout(effective_timeout, fut).await {
                     Ok(inner) => inner,
                     Err(_) => {
-                        if src_name.starts_with("law:"){ operators::record_engine_outcome("bing",false); }
+                        if src_name.starts_with("law:") && src_name != "law:oh" { operators::record_engine_outcome("bing",false); }
                         Err(crate::error::LssError::Upstream {
                         provider: src_name.clone(),
                         message: format!(
