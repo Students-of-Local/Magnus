@@ -329,8 +329,11 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache =
-        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
+    let effective_no_cache = opts.no_cache
+        || transport.private_mode
+        || (sources.iter().any(|s| s == "reddit")
+            && (opts.use_proxy || transport.proxy_url.is_some()))
+        || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -362,7 +365,8 @@ pub async fn meta_search(
     let inferred = community::inferred(
         &opts.sources,
         query,
-        transport.private_mode
+        opts.use_proxy
+            || transport.private_mode
             || transport.via_tor
             || transport.proxy_url.is_some()
             || parsed_q.has_filters(),
@@ -455,7 +459,7 @@ pub async fn meta_search(
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
-                    sub if sub.starts_with("reddit:")=> community::sample(&sub[7..],&q,per_source,false,async |url|{
+                    sub if sub.starts_with("reddit:")=> community::sample(&sub[7..],&q,100,false,async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
                     "reddit" => {
@@ -699,7 +703,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    if !src_name.starts_with("law:") {operators::record_engine_outcome(&src_name, false);}
+                    if !src_name.starts_with("law:") && !matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive"){operators::record_engine_outcome(&src_name, false);}
                     (
                         Vec::new(),
                         SourceDiagnostic {
@@ -832,6 +836,18 @@ async fn collect_sources(
         let Some((hits, diag)) = next_item else {
             break;
         };
+        if total_sources == 1 && community::explicit(&opts.sources) {
+            let ranked = hits
+                .into_iter()
+                .filter(|h| filters.is_none_or(|q| q.matches_hit(h)))
+                .enumerate()
+                .map(|(i, mut h)| {
+                    h.score = 1. / (61. + i as f64);
+                    h
+                })
+                .collect();
+            return (ranked, vec![diag]);
+        }
         add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
         diagnostics.push(diag);
 

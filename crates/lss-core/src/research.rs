@@ -129,7 +129,11 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = fuse_rrf_for_query(query, all_lists, opts.hidden_gems);
+    let mut fused = if community {
+        all_lists.remove(0)
+    } else {
+        fuse_rrf_for_query(query, all_lists, opts.hidden_gems)
+    };
     let mut reranked_with_liquid = false;
 
     if !community

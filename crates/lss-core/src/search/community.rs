@@ -23,7 +23,7 @@ fn bad() -> LssError {
 }
 fn failed() -> LssError {
     LssError::Upstream {
-        provider: "reddit".into(),
+        provider: "reddit_archive".into(),
         message: "Community archive unavailable or inconsistent. Coverage is incomplete.".into(),
     }
 }
@@ -61,6 +61,22 @@ fn words(s: &str) -> HashSet<String> {
         .collect()
 }
 
+// Center the excerpt on visible matches, including a word late in a long line.
+fn excerpt(body: &str, terms: &HashSet<String>) -> String {
+    let tokens = body.split_whitespace().collect::<Vec<_>>();
+    let start = tokens
+        .iter()
+        .position(|w| !terms.is_disjoint(&words(w)))
+        .unwrap_or(0);
+    let prefix = tokens[..start]
+        .iter()
+        .rev()
+        .take(8)
+        .take_while(|s| s.len() <= 16)
+        .count();
+    tokens[start - prefix..].join(" ")
+}
+
 pub(super) async fn sample(
     name: &str,
     query: &str,
@@ -84,7 +100,7 @@ pub(super) async fn sample(
         return Err(failed());
     }
     let terms = words(query);
-    let mut seen = HashSet::new();
+    let mut valid_row = false;
     let mut ranked = Vec::new();
     for row in rows {
         let Some(sub) = row["subreddit"]
@@ -102,12 +118,10 @@ pub(super) async fn sample(
             continue;
         };
         let title = sanitize_external_text(raw_title.trim(), 300);
-        if title.is_empty()
-            || matches!(title.as_str(), "[deleted]" | "[removed]")
-            || !seen.insert(id.to_ascii_lowercase())
-        {
+        if title.is_empty() || matches!(title.as_str(), "[deleted]" | "[removed]") {
             continue;
         }
+        valid_row = true;
         let body = sanitize_external_text(row["selftext"].as_str().unwrap_or(""), 8000);
         let heading = words(&title);
         let text = words(&body);
@@ -138,10 +152,7 @@ pub(super) async fn sample(
         if let Some(n) = row["score"].as_i64() {
             meta.insert("score".into(), n.into());
         }
-        let context = body
-            .lines()
-            .max_by_key(|s| terms.intersection(&words(s)).count())
-            .unwrap_or("");
+        let context = excerpt(&body, &terms);
         let label = if inferred {
             "Related community"
         } else {
@@ -168,12 +179,14 @@ pub(super) async fn sample(
         };
         ranked.push((matches, in_title, hit));
     }
-    if !rows.is_empty() && seen.is_empty() {
+    if !rows.is_empty() && !valid_row {
         return Err(failed());
     }
     ranked.sort_by_key(|(matched, title, _)| std::cmp::Reverse((*matched, *title)));
+    let mut seen = HashSet::new();
     Ok(ranked
         .into_iter()
+        .filter(|(_, _, h)| seen.insert(h.url.to_ascii_lowercase()))
         .take(limit)
         .map(|(_, _, hit)| hit)
         .collect())
@@ -265,5 +278,42 @@ mod tests {
         }
         assert!(check(&["REDDIT:keys".into()], "  ").is_err());
         assert!(check(&["REDDIT:keys".into()], "*").is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_body_rank_survives_fusion_and_late_duplicates() {
+        let rows = serde_json::json!([
+            {"subreddit":"keys","id":"a1","title":"quiet"},
+            {"subreddit":"keys","id":"b1","title":"test report"},
+            {"subreddit":"keys","id":"b1","title":"test report","selftext":format!("{}quiet switches","padding ".repeat(90))}
+        ]);
+        let mut hits = sample("keys", "quiet switches", 100, false, async |url| {
+            page(url, rows)
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].snippet.contains("quiet switches"));
+        hits[0].snippet.clear();
+        let opts = super::super::SearchOptions {
+            sources: vec!["reddit:keys".into()],
+            ..Default::default()
+        };
+        let parsed = super::super::operators::ParsedQuery::parse("quiet switches", &[], &[], None);
+        let pending = std::iter::once(async move {
+            (
+                hits,
+                crate::types::SourceDiagnostic {
+                    source: "reddit:keys".into(),
+                    ok: true,
+                    hit_count: 2,
+                    elapsed_ms: 0,
+                    error: None,
+                },
+            )
+        })
+        .collect();
+        let (ranked, _) = super::super::collect_sources(pending, &parsed, &opts).await;
+        assert!(ranked[0].url.ends_with("/b1/"));
     }
 }
