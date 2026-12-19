@@ -151,7 +151,7 @@ enum Commands {
         #[arg(long, default_value_t = 4)]
         crawl_top: usize,
         /// Bound research to four hits, two reads, no automatic pivots or model calls.
-        #[arg(long, requires = "json")]
+        #[arg(long)]
         lite: bool,
         /// Disable wave-2 automatic hidden-gem pivot queries
         #[arg(long)]
@@ -961,7 +961,7 @@ async fn run(cli: Cli) -> Result<()> {
                 use_browser: browser,
                 max_markdown_chars: 16_000,
             };
-            let opts = if lite { opts.lite() } else { opts };
+            let opts = research_budget(opts, lite, cli.json)?;
             let dossier = deep_research(&query, &cfg, Some(&proxies), &opts).await?;
             if lite {
                 println!("{}", lss_core::research::lite_report(&dossier));
@@ -2413,4 +2413,34 @@ fn parse_csv(raw: &str) -> Vec<String> {
 
 fn parse_csv_opt(raw: Option<String>) -> Vec<String> {
     raw.map(|s| parse_csv(&s)).unwrap_or_default()
+}
+
+fn research_budget(opts: ResearchOptions, lite: bool, json: bool) -> Result<ResearchOptions> {
+    if !lite {
+        return Ok(opts);
+    }
+    if !json {
+        return Err(LssError::InvalidArgument {
+            field: "lite".into(),
+            message: "use --lite with --json".into(),
+        });
+    }
+    Ok(opts.lite())
+}
+
+#[test]
+fn global_json_works_before_or_after_research() {
+    for args in [
+        ["lss", "--json", "research", "--lite", "query"],
+        ["lss", "research", "--lite", "query", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Commands::Research { lite, .. } = cli.command else {
+            panic!()
+        };
+        let budget = research_budget(ResearchOptions::default(), lite, cli.json).unwrap();
+        assert_eq!((budget.limit, budget.crawl_top), (4, 2));
+        assert!(!budget.auto_research && !budget.rerank_with_liquid);
+    }
+    assert!(research_budget(ResearchOptions::default(), true, false).is_err());
 }
