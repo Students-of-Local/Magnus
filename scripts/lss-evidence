@@ -27,8 +27,9 @@ def clean(text):
     text = unicodedata.normalize("NFC", text)
     text = "".join(c for c in text if c.isprintable() or c.isspace())
     text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
+    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
     text = re.sub(
-        r"""(?im)\b(?:bearer[ \t]+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?[ \t]*[:=][ \t]*)[^\r\n]*""",
+        r"""(?im)\b(?:bearer\s+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
         "[redacted]",
         text,
     )
@@ -73,7 +74,7 @@ def link(raw):
     require(
         not u.query
         and not u.fragment
-        and not re.search(r"(?i)(?:token|secret|api[_-]?key|password|%|[=:;])", u.path)
+        and not re.search(r"(?i)(?:\b(?:token|secret|api[_-]?key|password)\b|%|[=:;])", u.path)
     )
     require(clean(u.path) == u.path and clean(host) == host)
     return "web", u.geturl()
@@ -106,7 +107,7 @@ def rows(doc):
             yield source, url + f"_/{key}/", "", clean(c["body"]), "comment"
     elif "markdown" in doc:
         source, url = link(doc["final_url"])
-        require(source == "web" and 200 <= doc["status"] < 300)
+        require(source == "web" and type(doc["status"]) is int and 200 <= doc["status"] < 300)
         yield source, url, clean(doc["title"]), clean(doc["markdown"]), "page"
     else:
         raise ValueError
@@ -135,13 +136,17 @@ def unique(pairs):
     return data
 
 
+def invalid_constant(_):
+    raise ValueError
+
+
 def replace(path, label):
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label))
     require(clean(label) == label)
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     records = []
-    for row in rows(json.loads(raw, object_pairs_hook=unique)):
+    for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
         require(len(records) < 20000 and (row[2] or row[3]))
         records.append((*row, label))
     with open_db(path, True) as db:
@@ -163,7 +168,7 @@ def lookup(path, args):
     query = phrase if args.phrase else " AND ".join(f'"{w}"' for w in terms)
     result = {"safety_notice": NOTICE, "hits": [], "more": False}
     with open_db(path, False) as db:
-        sql = """SELECT source,url,substr(title,1,220),snippet(evidence,-1,'[',']','…',32),locator,batch
+        sql = """SELECT source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch
           FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?)
           ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"""
         seen = set()
@@ -172,8 +177,10 @@ def lookup(path, args):
                 continue
             seen.add((url, locator))
             hits = result["hits"]
+            offset = max(0, body.find(chr(1)) - 120)
+            excerpt = body[offset : offset + 550].replace(chr(1), "[").replace(chr(2), "]")
             hits.append(
-                dict(source=source, url=url, title=title, excerpt=body[:550], locator=locator, batch=batch)
+                dict(source=source, url=url, title=title, excerpt=excerpt, locator=locator, batch=batch)
             )
             if len(hits) > args.limit or len(encode(result)) > MAX_OUTPUT:
                 hits.pop()

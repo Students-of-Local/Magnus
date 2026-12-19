@@ -96,6 +96,23 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.cli("add", "sample", doc={"hits": [], "extra": "z" * (8 * 1024 * 1024)}, ok=False)
         self.assertTrue(self.cli("search", "piano")["hits"])
 
+    def test_refresh_and_multiline_redaction(self):
+        page = dict(
+            status=200,
+            title="Guide",
+            final_url="https://example.org/guides/tokenization",
+            markdown='{"password":\n "secretvalue"}\n[repair](/part?utm_source=campaign&gclid=12345)\n'
+            + "x" * 600
+            + " piano",
+        )
+        self.cli("add", "site", doc=page)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.cli("add", "site", doc={"hits": [], "extra": value}, ok=False)
+        self.cli("add", "site", doc=dict(page, status=200.5), ok=False)
+        self.assertIn("[piano]", self.cli("search", "piano")["hits"][0]["excerpt"])
+        for term in (b"secretvalue", b"utm_source", b"gclid", b"campaign"):
+            self.assertNotIn(term, self.db.read_bytes())
+
     def test_ranking(self):
         self.cli(
             "add",
@@ -103,7 +120,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             doc={
                 "status": 200,
                 "title": "Piano repair",
-                "final_url": "https://example.org/tools",
+                "final_url": "https://zzz.example.org/tools",
                 "markdown": "workshop",
             },
         )
