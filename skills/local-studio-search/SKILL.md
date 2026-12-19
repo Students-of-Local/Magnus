@@ -92,6 +92,8 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss media find --d1 "breaking waves" a.jpg b.mov c.wav --json
    lss media find --like excerpt.wav take.wav other.flac --json
    lss media find --like still.png shot.mov other.jpg --json
+   # Compare an already cropped reference to the right half of each candidate.
+   lss media find --like crop.png clip.mkv --region 0.5,0,0.5,1 --json
    # Continue a truncated search. Video advances 1800 frames, audio 55000 ms with 5 seconds of overlap.
    lss media find --like still.png shot.mov --start-frame 1800 --json
    lss media find --like excerpt.wav take.wav --start-ms 55000 --json
