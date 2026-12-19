@@ -20,7 +20,7 @@ def rdf(n=1, rights=cat.RIGHTS, kind="Text"):
     return f"""<rdf:RDF xmlns:rdf="{cat.NS["rdf"]}" xmlns:d="{cat.NS["dc"]}" xmlns:p="{cat.NS["pg"]}">
     <p:ebook rdf:about="ebooks/{n}"><d:title>Maps &amp; voyages</d:title><d:rights>{rights}</d:rights>
     <d:type><rdf:Description><rdf:value>{kind}</rdf:value></rdf:Description></d:type>
-    <d:creator><p:agent><p:name>Waters, Alex</p:name></p:agent></d:creator>
+    <d:creator><p:agent><p:name>Waters, José</p:name></p:agent></d:creator>
     <d:language><rdf:Description><rdf:value>en</rdf:value></rdf:Description></d:language>
     </p:ebook></rdf:RDF>""".encode()
 
@@ -56,7 +56,7 @@ class Library(unittest.TestCase):
                 [(1, rdf()), (2, rdf(2)), (3, rdf(3, "unknown")), (4, rdf(4, kind="Sound"))]
             )
         self.assertEqual((count, len(digest)), (2, 64))
-        data = find("maps", author="Waters", language="en")
+        data = find("maps", author="Waters Jose\u0301", language="en")
         self.assertEqual((data["snapshot"], data["catalog_count"], len(data["hits"])), ("2026-01-02", 2, 1))
         self.assertEqual(find("id:2")["hits"][0]["url"], "https://www.gutenberg.org/ebooks/2")
         self.assertFalse(find("maps", author="Smith")["hits"])
@@ -72,6 +72,18 @@ class Library(unittest.TestCase):
         self.assertIn("END UNTRUSTED", parsed["end"])
         self.assertTrue(0 < parsed["omitted"] < 20)
 
+    def test_unambiguous_literals(self):
+        sibling = b'<rdf:Description rdf:about="ebooks/1"><d:rights>Restricted</d:rights></rdf:Description>'
+        for raw in [
+            rdf().replace(b"</rdf:RDF>", sibling + b"</rdf:RDF>"),
+            rdf().replace(b"</d:rights>", b"<b>Except this edition</b></d:rights>"),
+            rdf().replace(b"<d:rights>", b'<d:rights rdf:parseType="Literal">'),
+            rdf().replace(b"</d:type>", b'</d:type><d:type rdf:resource="Sound"/>'),
+            rdf().replace(b"<d:title>", b'<d:title d:rights="restricted">'),
+            rdf().replace(b"Text", b"Text<b>and sound</b>"),
+        ]:
+            self.assertIsNone(cat.record(raw))
+
     def test_reject_and_retain(self):
         old = b"previous"
         self.db.write_bytes(old)
@@ -82,6 +94,8 @@ class Library(unittest.TestCase):
             ([(1, rdf(rights="unknown"))], False, {"MIN_BOOKS": 1}),
             (good * 2, False, {"MIN_BOOKS": 1}),
             (good + [(1, rdf(rights="restricted"))], False, {"MIN_BOOKS": 1}),
+            (good + [(2, b"<not-xml")], False, {"MIN_BOOKS": 1}),
+            (good, False, {"MAX_PAGES": 1, "MIN_BOOKS": 1}),
             (good, True, {"MIN_BOOKS": 1}),
             ([(1, rdf(2))], False, {"MIN_BOOKS": 1}),
             *(
@@ -90,7 +104,9 @@ class Library(unittest.TestCase):
             ),
         ]:
             with self.subTest(limits=limits, cut=cut), patch.multiple(cat, **{"MIN_BOOKS": 10000, **limits}):
-                with self.assertRaises((ValueError, tarfile.TarError)):
+                with self.assertRaises(
+                    (ValueError, tarfile.TarError, cat.ET.ParseError, sqlite3.DatabaseError)
+                ):
                     self.load(entries, cut)
                 self.assertEqual(self.db.read_bytes(), old)
 

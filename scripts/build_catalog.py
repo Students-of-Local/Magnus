@@ -24,6 +24,7 @@ SOURCE = "https://www.gutenberg.org/cache/epub/feeds/rdf-files.tar.zip"
 
 
 MIN_BOOKS = 10_000
+MAX_PAGES = 65_536
 MAX_ARCHIVE, MAX_TAR, MAX_RDF, MAX_MEMBERS = 350_000_000, 5_000_000_000, 8_000_000, 300_000
 DB = Path(__file__).resolve().parents[1] / "data/gutenberg.db"
 
@@ -47,7 +48,28 @@ def record(raw):
             for x in item.findall(path, NS)
         ]
 
-    if read("dc:rights") != [RIGHTS] or read("dc:type/*/rdf:value") != ["Text"]:
+    # Accept only the documented feed shape. Do not infer or reconcile RDF
+    # statements spread across nodes, attributes or embedded XML literals.
+    rights = root.findall(".//dc:rights", NS)
+    types = root.findall(".//dc:type", NS)
+    values = item.findall("dc:type/rdf:Description/rdf:value", NS)
+    if (
+        root.tag != "{" + NS["rdf"] + "}RDF"
+        or len(rights) != 1
+        or len(types) != 1
+        or rights[0].attrib
+        or len(rights[0])
+        or read("dc:rights") != [RIGHTS]
+        or types[0].attrib
+        or len(types[0]) != 1
+        or len(values) != 1
+        or values[0].attrib
+        or len(values[0])
+        or read("dc:type/*/rdf:value") != ["Text"]
+    ):
+        return
+    forbidden = {"{" + NS["dc"] + "}" + name for name in ("rights", "type")}
+    if any(forbidden.intersection(e.attrib) for e in root.iter()):
         return
     titles = read("dc:title")
     if not titles or not titles[0]:
@@ -120,7 +142,7 @@ def populate(archive, dest, snapshot, digest):
         c = sqlite3.connect(db)
         try:
             c.execute("PRAGMA page_size=4096")
-            c.execute("PRAGMA max_page_count=65536")
+            c.execute(f"PRAGMA max_page_count={MAX_PAGES}")
             c.execute(
                 "CREATE VIRTUAL TABLE books USING fts5(title, author, subjects, languages, issued UNINDEXED, tokenize='unicode61 remove_diacritics 2')"
             )

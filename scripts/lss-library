@@ -7,12 +7,16 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import unicodedata
 
 
 DB = Path(__file__).resolve().parents[1] / "data/gutenberg.db"
 
 
 def search(query, limit, author=None, language=None, path=DB):
+    query = unicodedata.normalize("NFC", query)
+    if author is not None:
+        author = unicodedata.normalize("NFC", author)
     if not 1 <= len(query) <= 256:
         raise ValueError("Use 1 to 256 characters")
     fields = "SELECT rowid, title, author, subjects, languages, issued FROM books"
@@ -111,6 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("query", help="Quote multiple words as a single argument")
     args = parser.parse_args()
     try:
-        print(bounded(search(args.query.strip(), args.limit, args.author, args.language)))
+        result = search(args.query.strip(), args.limit, args.author, args.language)
+        sys.stdout.buffer.write(bounded(result).encode("ascii") + b"\n")
     except (ValueError, TypeError, sqlite3.Error, OSError):
         sys.exit("Catalog unavailable or query invalid. Check the local index, ID and filters.")
