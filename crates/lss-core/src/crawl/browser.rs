@@ -58,6 +58,18 @@ pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTi
                 target: chrome,
             });
         }
+        if let Some(lsc) = find_in_path("lsc") {
+            return Some(DetectedBrowserTier {
+                kind: "local_studio_computer".to_string(),
+                target: lsc,
+            });
+        }
+        if let Some(ardia) = find_in_path("ardia") {
+            return Some(DetectedBrowserTier {
+                kind: "ardia_cli".to_string(),
+                target: ardia,
+            });
+        }
         if let Some(lsb) = find_in_path("local-studio-browser") {
             return Some(DetectedBrowserTier {
                 kind: "local_studio_use".to_string(),
@@ -223,14 +235,20 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((html, "headless_chromium".to_string())));
     }
 
-    // Tier 4: Auto-detected local-studio-browser (when not in private_mode)
-    if !private_mode
-        && browser_cfg.auto_detect_local
-        && let Some(bin) = find_in_path("local-studio-browser")
-        && let Ok(text) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
-        && !text.trim().is_empty()
-    {
-        return Ok(Some((text, "local_studio_use".to_string())));
+    // Tier 4: Auto-detected lsc (Local Studio Computer) or ardia CLI (when not in private_mode)
+    if !private_mode && browser_cfg.auto_detect_local {
+        for (tool, tier) in [
+            ("lsc", "local_studio_computer"),
+            ("ardia", "ardia_cli"),
+            ("local-studio-browser", "local_studio_use"),
+        ] {
+            if let Some(bin) = find_in_path(tool)
+                && let Ok(text) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
+                && !text.trim().is_empty()
+            {
+                return Ok(Some((text, tier.to_string())));
+            }
+        }
     }
 
     // Tier 5: Generic HTTP renderer (e.g. Lightpanda / Splash)
@@ -436,14 +454,28 @@ async fn fetch_via_local_studio_use(
     bin: &str,
     timeout_secs: u64,
 ) -> Result<String> {
+    let base = std::path::Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let args: Vec<&str> =
+        if base == "lsc" || base == "lsc.exe" || base.starts_with("local-studio-computer") {
+            vec!["browse", "read", target_url]
+        } else if base == "ardia" || base == "ardia.exe" {
+            vec!["browse", target_url]
+        } else {
+            vec!["read", target_url]
+        };
+
     let child = Command::new(bin)
-        .args(["read", target_url])
+        .args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| LssError::ToolMissing {
             tool: bin.to_string(),
-            hint: format!("could not launch Local Studio Use CLI ({e}); install Students-of-Local/local-studio-use"),
+            hint: format!("could not launch Local Studio Computer CLI ({e}); install Students-of-Local/local-studio-use"),
         })?;
 
     let output = tokio::time::timeout(
@@ -452,23 +484,19 @@ async fn fetch_via_local_studio_use(
     )
     .await
     .map_err(|_| LssError::Upstream {
-        provider: "local-studio-use".to_string(),
-        message: "timed out waiting for local-studio-browser read".to_string(),
+        provider: "local-studio-computer".to_string(),
+        message: format!("timed out waiting for {base} read"),
     })?
     .map_err(|e| LssError::Upstream {
-        provider: "local-studio-use".to_string(),
+        provider: "local-studio-computer".to_string(),
         message: e.to_string(),
     })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(LssError::Upstream {
-            provider: "local-studio-use".to_string(),
-            message: format!(
-                "local-studio-browser exited {}: {}",
-                output.status,
-                stderr.trim()
-            ),
+            provider: "local-studio-computer".to_string(),
+            message: format!("{base} exited {}: {}", output.status, stderr.trim()),
         });
     }
 

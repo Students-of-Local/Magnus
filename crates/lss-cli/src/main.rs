@@ -101,7 +101,7 @@ enum Commands {
     /// Grounded citation-backed evidence brief (Exa /answer equivalent, 100% local, zero hallucination)
     Answer {
         query: String,
-        #[arg(long, short, default_value = "gems")]
+        #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, default_value_t = 5)]
         max_sources: usize,

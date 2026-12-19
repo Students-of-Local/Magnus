@@ -55,7 +55,7 @@ pub struct AnswerOptions {
 impl Default for AnswerOptions {
     fn default() -> Self {
         Self {
-            sources: vec!["gems".to_string()],
+            sources: vec!["web".to_string()],
             max_sources: 5,
             max_passages: 6,
             include_domains: Vec::new(),
@@ -66,6 +66,64 @@ impl Default for AnswerOptions {
             hidden_gems: true,
         }
     }
+}
+
+/// Rank candidate search hits by distinct query-term coverage before scraping so single-word
+/// accidental matches (e.g. an astrophysics paper matching only "export") never crowd out
+/// multi-term on-topic documentation or articles.
+fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Vec<String> {
+    let q_terms: HashSet<String> = {
+        let base = tokenize_terms(query);
+        if base.is_empty() {
+            short_query_terms(query).into_iter().collect()
+        } else {
+            base.into_iter().collect()
+        }
+    };
+
+    let mut ranked: Vec<(usize, f64, usize, &SearchHit)> = hits
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, hit)| {
+            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url);
+            let h_terms: HashSet<String> = tokenize_terms(&text).into_iter().collect();
+            let covered = q_terms
+                .iter()
+                .filter(|qt| {
+                    h_terms.contains(*qt) || text.to_ascii_lowercase().contains(qt.as_str())
+                })
+                .count();
+            (covered, hit.score, orig_idx, hit)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let max_covered = ranked.first().map(|r| r.0).unwrap_or(0);
+    let min_covered = if q_terms.len() >= 2 && max_covered >= 2 {
+        2
+    } else {
+        0
+    };
+
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for (covered, _, _, hit) in ranked {
+        if urls.len() >= max_sources {
+            break;
+        }
+        if covered < min_covered && !urls.is_empty() {
+            break;
+        }
+        if seen.insert(hit.url.clone()) {
+            urls.push(hit.url.clone());
+        }
+    }
+    urls
 }
 
 /// Exa `/answer` equivalent running 100% locally in Rust:
@@ -93,17 +151,11 @@ pub async fn answer_query(
     };
     let search = meta_search(query, cfg, proxy_pool, &search_opts).await?;
 
-    let mut urls = Vec::new();
     let mut meta_by_url: HashMap<String, &SearchHit> = HashMap::new();
     for hit in &search.hits {
-        if urls.len() >= opts.max_sources.clamp(1, 10) {
-            break;
-        }
-        if !meta_by_url.contains_key(&hit.url) {
-            meta_by_url.insert(hit.url.clone(), hit);
-            urls.push(hit.url.clone());
-        }
+        meta_by_url.entry(hit.url.clone()).or_insert(hit);
     }
+    let urls = select_answer_urls(query, &search.hits, opts.max_sources.clamp(1, 10));
 
     let scrape_opts = ScrapeOptions {
         use_proxy: opts.use_proxy,
@@ -221,8 +273,11 @@ pub async fn answer_query(
             ));
         }
         md.push_str("\n## Sources\n\n");
+        let mut printed_urls = HashSet::new();
         for c in &citations {
-            md.push_str(&format!("[{}] {} — {}\n", c.citation_id, c.title, c.url));
+            if printed_urls.insert(c.url.as_str()) {
+                md.push_str(&format!("[{}] {}: {}\n", c.citation_id, c.title, c.url));
+            }
         }
     }
 
@@ -426,6 +481,61 @@ fn has_reading_unit(number_and_unit: &str) -> bool {
         && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
 }
 
+fn is_toc_or_boilerplate_passage(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Reject PDF Table of Contents dot-leader lines like ". . . . . . . 2.8.2" or "........ 14"
+    let dot_runs = trimmed.matches(". . .").count() + trimmed.matches("....").count();
+    let dot_count = trimmed.bytes().filter(|&b| b == b'.').count();
+    if dot_runs >= 2 || (trimmed.len() >= 40 && dot_count * 5 > trimmed.len()) {
+        return true;
+    }
+    // Reject pure markdown link/navigation bars (e.g. GitHub "[Branches](...)[Tags](...)" or arXiv author link lists)
+    let link_markers = trimmed.matches("](http").count() + trimmed.matches("](/").count();
+    if link_markers >= 1 {
+        let mut prose = String::with_capacity(trimmed.len());
+        let mut rest = trimmed;
+        while let Some(open) = rest.find("](") {
+            prose.push_str(&rest[..open]);
+            let after = &rest[open + 2..];
+            if let Some(close) = after.find(')') {
+                rest = &after[close + 1..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        prose.push_str(rest);
+        let visible: String = prose
+            .chars()
+            .filter(|c| !matches!(c, '[' | ']' | '*' | '_'))
+            .collect();
+        if visible
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .len()
+            < 40
+        {
+            return true;
+        }
+        if link_markers >= 3 && visible.len() < link_markers * 40 {
+            return true;
+        }
+    }
+    // Reject bare title stubs with no prose body
+    if trimmed.starts_with("# Title:") && !trimmed.contains(". ") {
+        return true;
+    }
+    // Reject file-tree/navigation pipe tables (e.g. GitHub repo directory listings)
+    if trimmed.bytes().filter(|&b| b == b'|').count() >= 6 {
+        return true;
+    }
+    false
+}
+
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
     const LIMIT: usize = 60;
     let mut readings = Vec::new();
@@ -437,6 +547,9 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .filter(|l| !l.is_empty() && !l.starts_with("!["))
             .collect::<Vec<_>>()
             .join(" ");
+        if is_toc_or_boilerplate_passage(&cleaned) {
+            continue;
+        }
         if cleaned.len() < 45 {
             // Check the original lines before a Setext heading flattens to prose.
             let heading = block.lines().skip(1).map(str::trim).any(|line| {
@@ -455,14 +568,18 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             let mut cur = String::new();
             for sentence in cleaned.split_inclusive(['.', '!', '?']) {
                 if cur.len() + sentence.len() > 500 && cur.len() >= 80 {
-                    out.push(cur.trim().to_string());
+                    let trimmed = cur.trim();
+                    if !is_toc_or_boilerplate_passage(trimmed) {
+                        out.push(trimmed.to_string());
+                    }
                     cur.clear();
                 }
                 cur.push_str(sentence);
                 cur.push(' ');
             }
-            if cur.trim().len() >= 45 {
-                out.push(cur.trim().to_string());
+            let trimmed = cur.trim();
+            if trimmed.len() >= 45 && !is_toc_or_boilerplate_passage(trimmed) {
+                out.push(trimmed.to_string());
             }
         }
         if out.len() >= LIMIT {
@@ -525,9 +642,11 @@ fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
                 *tf_map.entry(t.as_str()).or_insert(0) += 1;
             }
             let mut score = 0.0;
+            let mut matched_distinct = HashSet::new();
             for qt in &query_terms {
                 let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
                 if tf > 0.0 {
+                    matched_distinct.insert(qt.as_str());
                     let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
                     let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
                         .ln()
@@ -535,7 +654,11 @@ fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
                     score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)));
                 }
             }
-            (idx, score)
+            let total_unique = query_terms.iter().collect::<HashSet<_>>().len().max(1) as f64;
+            let coverage = matched_distinct.len() as f64 / total_unique;
+            // Reward passages covering multiple distinct query concepts over single-word matches.
+            let boosted = score * (1.0 + 1.25 * coverage);
+            (idx, boosted)
         })
         .filter(|(_, score)| *score > 0.0)
         .collect();
@@ -667,5 +790,57 @@ mod tests {
         );
         assert!(q.contains("tokio"));
         assert!(q.contains("async"));
+    }
+
+    #[test]
+    fn rejects_toc_dot_leaders_and_link_soup_and_prefers_multiterm_coverage() {
+        let md = ". . . . . . . . . 2.8.2 Protocol Buffers . . . . . . . . 2.9 D-Bus Coexistence . . . 3\n\n\
+            Authors:[R.D. Oudmaijer](https://arxiv.org/a),[J. Palacios](https://arxiv.org/b),[C. Eiroa](https://arxiv.org/c)[View PDF](https://arxiv.org/pdf)\n\n\
+            The EXPORT astronomy collaboration collected optical photometry and polarimetry export data for Vega-type stars.\n\n\
+            Hyprland exposes hyprland_toplevel_export_manager_v1 so clients capture a single toplevel window buffer off-screen over Wayland.";
+        let hl = extract_bm25_highlights("Hyprland toplevel export protocol", md, 2);
+        assert!(!hl.is_empty());
+        assert!(
+            hl[0].contains("hyprland_toplevel_export_manager_v1"),
+            "got: {:?}",
+            hl
+        );
+        assert!(hl.iter().all(|p| !p.contains(". . . .")));
+    }
+
+    #[test]
+    fn select_answer_urls_prefers_distinct_query_term_coverage() {
+        let hits = vec![
+            SearchHit {
+                title: "EXPORT optical photometry of Vega-type stars".into(),
+                url: "https://arxiv.org/abs/0110641".into(),
+                snippet: "EXPORT collaboration astronomy data.".into(),
+                source: "arxiv".into(),
+                category: "papers".into(),
+                published_at: None,
+                score: 0.95,
+                author: None,
+                decisions: Default::default(),
+                meta: Default::default(),
+            },
+            SearchHit {
+                title: "Hyprland toplevel export protocol specification".into(),
+                url: "https://wiki.hypr.land/hyprland-toplevel-export".into(),
+                snippet: "Wayland protocol for capturing Hyprland toplevel windows off-screen."
+                    .into(),
+                source: "ddg".into(),
+                category: "web".into(),
+                published_at: None,
+                score: 0.40,
+                author: None,
+                decisions: Default::default(),
+                meta: Default::default(),
+            },
+        ];
+        let urls = select_answer_urls("Hyprland toplevel export protocol", &hits, 1);
+        assert_eq!(
+            urls,
+            vec!["https://wiki.hypr.land/hyprland-toplevel-export"]
+        );
     }
 }

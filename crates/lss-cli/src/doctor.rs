@@ -150,7 +150,7 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
             "not detected (pure Rust HTTP + Wayback recovery active)".to_string()
         },
         hint: detected_browser.is_none().then(|| {
-            "Optional: set LSS_BROWSERLESS_URL, LSS_CHROME_BIN, or install Chromium / local-studio-browser for JS-only SPAs".to_string()
+            "Optional: set LSS_BROWSERLESS_URL, LSS_CHROME_BIN, or install Chromium / lsc / ardia for JS-only SPAs".to_string()
         }),
     });
 
