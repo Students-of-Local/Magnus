@@ -7,6 +7,7 @@ pub mod datasets;
 pub mod knowledge;
 mod law;
 mod law_sites;
+mod municipal;
 pub mod operators;
 pub mod searxng;
 pub mod web;
@@ -92,7 +93,11 @@ fn ohio_timeouts_do_not_suspend_bing() {
 pub(crate) fn law_lookup(sources: &[String]) -> bool {
     sources
         .iter()
-        .any(|s| s.trim().to_ascii_lowercase().starts_with("law:"))
+        .any(|s| jurisdiction(&s.trim().to_ascii_lowercase()))
+}
+
+fn jurisdiction(source: &str) -> bool {
+    source.starts_with("law:") || source.starts_with("local:")
 }
 
 /// Expand convenient source presets (`all`, `web`, `archives`, `gems`, `media`, `commerce`).
@@ -101,7 +106,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
-        if key.starts_with("law:") || key.starts_with("reddit:") {
+        if jurisdiction(&key) || key.starts_with("reddit:") {
             out.push(key);
             continue;
         }
@@ -483,6 +488,14 @@ pub async fn meta_search(
                         }
                     }
                     "marginalia" => web::search_marginalia(&c, &q, per_source).await,
+                    code if code.starts_with("local:") => {
+                        let reuse=(!effective_no_cache && !via_tor_flag && proxy_clone.is_none()).then_some(cfg_clone.network.max_body_bytes);
+                        municipal::search(code,&q,per_source,reuse,|url| {
+                            let client=&c;
+                            let net=&cfg_clone.network;
+                            async move {crate::http::fetch_bounded_with_transport(client,&url,net,None,via_tor_flag,priv_flag).await}
+                        }).await
+                    }
                     code if code.starts_with("law:") => {
                         law::search(code,&q,per_source,async |url| {
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
@@ -735,9 +748,10 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    let skip_penalty = reading_archive || src_name.starts_with("law:")
-                        || matches!(&e,crate::error::LssError::Upstream{provider,..} if provider=="reddit_archive")
-                        || src_name=="builtin:youtube" && matches!(e,crate::error::LssError::InvalidArgument{..});
+                    let caller_error = (src_name.starts_with("local:") || src_name == "builtin:youtube")
+                        && matches!(e, crate::error::LssError::InvalidArgument { .. });
+                    let skip_penalty = reading_archive || src_name.starts_with("law:") || caller_error
+                        || matches!(&e, crate::error::LssError::Upstream { provider, .. } if provider == "reddit_archive");
                     if !skip_penalty {
                         operators::record_engine_outcome(&src_name, false);
                     }
@@ -946,14 +960,14 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
-            if hit.source.starts_with("law:") {
+            if jurisdiction(&hit.source) {
                 hit.score = existing.score + rrf_delta;
                 hit.source = format!("{}+{}", hit.source, existing.source);
                 *existing = hit;
                 continue;
             }
             existing.score += rrf_delta;
-            if !existing.source.starts_with("law:") && existing.snippet.len() < hit.snippet.len() {
+            if !jurisdiction(&existing.source) && existing.snippet.len() < hit.snippet.len() {
                 existing.snippet = hit.snippet;
             }
             if !existing.source.contains(&hit.source) {

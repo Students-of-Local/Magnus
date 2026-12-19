@@ -106,6 +106,10 @@ Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datase
 
 For Ohio keywords, `lss search "security deposit" --sources law:OH --json` checks the Ohio Revised Code directly. A multiword query is a phrase. Try a shorter phrase if empty. Review the full section and its history. Other keyword queries use a public Bing RSS search limited to the jurisdiction portal host. Only HTTPS links on that exact host survive. Review diagnostics and try the directory if a portal is poorly indexed. A site can include bills, older editions and commentary. Confirm the underlying text, amendments and effective date before relying on any claim. Research requests containing a law source skip automatic query pivots. They can still open links or use configured reranking. Use plain search for a locator.
 
+Use `lss search Pittsburgh --sources local:PA --json` for city or county code links. Match the exact name and county. Try `lss search "Pittsburgh | noise" --sources local:PA --timeout-ms 15000 --json` or replace the place with its eCode360 `publisher_id`. A missing result says nothing about whether an ordinance exists. Check the clerk's site and newer ordinances.
+
+The [ICC directory](https://www.icccodesolutions.org/text-library/) covers some municipalities and counties. Try the full label such as `County of Example`. The directory request carries no search terms. Standard direct searches reuse the public state index for up to one hour. Use `--no-cache` for a fresh lookup. Only unique eCode360 matches support section searches. The publisher receives public terms. American Legal entries return portal links only. In MCP use `sources: ["local:PA"]`. Check diagnostics for errors or ambiguity.
+
 ### 2. Zero-ban social and forum engine (X, Reddit, Bluesky)
 
 Every social connector avoids cookie hijacking and ban-prone internal scraping endpoints, and applies polite per-host pacing plus `Retry-After` cooldowns:
