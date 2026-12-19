@@ -57,6 +57,7 @@ pub async fn deep_research(
     let started = Instant::now();
 
     // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
+    let wide = crate::search::frontier::selected(&opts.sources);
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
         limit: opts.limit.max(10),
@@ -73,7 +74,7 @@ pub async fn deep_research(
 
     let wave1_fut = meta_search(query, cfg, proxy_pool, &wave1_opts);
     let wave2_fut = async {
-        if crate::search::law_lookup(&opts.sources) {
+        if wide || crate::search::law_lookup(&opts.sources) {
             return Vec::new();
         }
         if !(opts.auto_research || opts.hidden_gems) {
@@ -128,7 +129,11 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = fuse_rrf_for_query(query, all_lists, opts.hidden_gems);
+    let mut fused = if wide {
+        all_lists.remove(0)
+    } else {
+        fuse_rrf_for_query(query, all_lists, opts.hidden_gems)
+    };
     let mut reranked_with_liquid = false;
 
     if opts.rerank_with_liquid && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {

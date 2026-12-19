@@ -3,6 +3,7 @@ pub mod archives;
 pub mod assets;
 pub mod custom_sources;
 pub mod datasets;
+pub(crate) mod frontier;
 pub mod knowledge;
 mod law;
 mod law_sites;
@@ -310,7 +311,12 @@ pub async fn meta_search(
         &opts.exclude_domains,
         opts.filetype.as_deref(),
     );
-    let sources = expand_sources(&opts.sources, cfg);
+    let wide = frontier::selected(&opts.sources);
+    let sources = if wide {
+        frontier::plan(&opts.sources, &parsed_q.clean_query)?
+    } else {
+        expand_sources(&opts.sources, cfg)
+    };
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
     } else {
@@ -328,7 +334,7 @@ pub async fn meta_search(
     )
     .await?;
     let effective_no_cache =
-        opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
+        wide || opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
         "search",
@@ -791,6 +797,7 @@ async fn collect_sources(
     parsed_q: &operators::ParsedQuery,
     opts: &SearchOptions,
 ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+    let wide = frontier::selected(&opts.sources);
     let total_sources = pending.len();
     let filters = parsed_q.has_filters().then_some(parsed_q);
     let mut by_key = HashMap::new();
@@ -814,6 +821,7 @@ async fn collect_sources(
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
+            && !wide
             && !law_lookup(&opts.sources)
             && total_sources >= 3
             && diagnostics.len() >= total_sources.div_ceil(2)
@@ -823,10 +831,11 @@ async fn collect_sources(
         }
     }
 
-    (
-        rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems),
-        diagnostics,
-    )
+    let mut hits = rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems);
+    if wide {
+        frontier::order(&parsed_q.clean_query, &mut hits);
+    }
+    (hits, diagnostics)
 }
 
 /// Reciprocal Rank Fusion (RRF) with canonical URL dedup, SEO-slop dampening, and hidden-gem boosting.
@@ -1237,5 +1246,103 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+
+    #[tokio::test]
+    async fn frontier_only_uses_public_sources_and_rejects_mixed_research_before_io() {
+        let raw = vec![" BUILTIN:frontier ".to_string()];
+        assert!(frontier::selected(&raw));
+        assert!(!frontier::selected(&["frontier".into(), "web".into()]));
+        for (q, last) in [
+            ("population data", ["zenodo", "dataverse"]),
+            ("public court docket", ["loc", "documentcloud"]),
+            ("old maps", ["loc", "openlibrary"]),
+            ("Python function", ["github", "arxiv"]),
+            ("clinical review", ["pmc", "openalex"]),
+            ("quantum foam", ["openalex", "arxiv"]),
+        ] {
+            assert_eq!(
+                frontier::plan(&raw, q).unwrap(),
+                ["ddg", "wikipedia", "hn", "archive", last[0], last[1]]
+            );
+        }
+        let opts = crate::research::ResearchOptions {
+            sources: vec!["builtin:frontier".into(), "all".into()],
+            auto_research: true,
+            hidden_gems: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::research::deep_research("public test", &Config::default(), None, &opts).await,
+            Err(crate::error::LssError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn frontier_prefers_distinct_terms_then_distinct_hosts_and_keeps_one_lead() {
+        let mut hits = vec![
+            mk_hit("café café", "https://a.org/1", "hn", "web"),
+            mk_hit("café bleu", "https://a.org/3", "hn", "web"),
+            mk_hit("café bleu", "https://www.a.org/4", "hn", "web"),
+            mk_hit("café bleu", "https://b.org/5", "archive", "web"),
+            mk_hit("bleuish", "https://c.org/6", "ddg", "web"),
+        ];
+        frontier::order("Café bleu bleu", &mut hits);
+        assert_eq!(
+            hits.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(),
+            [
+                "https://a.org/3",
+                "https://b.org/5",
+                "https://www.a.org/4",
+                "https://a.org/1"
+            ]
+        );
+        hits.truncate(1);
+        frontier::order("café", &mut hits);
+        assert_eq!(hits.len(), 1);
+        frontier::order("unrelated", &mut hits);
+        assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frontier_waits_for_late_failures_and_applies_filters_before_fusion() {
+        let opts = SearchOptions {
+            sources: vec!["builtin:frontier".into()],
+            limit: 1,
+            ..Default::default()
+        };
+        let parsed = operators::ParsedQuery::parse("rivers site:source.org", &[], &[], None);
+        let pending = (0..4)
+            .map(|i| async move {
+                let late = i == 3;
+                if late {
+                    tokio::time::sleep(Duration::from_millis(410)).await;
+                }
+                let hits = match i {
+                    0 | 1 => vec![mk_hit(
+                        "rivers",
+                        "https://source.org/a",
+                        &i.to_string(),
+                        "web",
+                    )],
+                    2 => vec![mk_hit("rivers", "https://other.org/a", "other", "web")],
+                    _ => vec![],
+                };
+                let diag = SourceDiagnostic {
+                    source: i.to_string(),
+                    ok: !late,
+                    hit_count: hits.len(),
+                    elapsed_ms: if late { 410 } else { 0 },
+                    error: late.then(|| "timeout".into()),
+                };
+                (hits, diag)
+            })
+            .collect();
+        let (hits, diagnostics) = collect_sources(pending, &parsed, &opts).await;
+        assert_eq!(diagnostics.len(), 4);
+        assert!(diagnostics.iter().any(|d| !d.ok));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://source.org/a");
+        assert!(hits[0].source.contains('+'));
     }
 }

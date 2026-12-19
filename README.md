@@ -88,6 +88,14 @@ Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bi
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
+#### Search across public indexes
+
+Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --json` for broad public discovery. Use this source alone. Check provider errors, then open the best original. If coverage is thin, try an earlier name, identifier or date in the relevant archive. Empty results cannot prove absence.
+
+The query goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
+
+Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching substantive word drop out. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
+
 #### Find US law by jurisdiction
 
 `lss search directory --sources law:IL,law:DC --json` returns code portals without sending the terms to a search engine. All 50 states, DC and federal law (`law:US`) have a directory. Direct section formats include `17 USC 107` (US), `CIV 1542` (CA), `RPP 235-B` (NY), `3105.01` (OH), `55.1-1200` (VA) and `59.18.060` (WA). A generated URL is an unverified locator. Some publishers restrict automated reading.
