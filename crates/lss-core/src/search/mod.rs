@@ -79,6 +79,14 @@ impl Default for SearchOptions {
     }
 }
 
+fn charges_bing(source: &str) -> bool {
+    source.starts_with("law:") && source != "law:oh"
+}
+#[test]
+fn ohio_timeouts_do_not_suspend_bing() {
+    assert!(!charges_bing("law:oh"));
+    assert!(charges_bing("law:wa"));
+}
 pub(crate) fn law_lookup(sources: &[String]) -> bool {
     sources
         .iter()
@@ -331,7 +339,11 @@ pub async fn meta_search(
         opts.no_cache || transport.private_mode || sources.iter().any(|s| s.contains(','));
 
     let cache_id = cache::cache_key(
-        "search",
+        if sources.iter().any(|s| s == "law:oh") {
+            "search-ohio-direct"
+        } else {
+            "search"
+        },
         &[
             query,
             &sources.join(","),
@@ -650,7 +662,7 @@ pub async fn meta_search(
                 match tokio::time::timeout(effective_timeout, fut).await {
                     Ok(inner) => inner,
                     Err(_) => {
-                        if src_name.starts_with("law:"){ operators::record_engine_outcome("bing",false); }
+                        if charges_bing(&src_name) { operators::record_engine_outcome("bing",false); }
                         Err(crate::error::LssError::Upstream {
                         provider: src_name.clone(),
                         message: format!(

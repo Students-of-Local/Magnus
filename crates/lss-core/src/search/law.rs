@@ -1,4 +1,5 @@
 //! Jurisdiction-specific leads. A locator never establishes legal effect.
+mod ohio;
 use super::law_sites::SITES;
 use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
@@ -136,6 +137,9 @@ pub(super) async fn search(
             message: "section format does not match this jurisdiction".into(),
         });
     }
+    if code == "oh" {
+        return ohio::search(query, limit, meta, fetch).await;
+    }
     let root_url = validate_url_syntax(root, false)?;
     let host = root_url.host_str().expect("validated host");
     // A keyword search uses a public index. Restrict returned links again
@@ -258,8 +262,8 @@ mod tests {
 
     #[tokio::test]
     async fn discard_offsite_results_and_do_not_leak_failed_queries() {
-        let root = SITES.iter().find(|s| s.0 == "oh").unwrap().2;
-        let rows = search("law:oh", "leases & deposits", 3, async |url| {
+        let root = SITES.iter().find(|s| s.0 == "wa").unwrap().2;
+        let rows = search("law:wa", "leases & deposits", 3, async |url| {
             assert!(url.contains("%26"));
             let item = |link: &str| format!("<item><title>Bill</title><link>{link}</link></item>");
             Ok(FetchedBody {
@@ -278,7 +282,7 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].category, "legal_lead");
-        let e = search("law:oh", "unpublished", 1, async |url| {
+        let e = search("law:wa", "unpublished", 1, async |url| {
             Err(LssError::Config(url))
         })
         .await
