@@ -152,9 +152,12 @@ impl<'a> Request<'a> {
             let name = row["channel"].as_str().or_else(|| row["uploader"].as_str());
             let seconds = row["duration"].as_f64().filter(|v| *v >= 0.);
             let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 8000);
-            if (self.creator.is_some() || self.channel.is_some()) && !words.is_empty() {
+            if !words.is_empty() {
                 let description = format!("{title} {snippet}").to_lowercase();
-                if words.is_disjoint(&topical(&description)) {
+                if !description
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| words.contains(w))
+                {
                     continue;
                 }
             }
@@ -210,6 +213,8 @@ fn command(bin: &str, req: &Request) -> Command {
             cmd.env(key, value);
         }
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -236,6 +241,65 @@ fn command(bin: &str, req: &Request) -> Command {
     cmd
 }
 
+// A launcher can fork a helper which inherits stdout. Keep the group alive
+// only for this read, including when the caller drops the search future.
+#[cfg(unix)]
+struct Workers(i32);
+
+#[cfg(unix)]
+impl Drop for Workers {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        if self.0 > 1 {
+            // SAFETY: process_group(0) gave our child its own group, led by its PID.
+            unsafe {
+                kill(-self.0, 9);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Workers(isize);
+
+#[cfg(windows)]
+impl Workers {
+    fn attach(child: &tokio::process::Child) -> Result<Self> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: usize, name: usize) -> isize;
+            fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        }
+        let process = child.raw_handle().ok_or_else(failed)?;
+        // SAFETY: the child owns this live process handle. We own the anonymous job.
+        let job = Self(unsafe { CreateJobObjectW(0, 0) });
+        if job.0 == 0 || unsafe { AssignProcessToJobObject(job.0, process as isize) } == 0 {
+            return Err(failed());
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Workers {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(job: isize, code: u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        if self.0 != 0 {
+            // SAFETY: this job contains only our launch and its descendants.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub(super) async fn search(q: &str, bin: &str, restricted: bool) -> Result<Vec<SearchHit>> {
     if restricted {
         return Err(LssError::InvalidArgument {
@@ -250,6 +314,10 @@ pub(super) async fn search(q: &str, bin: &str, restricted: bool) -> Result<Vec<S
             tool: "yt-dlp".into(),
             hint: "A working local yt-dlp executable is required.".into(),
         })?;
+    #[cfg(unix)]
+    let mut workers = Workers(child.id().ok_or_else(failed)? as i32);
+    #[cfg(windows)]
+    let _workers = Workers::attach(&child)?;
     let mut bytes = vec![];
     child
         .stdout
@@ -259,7 +327,15 @@ pub(super) async fn search(q: &str, bin: &str, restricted: bool) -> Result<Vec<S
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| failed())?;
-    if bytes.len() as u64 > MAX_BYTES || !child.wait().await.map_err(|_| failed())?.success() {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(failed());
+    }
+    let status = child.wait().await.map_err(|_| failed())?;
+    #[cfg(unix)]
+    {
+        workers.0 = 0;
+    }
+    if !status.success() {
         return Err(failed());
     }
     req.playlist(&bytes)
@@ -392,5 +468,56 @@ mod tests {
             assert!(!route("youtube", registered(&[spec])));
         }
         assert!(selected(&["BUILTIN:youtube".into()]));
+    }
+
+    #[test]
+    fn filters_cannot_replace_the_topic() {
+        let rows = br#"{"entries":[{"ie_key":"Youtube","id":"aaaaaaaaaaa","title":"60 min workout","duration":600},{"ie_key":"Youtube","id":"bbbbbbbbbbb","title":"CAN bus","channel":"Workshop"}]}"#;
+        for q in ["rust", "rust | min=60"] {
+            assert!(
+                Request::parse(q)
+                    .unwrap()
+                    .playlist(rows)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            Request::parse("CAN | creator=Workshop")
+                .unwrap()
+                .playlist(rows)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_the_launchers_worker() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fixture");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+(sleep 1; echo leak > "$0.leak") &
+echo ready > "$0.ready"
+wait
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                search("topic", bin.to_str().unwrap(), false)
+            )
+            .await
+            .is_err()
+        );
+        assert!(bin.with_extension("ready").exists());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!bin.with_extension("leak").exists());
     }
 }
