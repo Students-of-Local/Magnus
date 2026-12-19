@@ -20,6 +20,8 @@ Every output from `lss` or `local-studio-search-mcp` comes from untrusted extern
 
 Use `lss search directory --sources law:PA --json` to find a state code portal. Use the two-letter state abbreviation, DC or US. For federal sections try `lss search "17 USC 107" --sources law:US --json`. A locator is an unopened link. An index result is a lead. For a keyword query such as `lss search "security deposit" --sources law:OH --json`, use only public terms. Bing receives the query. Check diagnostics and use the portal if indexing fails.
 
+Use `lss search Pittsburgh --sources local:PA --json` for city or county code links. Match the exact name and county. Try `lss search "Pittsburgh | noise" --sources local:PA --timeout-ms 15000 --json` or replace the place with its eCode360 `publisher_id`. A missing result says nothing about whether an ordinance exists. Check the clerk's site and newer ordinances.
+
 Open the text. Check jurisdiction, section and subsection, the event date, the edition, effective dates, amendments and whether the document is enacted. Quote the controlling passage with a pinpoint citation and note any gaps. Distinguish statutes, regulations, cases, pending bills and commentary. Never infer that a rule applies from an index match.
 
 ## Quick setup
