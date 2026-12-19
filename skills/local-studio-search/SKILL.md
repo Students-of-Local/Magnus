@@ -106,7 +106,8 @@ For an existing private index, run `lss-evidence --db evidence.db search "terms"
    lss media find --like still.png shot.mov --start-frame 1800 --json
    lss media find --like excerpt.wav take.wav --start-ms 55000 --json
    lss media find "ocean spray" surf.jpg take.mov sound.wav --json
-   lss media search "topic" --platform ytsearch --limit 5 --json
+   # Match the creator and length locally. Confirm the claim in the video or transcript.
+   lss search "backpropagation | creator=Andrej Karpathy | min=3600" --sources builtin:youtube --limit 4 --json
    lss media search "topic" --platform rumble --limit 5 --json
    lss media info "https://www.youtube.com/watch?v=..." --json
    lss media transcript "https://www.youtube.com/watch?v=..." --lang en --json
