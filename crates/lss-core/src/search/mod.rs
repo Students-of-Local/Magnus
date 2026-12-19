@@ -1,6 +1,7 @@
 pub mod amazon;
 pub mod archives;
 pub mod assets;
+pub(crate) mod community;
 pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
@@ -91,7 +92,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
-        if key.starts_with("law:") {
+        if key.starts_with("law:") || key.starts_with("reddit:") {
             out.push(key);
             continue;
         }
@@ -310,6 +311,7 @@ pub async fn meta_search(
         &opts.exclude_domains,
         opts.filetype.as_deref(),
     );
+    community::check(&opts.sources, &parsed_q.clean_query)?;
     let sources = expand_sources(&opts.sources, cfg);
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
@@ -357,7 +359,16 @@ pub async fn meta_search(
         transport.private_mode,
     )?;
 
+    let inferred = community::inferred(
+        &opts.sources,
+        query,
+        transport.private_mode
+            || transport.via_tor
+            || transport.proxy_url.is_some()
+            || parsed_q.has_filters(),
+    );
     let futures = sources.iter().map(|src| {
+        let fallback=inferred.as_deref();
         let src_name = src.clone();
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
@@ -444,7 +455,11 @@ pub async fn meta_search(
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
-                    "reddit" => reddit::search_reddit_with_client(
+                    sub if sub.starts_with("reddit:")=> community::sample(&sub[7..],&q,per_source,false,async |url|{
+                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                    }).await,
+                    "reddit" => {
+                        let result=reddit::search_reddit_with_client(
                         &c,
                         &q,
                         None,
@@ -453,7 +468,14 @@ pub async fn meta_search(
                         &cfg_clone,
                     )
                     .await
-                    .map(reddit::to_search_hits),
+                    .map(reddit::to_search_hits);
+                        match (result,fallback) {
+                            (Ok(posts),Some(name)) if posts.is_empty()=>community::sample(name,&q,per_source,true,async |url|{
+                                crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                            }).await,
+                            (result,_)=>result
+                        }
+                    }
                     "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
@@ -713,7 +735,7 @@ pub async fn meta_search(
 
     let mut reranked_with_liquid = false;
 
-    if opts.rerank_with_liquid && !fused.is_empty() {
+    if !community::explicit(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,
