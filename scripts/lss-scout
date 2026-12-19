@@ -10,6 +10,7 @@ import re
 import selectors
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -22,7 +23,7 @@ def require(valid):
         raise ValueError
 
 
-def run(binary, *args):
+def run(binary, *args, seconds=20):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "blank.toml"
         cfg.touch()
@@ -40,7 +41,7 @@ def run(binary, *args):
             ) as child,
         ):
             try:
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + seconds
                 selector.register(child.stdout, selectors.EVENT_READ)
                 data = bytearray()
                 while True:
@@ -73,7 +74,7 @@ def normalize(s):
         s,
     )
     s = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[a-z0-9._-]{12,}", "[redacted]", s)
-    return re.sub(r"(?i)(?://|www\.|\?[^\s?]*=)\S+", "[redacted]", s)
+    return re.sub(r"(?i)(?:(?:[a-z]{1,12}:)?//|www\.|\?[^\s?]*=)\S+", "[redacted]", s)
 
 
 def address(source, url, *, response=False):
@@ -107,11 +108,14 @@ def passages(source, url, match, doc):
         records = doc["comments"]
     require(type(records) is list and (video or len(records) <= 30))
     found = []
+    phrase = re.compile(re.escape(match), re.IGNORECASE)
     for r in records:
-        text = normalize(r["text" if video else "body"])
-        pos = text.lower().find(match.lower())
-        if pos < 0 or "[" in match and match in {"[redacted]", "[link]"}:
+        # Never match a replacement marker or join words across a removed link.
+        parts = normalize(r["text" if video else "body"]).split("[redacted]")
+        matched = next(((part, m.start()) for part in parts if (m := phrase.search(part))), None)
+        if matched is None:
             continue
+        text, pos = matched
         if video:
             start, end = r["start_ms"], r["end_ms"]
             require(type(start) is int and type(end) is int and 0 <= start < end < 10**10)
@@ -125,8 +129,7 @@ def passages(source, url, match, doc):
             locator = "comment"
             quality = (min(len(text), 280), 0)
         excerpt = text[max(0, pos - 85) : pos + len(match) + 120]
-        if match.lower() in excerpt.lower():
-            found.append((quality, dict(url=target, locator=locator, excerpt=excerpt)))
+        found.append((quality, dict(url=target, locator=locator, excerpt=excerpt)))
     return [item for _, item in sorted(found, key=lambda pair: pair[0], reverse=True)[:1]]
 
 
@@ -203,8 +206,8 @@ def scout(source, topic, read, call):
 
 def execute(topic, youtube, reddit, read, call):
     require(
-        normalize(topic) == topic
-        and 0 < len(topic) <= 200
+        0 < len(topic) <= 200
+        and normalize(topic) == topic
         and topic.strip()
         and topic.isprintable()
         and "|" not in topic
@@ -212,8 +215,8 @@ def execute(topic, youtube, reddit, read, call):
     require(
         read is None
         or (
-            normalize(read) == read
-            and 0 < len(read) <= 80
+            0 < len(read) <= 80
+            and normalize(read) == read
             and read.strip()
             and read.isprintable()
             and not read.startswith("-")
@@ -251,5 +254,5 @@ if __name__ == "__main__":
         )
     except FAIL:
         cli.error("Check public topic, source and phrase limits")
-    print(data.decode())
+    sys.stdout.buffer.write(data + b"\n")
     raise SystemExit(code)

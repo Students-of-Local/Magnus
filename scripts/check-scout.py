@@ -3,6 +3,9 @@
 import json
 from pathlib import Path
 import runpy
+import os
+import tempfile
+import time
 import unittest
 
 api = runpy.run_path(str(Path(__file__).with_name("lss-scout")))
@@ -101,6 +104,42 @@ class Scout(unittest.TestCase):
 
         self.assertTrue(all(x["status"] == "empty" for x in self.check(empty)))
         self.assertTrue(all(x["status"] == "failed" for x in self.check(lambda *a: {}, code=2)))
+
+    def test_only_match_original_passages(self):
+        def fake(*a):
+            d = response(*a)
+            if "cues" in d:
+                d["cues"][0]["text"] = "https://example.org"
+            if "comments" in d:
+                d["comments"][0]["body"] = "İ" * 200 + "hammer password=private"
+            return d
+
+        for phrase in ["redacted", "https", "private"]:
+            self.assertTrue(all(x["read"] == "no matching passage" for x in self.check(fake, phrase)))
+        self.assertTrue(self.check(fake)[1]["passage"]["excerpt"].endswith("hammer "))
+
+    @unittest.skipUnless(os.name == "posix", "requires process groups")
+    def test_real_command_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fake"
+            exe.write_text("""#!/bin/sh
+test "$1" = --config && test -f "$2" && test ! -s "$2" && test "$2" = "$HOME/blank.toml" || exit 1
+case "$4" in
+  normal) echo '{}' ;;
+  long) head -c 4194305 /dev/zero ;;
+  slow) (sleep 1; echo leak > "$0.leak") & echo ok > "$0.ready"; wait ;;
+esac
+""")
+            exe.chmod(0o700)
+            self.assertEqual(api["run"](exe, "normal"), {})
+            with self.assertRaises(ValueError) as exc:
+                api["run"](exe, "long")
+            self.assertNotIsInstance(exc.exception, json.JSONDecodeError)
+            with self.assertRaises(TimeoutError):
+                api["run"](exe, "slow", seconds=0.4)
+            self.assertTrue(exe.with_suffix(".ready").exists())
+            time.sleep(0.8)
+            self.assertFalse(exe.with_suffix(".leak").exists())
 
     def test_bounds(self):
         def long(*a):
