@@ -5,6 +5,7 @@ pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
 pub mod operators;
+mod records;
 pub mod searxng;
 pub mod web;
 
@@ -83,6 +84,15 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
+        // Colons are invalid in custom source names. These explicit requests
+        // must not expand registered preset subscriptions or shadow old names.
+        if matches!(
+            key.as_str(),
+            "builtin:crossref" | "builtin:federal_register"
+        ) {
+            out.push(key);
+            continue;
+        }
         // Append any user/agent-registered custom sources subscribed to this preset.
         for cs in &custom_registry {
             if cs.enabled && cs.presets.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
@@ -446,6 +456,13 @@ pub async fn meta_search(
                     "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
                     "loc" | "library_of_congress" => {
                         knowledge::search_loc(&c, &q, per_source).await
+                    }
+                    "builtin:crossref" | "builtin:federal_register" => {
+                        records::search(src_name.trim_start_matches("builtin:"), &q, per_source, async |url| {
+                            crate::http::fetch_bounded_with_transport(
+                                &c, &url, &cfg_clone.network, None, via_tor_flag, priv_flag,
+                            ).await
+                        }).await
                     }
                     "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
                     "pmc" | "europepmc" | "pubmed" => {
@@ -843,6 +860,23 @@ fn add_source_hits(
 
         if let Some(existing) = by_key.get_mut(&key) {
             existing.score += rrf_delta;
+            if matches!(
+                hit.source.as_str(),
+                "builtin:crossref" | "builtin:federal_register" | "loc"
+            ) {
+                // Canonical duplicates may differ in tracking parameters. Keep
+                // the identifier bound to the actual provider link and title.
+                existing.url = hit.url;
+                existing.title = hit.title;
+                existing.category = hit.category;
+                existing.meta.extend(hit.meta);
+                if hit.published_at.is_some() {
+                    existing.published_at = hit.published_at;
+                }
+                if hit.author.is_some() {
+                    existing.author = hit.author;
+                }
+            }
             if existing.snippet.len() < hit.snippet.len() {
                 existing.snippet = hit.snippet;
             }

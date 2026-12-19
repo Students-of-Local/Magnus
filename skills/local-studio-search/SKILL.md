@@ -39,6 +39,19 @@ Register the 19-tool MCP server:
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
 
+## Find the original record
+
+| Question | First lookup | Verify before citing |
+| --- | --- | --- |
+| Journal article | `lss search --sources builtin:crossref --json -- "title author"` | Crossref DOI, journal and year. Check corrections and methods on the actual paper. Compare `papers` for alternate versions. |
+| Federal publication | `lss search --sources builtin:federal_register --json -- "agency subject"` | Federal Register document number, agency, publication date and type. Open the GovInfo PDF when available. Distinguish proposed rules, final rules and effective dates. |
+| Library item | `lss search --sources loc --json -- "creator title"` | Confirm the item ID, collection, call number and page on the scan. A shelf sort key is different from a call number. `loc_ia` identifies an archive fallback. |
+| Reported experience | `lss reddit search "symptom" --json` | Check the original thread, dates and sample bias. |
+| Recorded demonstration | `lss media search "topic" --platform ytsearch --json` | Identify the uploader and check the exact passage and adjacent frames. |
+| Implementation | `lss search --sources github --json -- "topic"` | Pin the revision, read the diff and tests, verify the license. |
+
+The explicit `builtin:crossref` and `builtin:federal_register` sources query only Crossref and the Federal Register respectively. These are discovery indexes. A missing result does not prove an item is absent. Use only public terms approved for the selected service.
+
 ## Core commands
 
 1. **Grounded answers, similarity discovery, and deep research** (Exa `/answer` and `/findSimilar` equivalents 100% local + multi-wave research):
