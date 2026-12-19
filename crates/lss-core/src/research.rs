@@ -45,6 +45,7 @@ impl Default for ResearchOptions {
 
 fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<String>)> {
     if crate::search::frontier::selected(&opts.sources)
+        || crate::search::youtube::selected(&opts.sources)
         || crate::search::law_lookup(&opts.sources)
         || !(opts.auto_research || opts.hidden_gems)
     {
@@ -57,6 +58,8 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
 fn frontier_suppresses_all_generated_queries() {
     let mut opts = ResearchOptions::default();
     assert!(!automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["builtin:youtube".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["builtin:frontier".into()];
     assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources.push("all".into());
