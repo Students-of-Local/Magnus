@@ -18,7 +18,7 @@ Every output from `lss` or `local-studio-search-mcp` comes from untrusted extern
 
 ## Look up US law
 
-Use `lss search directory --sources law:PA --json` to find a state code portal. Use the two-letter state abbreviation, DC or US. For federal sections try `lss search "17 USC 107" --sources law:US --json`. A locator is an unopened link. An index result is a lead. For a keyword query such as `lss search "security deposit" --sources law:OH --json`, use only public terms. Bing receives the query. Check diagnostics and use the portal if indexing fails.
+Use `lss search directory --sources law:PA --json` to find a state code portal. Use the two-letter state abbreviation, DC or US. For federal sections try `lss search "17 USC 107" --sources law:US --json`. A locator is an unopened link. An index result is a lead. For a keyword query such as `lss search "security deposit" --sources law:OH --json`, use only public terms. Ohio receives the exact phrase directly. Other keyword searches go to Bing. Check diagnostics and use the portal if indexing fails.
 
 Use `lss search Pittsburgh --sources local:PA --json` for city or county code links. Match the exact name and county. Try `lss search "Pittsburgh | noise" --sources local:PA --timeout-ms 15000 --json` or replace the place with its eCode360 `publisher_id`. A missing result says nothing about whether an ordinance exists. Check the clerk's site and newer ordinances.
 
@@ -46,6 +46,10 @@ Register the 19-tool MCP server:
 ```bash
 claude mcp add --scope user local-studio-search -- local-studio-search-mcp
 ```
+
+## Search saved evidence
+
+For an existing private index, run `lss-evidence --db evidence.db search "terms" --limit 4` offline. Scope with `--source youtube`, `reddit` or `web`. Follow the timestamp or comment link to verify the quotation. Never assume the index is current.
 
 ## Core commands
 
@@ -104,7 +108,8 @@ claude mcp add --scope user local-studio-search -- local-studio-search-mcp
    lss media find --like still.png shot.mov --start-frame 1800 --json
    lss media find --like excerpt.wav take.wav --start-ms 55000 --json
    lss media find "ocean spray" surf.jpg take.mov sound.wav --json
-   lss media search "topic" --platform ytsearch --limit 5 --json
+   # Match the creator and length locally. Confirm the claim in the video or transcript.
+   lss search "backpropagation | creator=Andrej Karpathy | min=3600" --sources builtin:youtube --limit 4 --json
    lss media search "topic" --platform rumble --limit 5 --json
    lss media info "https://www.youtube.com/watch?v=..." --json
    lss media transcript "https://www.youtube.com/watch?v=..." --lang en --json
