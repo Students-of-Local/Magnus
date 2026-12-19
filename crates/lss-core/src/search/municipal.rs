@@ -78,19 +78,27 @@ fn directory(body: FetchedBody, state: &str) -> Result<Index> {
     let mut blocks = dom.select(&state_block);
     let block = blocks.next().ok_or_else(unavailable)?;
     if blocks.next().is_some()
+        || block.select(&select("div.state")).next().is_some()
+        || block
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|e| e.value().classes().any(|c| c == "state"))
         || !block
             .select(&select("a.stateAnchor"))
-            .any(|a| a.attr("id") == Some(state))
+            .map(|e| e.attr("id"))
+            .eq([Some(state)])
     {
         return Err(unavailable());
     }
-    let links = select("a.codeLink[href]");
+    let links = select(".codeLink");
     let counties = select(".codeCounty");
     let mut records = Vec::new();
     for row in block.select(&select(".listItem")) {
-        let Some(a) = row.select(&links).next() else {
-            continue;
-        };
+        let mut anchors = row.select(&links);
+        let a = anchors.next().ok_or_else(unavailable)?;
+        if anchors.next().is_some() {
+            return Err(unavailable());
+        }
         let name = text(a, 160);
         let county = row
             .select(&counties)
@@ -98,7 +106,9 @@ fn directory(body: FetchedBody, state: &str) -> Result<Index> {
             .map(|e| text(e, 120))
             .unwrap_or_default();
         let url = a.attr("href").unwrap_or("");
-        if !name.is_empty() {
+        if name.is_empty() {
+            return Err(unavailable());
+        } else {
             records.push((
                 name,
                 county,
@@ -123,7 +133,19 @@ fn resolve(records: Index, state: &str, place: &str, keyword: bool) -> Result<Ve
         let id = ecode(&url);
         let lower = name.to_lowercase();
         let exact = lower == q
-            || lower.split_once(" of ").is_some_and(|(_, p)| p == q)
+            || lower.split_once(" of ").is_some_and(|(kind, p)| {
+                matches!(
+                    kind,
+                    "city"
+                        | "town"
+                        | "borough"
+                        | "township"
+                        | "village"
+                        | "county"
+                        | "municipality"
+                        | "parish"
+                ) && p == q
+            })
             || id.is_some_and(|s| s.eq_ignore_ascii_case(place));
         if !exact {
             continue;
@@ -163,6 +185,11 @@ fn resolve(records: Index, state: &str, place: &str, keyword: bool) -> Result<Ve
             "Find the place without keywords first. Choose one matching eCode360 publisher_id and use ID | terms. Some publishers support links only.",
         ));
     }
+    if matches.is_empty() && exact_count > 0 {
+        return Err(bad(
+            "Publisher unsupported. Check the municipal or county website.",
+        ));
+    }
     Ok(matches)
 }
 
@@ -179,10 +206,12 @@ fn sections(
         .select(&select("body#searchResults"))
         .next()
         .ok_or_else(unavailable)?;
-    let info = doc
-        .select(&select("#searchResultsPageContainer"))
-        .next()
-        .ok_or_else(unavailable)?;
+    let containers = select("#searchResultsPageContainer");
+    let mut groups = header.select(&containers);
+    let info = groups.next().ok_or_else(unavailable)?;
+    if groups.next().is_some() {
+        return Err(unavailable());
+    }
     let expected = format!(
         "{}, {}",
         place.meta["jurisdiction"].as_str().unwrap_or(""),
@@ -202,7 +231,7 @@ fn sections(
     let label = select(".resultTitleLine a.titleLink");
     let excerpt = select(".resultSnippetLine");
     let mut hits = vec![];
-    for row in doc.select(&select("section.resultPaper[data-type=code]")) {
+    for row in info.select(&select("section.resultPaper[data-type=code]")) {
         if row.attr("data-cust-id") != Some(id) {
             continue;
         }
@@ -275,8 +304,9 @@ pub(super) async fn search<F: Future<Output = Result<FetchedBody>>>(
         ));
     }
     let state = code.to_ascii_uppercase();
-    let key = reuse
-        .map(|cap| crate::cache::cache_key("city-index", &[DIRECTORY, &state, &cap.to_string()]));
+    let key = reuse.map(|cap| {
+        crate::cache::cache_key("city-index-v2", &[DIRECTORY, &state, &cap.to_string()])
+    });
     let records = if let Some(rows) = key.as_deref().and_then(crate::cache::get_cached::<Index>) {
         rows
     } else {
@@ -403,5 +433,59 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn partial_names_missing_links_and_nested_states_cannot_select_a_publisher() {
+        let extra = r#"<div class=listItem><a class=codeLink>Township of Alpha</a></div>
+            <div class=listItem><a class=codeLink href="https://ecode360.com/XY9999">King of Prussia</a></div>"#;
+        for query in ["Alpha | noise", "Prussia | noise", "Alpha Hills"] {
+            assert!(
+                search("local:pa", query, 1, None, |url| async move {
+                    assert_eq!(url, DIRECTORY);
+                    page_at(url, &index(extra))
+                })
+                .await
+                .is_err()
+            );
+        }
+        let nested = index("").replace("</div>\n        <div class=", "<div class=");
+        assert!(directory(page_at(DIRECTORY.into(), &nested).unwrap(), "PA").is_err());
+        assert!(
+            search("local:pa", "Alpha", 1, None, |_| async {
+                Err(unavailable())
+            })
+            .await
+            .is_err()
+        );
+        let mut down = page_at(DIRECTORY.into(), &index("")).unwrap();
+        down.status = 503;
+        assert!(directory(down, "PA").is_err());
+    }
+    #[test]
+    fn reject_results_outside_the_verified_group_and_accept_empty() {
+        let rows = directory(page_at(DIRECTORY.into(), &index("")).unwrap(), "PA").unwrap();
+        let place = resolve(rows, "PA", "Alpha", true).unwrap().pop().unwrap();
+        let stray = results().replacen("><section", "></div><section", 1);
+        let read = |html: &str| {
+            sections(
+                page_at("test".into(), html).unwrap(),
+                "test",
+                &place,
+                "A & B",
+                10,
+            )
+        };
+        assert!(read(&stray).is_err());
+        assert!(
+            read(&stray.replace("count=2", "count=0"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            super::super::expand_sources(&["local:PA".into()], &Default::default()),
+            ["local:pa"]
+        );
+        assert!(super::super::law_lookup(&["LOCAL:PA".into()]));
     }
 }
