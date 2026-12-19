@@ -120,7 +120,13 @@ fn directory(body: FetchedBody, state: &str) -> Result<Index> {
             ));
         }
     }
-    if !records.iter().any(|r| !r.2.is_empty()) {
+    if records.len() != block.select(&links).count()
+        || block
+            .select(&select(".listItem .listItem"))
+            .next()
+            .is_some()
+        || !records.iter().any(|r| !r.2.is_empty())
+    {
         return Err(unavailable());
     }
     Ok(records)
@@ -228,6 +234,14 @@ fn sections(
         .attr("data-total-result-count")
         .and_then(|n| n.parse::<usize>().ok())
         .ok_or_else(unavailable)?;
+    // A nested card would let the outer jurisdiction inherit a different title or snippet.
+    if info
+        .select(&select(".resultPaper .resultPaper"))
+        .next()
+        .is_some()
+    {
+        return Err(unavailable());
+    }
     let label = select(".resultTitleLine a.titleLink");
     let excerpt = select(".resultSnippetLine");
     let mut hits = vec![];
@@ -305,7 +319,7 @@ pub(super) async fn search<F: Future<Output = Result<FetchedBody>>>(
     }
     let state = code.to_ascii_uppercase();
     let key = reuse.map(|cap| {
-        crate::cache::cache_key("city-index-v2", &[DIRECTORY, &state, &cap.to_string()])
+        crate::cache::cache_key("city-index-v3", &[DIRECTORY, &state, &cap.to_string()])
     });
     let records = if let Some(rows) = key.as_deref().and_then(crate::cache::get_cached::<Index>) {
         rows
@@ -364,7 +378,9 @@ mod tests {
         };
         format!(
             r#"<body id=searchResults data-cust-id=AA1234 data-customer-name="Borough of Alpha, PA"><div id=searchResultsPageContainer data-scope=code data-total-result-count=2 data-query="A &amp; B">{}{}</div></body>"#,
-            row("BB1234"),
+            row("BB1234")
+                .replace("Quiet hours.", "Wrong town.")
+                .replace("Noise", "Other"),
             row("AA1234")
         )
     }
@@ -395,6 +411,8 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].url, "https://ecode360.com/123#123");
             assert_eq!(rows[0].meta["verified_in_force"], false);
+            assert_eq!(rows[0].snippet, "Quiet hours.");
+            assert!(rows[0].title.ends_with("Noise"));
         }
     }
 
@@ -487,5 +505,34 @@ mod tests {
             ["local:pa"]
         );
         assert!(super::super::law_lookup(&["LOCAL:PA".into()]));
+    }
+
+    #[test]
+    fn nested_foreign_results_and_unwrapped_places_are_rejected() {
+        let malformed =
+            index(r#"<a class=codeLink href="https://ecode360.com/CC1234">Town of Alpha</a>"#);
+        assert!(directory(page_at(DIRECTORY.into(), &malformed).unwrap(), "PA").is_err());
+        let rows = directory(page_at(DIRECTORY.into(), &index("")).unwrap(), "PA").unwrap();
+        let place = resolve(rows, "PA", "Alpha", true).unwrap().pop().unwrap();
+        let html = results();
+        let start = html.find("<section").unwrap();
+        let split = html.find("</section>").unwrap() + "</section>".len();
+        let foreign = &html[start..split];
+        let clean = html.replace(foreign, "");
+        for nested in [
+            clean.replace("<h2 ", &format!("{foreign}<h2 ")),
+            clean.replace("<div class=resultSnippetLine>Quiet hours.</div>", foreign),
+        ] {
+            assert!(
+                sections(
+                    page_at("test".into(), &nested).unwrap(),
+                    "test",
+                    &place,
+                    "A & B",
+                    10
+                )
+                .is_err()
+            );
+        }
     }
 }

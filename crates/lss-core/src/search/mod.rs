@@ -80,13 +80,14 @@ impl Default for SearchOptions {
     }
 }
 
-fn jurisdiction(source: &str) -> bool {
-    source.starts_with("law:") || source.starts_with("local:")
-}
 pub(crate) fn law_lookup(sources: &[String]) -> bool {
     sources
         .iter()
         .any(|s| jurisdiction(&s.trim().to_ascii_lowercase()))
+}
+
+fn jurisdiction(source: &str) -> bool {
+    source.starts_with("law:") || source.starts_with("local:")
 }
 
 /// Expand convenient source presets (`all`, `web`, `archives`, `gems`, `media`, `commerce`).
