@@ -178,11 +178,17 @@ fn title_value(term: &str, words: &mut std::str::SplitWhitespace<'_>) -> String 
     let mut phrase = first.to_owned();
     let mut rest = words.clone();
     for word in rest.by_ref() {
-        // A separately quoted directive starts a new value. Bare operator
-        // text inside a phrase is literal, as in "Using intitle:Rust".
-        if word
-            .split_once(':')
-            .is_some_and(|(_, value)| value.starts_with(quote))
+        // A new quoted value marks a malformed phrase. A closing quote
+        // after punctuation or literal operator text still belongs to us.
+        let opens_quote = |s: &str| s.len() > 1 && s.starts_with(quote);
+        if opens_quote(word)
+            || word.split_once(':').is_some_and(|(name, value)| {
+                opens_quote(value)
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "site" | "-site" | "filetype" | "ext" | "intitle"
+                    )
+            })
         {
             break;
         }
@@ -427,7 +433,24 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_before_a_closing_quote_is_literal() {
+        let q = ParsedQuery::parse(r#"intitle:"Chapter One:""#, &[], &[], None);
+        assert_eq!(q.intitle_terms, ["chapter one:"]);
+        assert_eq!(q.clean_query, "Chapter One:");
+        assert!(!q.matches_hit(&sample_hit("https://example.org", "Chapter Two")));
+    }
+
+    #[test]
     fn unclosed_title_quotes_do_not_swallow_other_filters() {
+        let q = ParsedQuery::parse(
+            r#"intitle:"open words -site:example.org "exact phrase""#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(q.intitle_terms, ["open"]);
+        assert_eq!(q.clean_query, r#"words "exact phrase""#);
+        assert_eq!(q.exclude_domains, ["example.org"]);
         let q = ParsedQuery::parse(r#"intitle:"open words -site:example.org"#, &[], &[], None);
         assert_eq!(q.intitle_terms, ["open"]);
         assert_eq!(q.clean_query, "words");
