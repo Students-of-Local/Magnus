@@ -543,6 +543,9 @@ enum MediaAction {
         /// First video frame to compare (zero-based, with a still reference).
         #[arg(long, requires = "like", conflicts_with = "start_ms")]
         start_frame: Option<u32>,
+        /// Compare an already cropped still to this candidate area (fractions from top left).
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", requires = "like", conflicts_with_all = ["start_ms", "d1"])]
+        region: Option<media::local::Region>,
         /// First millisecond to compare (from the first decoded audio sample).
         #[arg(long, requires = "like")]
         start_ms: Option<u32>,
@@ -1400,6 +1403,7 @@ async fn run(cli: Cli) -> Result<()> {
             MediaAction::Find {
                 like,
                 start_frame,
+                region,
                 start_ms,
                 d1,
                 query,
@@ -1412,12 +1416,13 @@ async fn run(cli: Cli) -> Result<()> {
                     let start = start_frame
                         .map(media::local::Start::Frame)
                         .or_else(|| start_ms.map(media::local::Start::Millisecond));
-                    media::local::similar_from(
+                    media::local::similar_in(
                         query.as_ref(),
                         &paths,
                         limit,
                         &cfg.media.ffmpeg_bin,
                         start,
+                        region,
                     )
                     .await?
                 } else {

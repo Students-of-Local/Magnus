@@ -145,6 +145,9 @@ lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 
 ### Find an edit in local media
 
+For a detail in a known location, try `lss media find --like crop.png clip.mkv --region 0.5,0,0.5,1 --json`. The reference is already cropped. The four fractions select left, top, width and height of each candidate, here the right half. Use normalized coordinates inside the picture with positive width and height. This is a fixed region on stills or video. It does not follow a moving object. Inspect the source at the reported zero-based frame and file-relative timestamp and check its neighbors. Keep the default whole-frame comparison when position is unknown. This CLI option cannot be combined with audio, millisecond offsets or model sampling.
+
+
 ```bash
 lss media find "ocean spray" surf.jpg take.mov sound.wav --json
 ```
