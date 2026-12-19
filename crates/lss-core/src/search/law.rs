@@ -23,6 +23,7 @@ fn citation(code: &str, query: &str) -> Option<String> {
     {
         return None;
     }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|x| x.is_ascii_digit());
     match (code, parts.as_slice()) {
         ("us", [title, usc, _])
             if numeric(title) && usc.replace('.', "").eq_ignore_ascii_case("usc") =>
@@ -31,13 +32,25 @@ fn citation(code: &str, query: &str) -> Option<String> {
                 "https://www.govinfo.gov/link/uscode/{title}/{section}"
             ))
         }
-        ("wa", [_]) if section.matches('.').count() == 2 => Some(format!(
-            "https://app.leg.wa.gov/RCW/default.aspx?cite={section}"
-        )),
-        ("oh", [_]) if section.contains('.') => Some(format!(
-            "https://codes.ohio.gov/ohio-revised-code/section-{section}"
-        )),
-        ("va", [_]) if section.contains('-') => {
+        ("wa", [_]) if section.matches('.').count() == 2 && section.split('.').all(digits) => Some(
+            format!("https://app.leg.wa.gov/RCW/default.aspx?cite={section}"),
+        ),
+        ("oh", [_])
+            if section
+                .split_once('.')
+                .is_some_and(|(a, b)| digits(a) && digits(b) && b.len() >= 2) =>
+        {
+            Some(format!(
+                "https://codes.ohio.gov/ohio-revised-code/section-{section}"
+            ))
+        }
+        ("va", [_])
+            if section.split_once('-').is_some_and(|(a, b)| {
+                [a, b]
+                    .iter()
+                    .all(|v| v.matches('.').count() <= 1 && v.split('.').all(digits))
+            }) =>
+        {
             Some(format!("https://law.lis.virginia.gov/vacode/{section}/"))
         }
         ("ca", [book, _])
@@ -114,6 +127,15 @@ pub(super) async fn search(
             meta,score:0.0,decisions:BTreeMap::new()
         }]);
     }
+    if ["wa", "va", "oh", "us", "ny", "ca"]
+        .iter()
+        .any(|s| citation(s, query).is_some())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "section format does not match this jurisdiction".into(),
+        });
+    }
     let root_url = validate_url_syntax(root, false)?;
     let host = root_url.host_str().expect("validated host");
     // A keyword search uses a public index. Restrict returned links again
@@ -141,7 +163,9 @@ pub(super) async fn search(
     if !xml.contains("<rss")
         || !xml.contains("</rss>")
         || xml.matches("<item>").count() != xml.matches("</item>").count()
-        || xml.matches("<channel>").count() != xml.matches("</channel>").count()
+        || xml.matches("<channel>").count() != 1
+        || xml.matches("</channel>").count() != 1
+        || xml.contains("<error")
     {
         super::operators::record_engine_outcome("bing", false);
         return Err(failed());
@@ -187,7 +211,9 @@ mod tests {
                 "oh" => "codes.ohio.gov",
                 _ => unreachable!(),
             };
-            assert!(scoped(&citation(key, text).unwrap(), host));
+            let link = citation(key, text).unwrap();
+            assert!(scoped(&link, host));
+            assert!(link.contains(text.split_whitespace().last().unwrap()));
             assert!(scoped(SITES.iter().find(|x| x.0 == key).unwrap().2, host));
         }
         for text in [
@@ -240,8 +266,12 @@ mod tests {
                 status: 200,
                 final_url: url,
                 content_type: "application/rss+xml".into(),
-                bytes: format!("<rss>{}{}</rss>", item("https://fake.invalid/"), item(root))
-                    .into_bytes(),
+                bytes: format!(
+                    "<rss><channel>{}{}</channel></rss>",
+                    item("https://fake.invalid/"),
+                    item(root)
+                )
+                .into_bytes(),
             })
         })
         .await
@@ -323,4 +353,20 @@ async fn malformed_source_does_not_share_valid_cached_results() {
     let bad = run(&opts).await;
     assert!(bad.hits.is_empty());
     assert!(!bad.diagnostics[0].ok);
+}
+
+#[tokio::test]
+async fn mixed_state_sections_never_invent_another_jurisdiction_or_request_keywords() {
+    for (owner, section) in [("wa", "59.18.060"), ("oh", "3105.01"), ("va", "55.1-1200")] {
+        for code in ["wa", "oh", "va"] {
+            let rows = search(&format!("law:{code}"), section, 1, async |_| {
+                panic!("unexpected index request")
+            })
+            .await;
+            assert_eq!(rows.is_ok(), owner == code);
+            if let Ok(hits) = rows {
+                assert!(hits[0].url.contains(section));
+            }
+        }
+    }
 }
