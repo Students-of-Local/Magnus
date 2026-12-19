@@ -53,19 +53,50 @@ pub fn parse_loc_json(val: &Value, limit: usize) -> Vec<SearchHit> {
         return hits;
     };
     for item in results.iter().take(limit) {
-        let Some(url) = item
-            .get("url")
-            .or_else(|| item.get("id"))
-            .and_then(|v| v.as_str())
+        let Some(url) = ["url", "id"]
+            .into_iter()
+            .filter_map(|k| item[k].as_str())
+            .find(|s| {
+                s.len() <= 2048
+                    && crate::security::validate_url_syntax(s, false).is_ok_and(|url| {
+                        url.host_str()
+                            .is_some_and(|host| host == "loc.gov" || host.ends_with(".loc.gov"))
+                    })
+            })
         else {
             continue;
         };
         let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(url);
         let desc = first_string(item.get("description")).unwrap_or_default();
-        let date = item.get("date").and_then(|v| v.as_str()).map(String::from);
-        let author = first_string(item.get("contributor"));
+        let field =
+            |path| first_string(item.pointer(path)).map(|s| sanitize_external_text(&s, 180));
+        let date = field("/date").or_else(|| field("/item/created_published"));
+        let author = field("/contributor");
 
         let mut meta = BTreeMap::new();
+        // shelf_id sorts records internally. Only call_number identifies a shelf mark.
+        for (key, value) in [
+            ("item_id", field("/id")),
+            ("shelf_id", field("/shelf_id")),
+            (
+                "call_number",
+                field("/item/call_number").or_else(|| field("/call_number")),
+            ),
+            (
+                "lccn",
+                field("/number_lccn").or_else(|| field("/item/library_of_congress_control_number")),
+            ),
+            (
+                "collection",
+                field("/partof_collection")
+                    .or_else(|| field("/partof_title"))
+                    .or_else(|| field("/partof")),
+            ),
+        ] {
+            if let Some(value) = value {
+                meta.insert(key.into(), value.into());
+            }
+        }
         if let Some(formats) = item.get("original_format") {
             meta.insert("format".to_string(), formats.clone());
         }
@@ -1088,7 +1119,7 @@ fn extract_attr_value(xml: &str, attr: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn first_string(v: Option<&Value>) -> Option<String> {
+pub(super) fn first_string(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Value::Array(arr) => arr

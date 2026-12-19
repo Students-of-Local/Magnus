@@ -5,6 +5,7 @@ pub mod custom_sources;
 pub mod datasets;
 pub mod knowledge;
 pub mod operators;
+mod records;
 pub mod searxng;
 pub mod web;
 
@@ -172,6 +173,8 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
                     out.push("catalog".to_string());
                 }
             }
+            "journals" => out.push("crossref".into()),
+            "records" => out.push("federal_register".into()),
             "papers" | "academic" => {
                 out.extend(
                     ["arxiv", "openalex", "pmc", "doab"]
@@ -446,6 +449,13 @@ pub async fn meta_search(
                     "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
                     "loc" | "library_of_congress" => {
                         knowledge::search_loc(&c, &q, per_source).await
+                    }
+                    "crossref" | "federal_register" => {
+                        records::search(&src_name, &q, per_source, async |url| {
+                            crate::http::fetch_bounded_with_transport(
+                                &c, &url, &cfg_clone.network, None, via_tor_flag, priv_flag,
+                            ).await
+                        }).await
                     }
                     "openalex" => knowledge::search_openalex(&c, &q, per_source, false).await,
                     "pmc" | "europepmc" | "pubmed" => {
