@@ -343,13 +343,10 @@ async fn crop_matches_the_candidate_only_and_preserves_variable_timing() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("--region expects"));
-    assert!(
-        search(None, Some("0,0,0.5,0.5".parse().unwrap()))
-            .await
-            .unwrap()
-            .0
-            .is_empty()
-    );
+    let (wrong, warnings) = search(None, Some("0,0,0.5,0.5".parse().unwrap()))
+        .await
+        .unwrap();
+    assert!(wrong.is_empty() && warnings.is_empty(), "{warnings:?}");
     let (hits, warnings) = search(None, region).await.unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(hits.len(), 2);

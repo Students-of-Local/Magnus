@@ -2412,3 +2412,13 @@ fn parse_csv(raw: &str) -> Vec<String> {
 fn parse_csv_opt(raw: Option<String>) -> Vec<String> {
     raw.map(|s| parse_csv(&s)).unwrap_or_default()
 }
+
+#[test]
+fn regions_require_a_still_reference() {
+    let args = [
+        "lss", "media", "find", "r.png", "m.mp4", "--region", "0,0,1,1",
+    ];
+    assert!(Cli::try_parse_from(args).is_err());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--like"])).is_ok());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--like", "--start-ms", "1"])).is_err());
+}

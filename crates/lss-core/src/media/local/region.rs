@@ -47,7 +47,11 @@ impl Region {
             width,
             height,
         } = self;
-        format!("crop='max(1,iw*{width})':'max(1,ih*{height})':iw*{x}:ih*{y}:exact=1,")
+        let right = x + width;
+        let bottom = y + height;
+        format!(
+            "crop='max(1,ceil(iw*{right})-floor(iw*{x}))':'max(1,ceil(ih*{bottom})-floor(ih*{y}))':floor(iw*{x}):floor(ih*{y}):exact=1,"
+        )
     }
 }
 
