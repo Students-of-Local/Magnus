@@ -127,7 +127,7 @@ pub struct BrowserConfig {
     pub browserless_url: Option<String>,
     #[serde(default)]
     pub browserless_token: Option<String>,
-    /// Optional local-studio-browser CLI path for Local Studio Use escalation
+    /// Optional lsc CLI path for rendered pages
     #[serde(default)]
     pub local_studio_browser_bin: Option<String>,
     /// Optional headless Chromium/Chrome/Brave binary path (auto-detected if unset & auto_detect_local=true)
@@ -136,7 +136,7 @@ pub struct BrowserConfig {
     /// Optional generic HTTP HTML renderer URL (e.g. Lightpanda / Splash accepting `?url=...`)
     #[serde(default)]
     pub renderer_url: Option<String>,
-    /// Automatically detect local headless Chromium/Chrome/Brave or local-studio-browser for JS escalation
+    /// Automatically detect lsc, then headless Chromium for JS rendering
     #[serde(default = "default_true")]
     pub auto_detect_local: bool,
 }
@@ -793,7 +793,7 @@ model = "LiquidAI/d1-Omni-2B-GGUF:Q8_0"
 # browserless_url = "http://127.0.0.1:3000"
 # browserless_token = ""
 # Optional Local Studio Use CLI binary
-# local_studio_browser_bin = "local-studio-browser"
+# local_studio_browser_bin = "lsc"
 
 [proxy]
 enable_free_proxies = false

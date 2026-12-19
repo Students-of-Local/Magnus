@@ -15,69 +15,74 @@ pub struct DetectedBrowserTier {
     pub target: String,
 }
 
-/// Detect which browser escalation engine is available right now (without launching a browser).
-/// Priority:
-/// 1. Configured Browserless CDP (`/content`)
-/// 2. Configured Local Studio Use CLI (`local-studio-browser`)
-/// 3. Configured or auto-detected headless Chromium/Chrome/Brave/Edge (isolated ephemeral profile; never touches Helium)
-/// 4. Auto-detected `local-studio-browser` on PATH
-/// 5. Configured custom HTTP renderer (Lightpanda / Splash)
-pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTier> {
-    if let Some(u) = cfg.browserless_url.as_deref().filter(|s| !s.is_empty()) {
-        return Some(DetectedBrowserTier {
-            kind: "browserless_cdp".to_string(),
-            target: u.to_string(),
-        });
+/// Public rendering never discovers a personal browser session or the retired extension.
+fn automatic_lsc(
+    cfg: &BrowserConfig,
+    private: bool,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if private || !cfg.auto_detect_local || cfg.chrome_bin.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        return None;
     }
-    if let Some(b) = cfg
+    lookup("lsc")
+}
+
+fn is_lsc(bin: &str) -> bool {
+    let name = std::path::Path::new(bin)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("lsc") || name.eq_ignore_ascii_case("local-studio-computer-cli")
+}
+
+fn cli_kind(bin: &str) -> &'static str {
+    if is_lsc(bin) {
+        "local_studio_computer"
+    } else {
+        "local_studio_use"
+    }
+}
+
+/// Report the first non-private renderer in the same order used by the crawler.
+pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTier> {
+    let tier = |kind: &str, target: &str| {
+        Some(DetectedBrowserTier {
+            kind: kind.into(),
+            target: target.into(),
+        })
+    };
+    if let Some(url) = cfg.browserless_url.as_deref().filter(|s| !s.is_empty()) {
+        return tier("browserless_cdp", url);
+    }
+    if let Some(bin) = cfg
         .local_studio_browser_bin
         .as_deref()
         .filter(|s| !s.is_empty())
     {
-        return Some(DetectedBrowserTier {
-            kind: "local_studio_use".to_string(),
-            target: b.to_string(),
-        });
+        return tier(cli_kind(bin), bin);
     }
-    if let Some(c) = cfg.chrome_bin.as_deref().filter(|s| !s.is_empty()) {
-        return Some(DetectedBrowserTier {
-            kind: "headless_chromium".to_string(),
-            target: c.to_string(),
-        });
+    if let Some(bin) = automatic_lsc(cfg, false, find_in_path) {
+        return tier("local_studio_computer", &bin);
     }
-    if let Some(r) = cfg.renderer_url.as_deref().filter(|s| !s.is_empty()) {
-        return Some(DetectedBrowserTier {
-            kind: "custom_renderer".to_string(),
-            target: r.to_string(),
-        });
+    if let Some(chrome) = chromium(cfg) {
+        return tier("headless_chromium", &chrome);
     }
-    if cfg.auto_detect_local {
-        if let Some(chrome) = find_local_chromium_binary() {
-            return Some(DetectedBrowserTier {
-                kind: "headless_chromium".to_string(),
-                target: chrome,
-            });
-        }
-        if let Some(lsc) = find_in_path("lsc") {
-            return Some(DetectedBrowserTier {
-                kind: "local_studio_computer".to_string(),
-                target: lsc,
-            });
-        }
-        if let Some(ardia) = find_in_path("ardia") {
-            return Some(DetectedBrowserTier {
-                kind: "ardia_cli".to_string(),
-                target: ardia,
-            });
-        }
-        if let Some(lsb) = find_in_path("local-studio-browser") {
-            return Some(DetectedBrowserTier {
-                kind: "local_studio_use".to_string(),
-                target: lsb,
-            });
-        }
-    }
-    None
+    tier(
+        "custom_renderer",
+        cfg.renderer_url.as_deref().filter(|s| !s.is_empty())?,
+    )
+}
+
+fn chromium(cfg: &BrowserConfig) -> Option<String> {
+    cfg.chrome_bin
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cfg.auto_detect_local
+                .then(find_local_chromium_binary)
+                .flatten()
+        })
 }
 
 /// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH or standard OS install paths.
@@ -156,13 +161,7 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
-/// Escalate JS-rendered pages through the 5-tier browser engine:
-/// 1. Browserless v2 `/content` (with image/font/media blocking for 3-5x faster rendering + optional proxy)
-/// 2. Configured Local Studio Use CLI (`local-studio-browser`)
-/// 3. Headless Chromium (`--headless=new --dump-dom` in an isolated ephemeral profile deleted on exit, respecting `--proxy`/`--tor`)
-/// 4. Auto-detected `local-studio-browser`
-/// 5. Generic HTTP renderer (`LSS_RENDERER_URL`, e.g. Lightpanda / Splash)
-///
+/// Try the configured service or CLI, then local rendering and the HTTP renderer.
 /// Never attempts to solve CAPTCHAs or anti-bot challenges.
 /// In `private_mode`, refuses to launch a direct-IP browser tier unless `proxy_url` is supplied.
 pub async fn fetch_via_browser_escalation(
@@ -202,32 +201,26 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((html, "browserless_cdp".to_string())));
     }
 
-    // Tier 2: Explicitly configured Local Studio Use CLI (only when not private_mode, as CLI has no proxy flag)
-    if !private_mode
+    // The CLI and HTTP renderer cannot enforce a requested proxy.
+    let direct = !private_mode && proxy_url.is_none();
+    if direct
         && let Some(bin) = browser_cfg
             .local_studio_browser_bin
             .as_deref()
             .filter(|s| !s.is_empty())
     {
         let text = fetch_via_local_studio_use(url, bin, net.timeout_secs).await?;
-        return Ok(Some((text, "local_studio_use".to_string())));
+        return Ok(Some((text, cli_kind(bin).to_string())));
     }
 
-    // Tier 3: Configured or auto-detected headless Chromium (isolated ephemeral temp profile, supports --proxy-server)
-    let chrome_bin = browser_cfg
-        .chrome_bin
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            if browser_cfg.auto_detect_local {
-                find_local_chromium_binary()
-            } else {
-                None
-            }
-        });
+    if let Some(bin) = automatic_lsc(browser_cfg, !direct, find_in_path)
+        && let Ok(html) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
+        && !html.trim().is_empty()
+    {
+        return Ok(Some((html, "local_studio_computer".into())));
+    }
 
-    if let Some(chrome) = chrome_bin
+    if let Some(chrome) = chromium(browser_cfg)
         && let Ok(html) =
             fetch_via_headless_chromium(url, &chrome, proxy_url, net.timeout_secs).await
         && html.len() > 200
@@ -235,24 +228,8 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((html, "headless_chromium".to_string())));
     }
 
-    // Tier 4: Auto-detected lsc (Local Studio Computer) or ardia CLI (when not in private_mode)
-    if !private_mode && browser_cfg.auto_detect_local {
-        for (tool, tier) in [
-            ("lsc", "local_studio_computer"),
-            ("ardia", "ardia_cli"),
-            ("local-studio-browser", "local_studio_use"),
-        ] {
-            if let Some(bin) = find_in_path(tool)
-                && let Ok(text) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
-                && !text.trim().is_empty()
-            {
-                return Ok(Some((text, tier.to_string())));
-            }
-        }
-    }
-
     // Tier 5: Generic HTTP renderer (e.g. Lightpanda / Splash)
-    if !private_mode
+    if direct
         && let Some(renderer) = browser_cfg
             .renderer_url
             .as_deref()
@@ -459,17 +436,20 @@ async fn fetch_via_local_studio_use(
         .and_then(|s| s.to_str())
         .unwrap_or(bin)
         .to_ascii_lowercase();
-    let args: Vec<&str> =
-        if base == "lsc" || base == "lsc.exe" || base.starts_with("local-studio-computer") {
-            vec!["browse", "read", target_url]
-        } else if base == "ardia" || base == "ardia.exe" {
-            vec!["browse", target_url]
-        } else {
-            vec!["read", target_url]
-        };
-
-    let child = Command::new(bin)
-        .args(&args)
+    let mut command = Command::new(bin);
+    if is_lsc(bin) {
+        // The extractor expects the rendered DOM, including links, structure and metadata.
+        // Keep the URL out of the script even when it contains quotes or newlines.
+        let budget = timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
+        command.env("LSS_RENDER_TARGET", target_url)
+            .args(["repl", "--timeout", &budget.to_string(), "-e",
+                r#"return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval("document.documentElement.outerHTML"))"#]);
+    } else if base == "ardia" || base == "ardia.exe" {
+        command.args(["browse", target_url]);
+    } else {
+        command.args(["read", target_url]);
+    }
+    let child = command.kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -501,4 +481,128 @@ async fn fetch_via_local_studio_use(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_rendering_respects_transport_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        // A child test gets its own PATH. Other tests can discover browsers concurrently.
+        if let Ok(mode) = std::env::var("LSS_TEST_RENDER_CASE") {
+            let proxy = (mode == "proxy").then_some("socks5h://127.0.0.1:1234");
+            let (html, kind) = fetch_via_browser_escalation_with_transport(
+                "https://example.org/",
+                &BrowserConfig::default(),
+                &NetworkConfig::default(),
+                proxy,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                kind,
+                if mode == "auto" {
+                    "local_studio_computer"
+                } else {
+                    "headless_chromium"
+                }
+            );
+            assert_eq!(
+                html.contains("--proxy-server=socks5://127.0.0.1:1234"),
+                proxy.is_some()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            (
+                "lsc",
+                r#"echo called > "$PATH/called"
+[ "$LSS_TEST_RENDER_CASE" != fallback ] || exit 1
+echo '<main>LSC</main>'"#,
+            ),
+            ("chromium", r#"printf '%0250d %s' 0 "$*""#),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for mode in ["proxy", "auto", "fallback"] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "crawl::browser::tests::automatic_rendering_respects_transport_and_fallback",
+                ])
+                .env("PATH", dir.path())
+                .env("LSS_TEST_RENDER_CASE", mode)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            let called = dir.path().join("called");
+            assert_eq!(called.exists(), mode != "proxy");
+            if called.exists() {
+                std::fs::remove_file(called).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn public_auto_rendering_uses_only_lsc_and_preserves_explicit_chrome() {
+        let mut cfg = BrowserConfig::default();
+        assert_eq!(
+            automatic_lsc(&cfg, false, |name| Some(name.into())).as_deref(),
+            Some("lsc")
+        );
+        assert!(automatic_lsc(&cfg, true, |_| panic!("private lookup")).is_none());
+        cfg.chrome_bin = Some("pinned".into());
+        assert!(automatic_lsc(&cfg, false, |_| panic!("unexpected lookup")).is_none());
+        assert_eq!(detect_available_browser(&cfg).unwrap().target, "pinned");
+        cfg.auto_detect_local = false;
+        cfg.chrome_bin = None;
+        assert!(automatic_lsc(&cfg, false, |_| panic!("disabled lookup")).is_none());
+        cfg.local_studio_browser_bin = Some("LSC.CMD".into());
+        assert_eq!(
+            detect_available_browser(&cfg).unwrap().kind,
+            "local_studio_computer"
+        );
+        assert!(!is_lsc("local-studio-computer"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lsc_returns_rendered_markup_and_keeps_the_url_out_of_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("lsc");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+test "$1" = repl && test "$2" = --timeout && test "$4" = -e || exit 1
+case "$5" in *unique-marker*) exit 2;; *document.documentElement.outerHTML*) :;; *) exit 3;; esac
+test "$LSS_RENDER_TARGET" = "https://example.org/unique-marker?x='"
+printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let html = fetch_via_local_studio_use(
+            "https://example.org/unique-marker?x='",
+            bin.to_str().unwrap(),
+            15,
+        )
+        .await
+        .unwrap();
+        assert!(html.contains("<h1>Title</h1>") && html.contains("href="));
+    }
 }
