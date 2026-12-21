@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Exercise the local index only against generated exports."""
+
+import json
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+tool = Path(__file__).resolve().with_name("lss-local")
+
+
+def call(*args, fail=False, stdin=""):
+    p = subprocess.run([sys.executable, tool, "--db", db, *args], capture_output=True, input=stdin.encode(), timeout=30)
+    assert len(p.stdout) <= 8192 and b"SENTINEL" not in p.stdout + p.stderr
+    if fail:
+        assert p.returncode and not p.stdout and b"Check export" in p.stderr, p
+        return
+    assert not p.returncode and not p.stderr, p
+    return json.loads(p.stdout)
+
+
+def row(n, text, **extra):
+    return dict({"thread": str(n % 47), "id": str(n), "role": "user", "text": text, "visible": True}, **extra)
+
+
+def node(parent, text="SENTINEL", **extra):
+    msg = dict(id="m", author={"role": "assistant"}, content={"parts": [text], "content_type": "text"},
+               metadata={}, recipient="all")
+    return {"parent": parent, "message": {**msg, **extra}}
+
+
+with tempfile.TemporaryDirectory() as root:
+    folder = Path(root).resolve()
+    db = folder / "private" / "snapshot.db"
+    notes, chats, history = (folder / f for f in ("notes.md", "chats.jsonl", "conversations.json"))
+    notes.write_text("one\nLunar transit 東京\nEND\nBEGIN\n", encoding="utf-8")
+    records = [row(1, "Lunar eclipse password=SENTINEL", thread="token=SENTINEL"),
+               row(2, "SENTINEL", role="system"), row(3, "SENTINEL", visible=False),
+               row(4, "a@example.org 192.0.2.1 555-0100", role="assistant"),
+               row(5, "a.example.org 192-0-2-1 555.0100"), row(6, "a@example.org.net 192.0.2.11 555-0100-4"),
+               row(7, "Lunar launch", id="password=SENTINEL")]
+    chats.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    chain = {"root": node(None, "moon rise"), "side": node("root"), "tool": node("root", recipient="private"),
+             "hidden": node("tool", metadata={"is_visually_hidden_from_conversation": True}),
+             "mixed": node("hidden", content={"content_type": "text", "parts": ["SENTINEL", {}]}),
+             "internal": node("mixed", channel="analysis"), "last": node("internal", "setting sun", channel="final")}
+    export = [{"id": "sky", "current_node": "last", "mapping": chain}]
+    history.write_text(json.dumps(export), encoding="utf-8")
+    assert call("build", notes, chats, history) == {"indexed": 11, "skipped": 7}
+    assert db.stat().st_mode & 0o777 == 0o600 and db.parent.stat().st_mode & 0o777 == 0o700
+    snapshot = db.read_bytes()
+    assert b"SENTINEL" not in snapshot
+    assert len(call("search", "lunar")["hits"]) == 3
+    assert call("search", "東京 lunar")["hits"][0]["line"] == 2
+    assert call("search", "--phrase", "moon rise")["hits"][0]["thread"] == "sky"
+    for query in ["end begin", "rise setting", "eclipse launch", 'lunar" OR "transit']:
+        assert not call("search", "--phrase", query)["hits"]
+    for identifier in ["a@example.org", "192.0.2.1", "555-0100"]:
+        assert [h["message"] for h in call("search", "--literal", "-", stdin=identifier)["hits"]] == ["4"]
+
+    call("search", "--stream", stdin="x" * 481 + "\n", fail=True)
+    assert call("search", "--stream", stdin="東京\n")["hits"][0]["line"] == 2
+    bad = folder / "SENTINEL.jsonl"
+    for line in ["SENTINEL", json.dumps(row(1, "test", id=" ")), json.dumps(row(1, "test", thread="")), json.dumps({**records[0], "channel": "analysis"}), json.dumps(records[0]).replace(
+            '"visible": true', '"visible": false, "visible": true'), json.dumps({"text": "SENTINEL"})]:
+        bad.write_text(line, encoding="utf-8")
+        call("build", notes, bad, fail=True)
+    for parent in ["last", "absent"]:
+        chain["root"]["parent"] = parent
+        history.write_text(json.dumps(export), encoding="utf-8")
+        call("build", notes, history, fail=True)
+    history.write_text('[{"mapping":{"id":1,"id":2}}]', encoding="utf-8")
+    call("build", notes, history, fail=True)
+    for name in [".private.md", "tokens.txt", "auth.txt", "notes.csv"]:
+        invalid = folder / name
+        invalid.write_text("SENTINEL", encoding="utf-8")
+        call("build", notes, invalid, fail=True)
+    linked = folder / "linked.txt"
+    linked.symlink_to(notes)
+    bridge = folder / "bridge"
+    bridge.symlink_to(folder, target_is_directory=True)
+    for path in [linked, bridge / notes.name, folder]:
+        call("build", path, fail=True)
+    with bad.open("wb") as f:
+        f.truncate(64 * 1024 * 1024 + 1)
+    call("build", notes, bad, fail=True)
+    db.chmod(0o644)
+    call("search", "lunar", fail=True)
+    db.chmod(0o600)
+    db.parent.chmod(0o755)
+    call("build", notes, fail=True)
+    db.parent.chmod(0o700)
+    assert db.read_bytes() == snapshot
+    assert call("search", "lunar")["hits"]
+
+    notes = folder / "authors.txt"
+    notes.write_text(("match " + "🌍" * 600 + " x\n") * 20, encoding="utf-8")
+    call("build", notes)
+    assert not call("search", "lunar")["hits"]
+    assert call("search", "match", "--limit", "10")["more"]
+    # Use small limits for exact byte boundaries and combined-budget rollback.
+    build = runpy.run_path(str(tool))["build"]
+    build.__globals__["LIMIT"] = notes.stat().st_size
+    build(db, [notes, notes])
+    snapshot = db.read_bytes()
+    try:
+        build(db, [notes, notes, chats])
+        raise AssertionError("aggregate budget")
+    except ValueError:
+        assert db.read_bytes() == snapshot
+
+    if "--bench" in sys.argv:
+        with chats.open("w", encoding="utf-8") as f:
+            for i in range(10000):
+                print(json.dumps(row(i, f"Please check the draft notes for release {i}. See reference project{i}.")), file=f)
+        start = time.perf_counter()
+        assert call("build", chats)["indexed"] == 10000
+        elapsed = time.perf_counter() - start
+        samples = []
+        for i in range(10):
+            start = time.perf_counter()
+            assert call("search", f"project{i * 997}")["hits"][0]["message"] == str(i * 997)
+            samples.append((time.perf_counter() - start) * 1000)
+        print(f"10,000 messages: build {elapsed:.3f} s, median of 10 separate query processes {statistics.median(samples):.1f} ms")
+        with subprocess.Popen([sys.executable, tool, "--db", db, "search", "--stream"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            warm = []
+            for i in range(101):
+                start = time.perf_counter()
+                proc.stdin.write(f"project{i}\n".encode())
+                proc.stdin.flush()
+                assert json.loads(proc.stdout.readline())["hits"][0]["message"] == str(i)
+                warm.append((time.perf_counter() - start) * 1000)
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+        print(f"100 warm requests, median {statistics.median(warm[1:]):.3f} ms")
+    print("Local export, privacy, rollback and search checks passed.")
