@@ -537,6 +537,10 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
         return true;
     }
     if let Some(style) = val.attr("style") {
+        static COMMENT: OnceLock<Regex> = OnceLock::new();
+        let style = COMMENT
+            .get_or_init(|| Regex::new(r"(?s)/\*.*?(?:\*/|$)").unwrap())
+            .replace_all(style, "");
         let compact: String = style
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -544,11 +548,12 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
             .to_ascii_lowercase();
         if compact.contains("display:none")
             || compact.contains("visibility:hidden")
-            || compact.contains("opacity:0;")
-            || compact.ends_with("opacity:0")
             || compact
                 .split(';')
-                .filter_map(|d| d.strip_prefix("font-size:"))
+                .filter_map(|d| {
+                    d.strip_prefix("font-size:")
+                        .or_else(|| d.strip_prefix("opacity:"))
+                })
                 .any(|size| {
                     static ZERO: OnceLock<Regex> = OnceLock::new();
                     ZERO.get_or_init(|| {
@@ -596,10 +601,19 @@ fn render_element(
     // Do not flatten a block example through an inline container shortcut.
     match tag {
         "tr" | "li" | "blockquote" | "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            if el
-                .descendants()
-                .filter_map(ElementRef::wrap)
-                .any(|e| e.value().name() == "pre") =>
+            if el.descendants().filter_map(ElementRef::wrap).any(|e| {
+                e.value().name() == "pre"
+                    && !is_hidden_element(e)
+                    && !e
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .take_while(|p| *p != el)
+                        .any(|p| {
+                            is_hidden_element(p)
+                                || should_skip_tag(p.value().name())
+                                || is_boilerplate_element(p)
+                        })
+            }) =>
         {
             out.push('\n');
         }
@@ -797,7 +811,7 @@ fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -
                 let text = sanitize_external_text(&prose, left);
                 for line in text.split_inclusive('\n') {
                     if left > 0
-                        && ["```", "~~~"]
+                        && ["```", "~~~", "<"]
                             .iter()
                             .any(|prefix| line.trim_start().starts_with(prefix))
                     {
@@ -824,7 +838,19 @@ fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -
         }
         let code = sanitize_external_text(raw_code, usize::MAX);
         // Choose the shorter safe fence after stripping invisible characters.
-        let longest = |c| code.split(|x| x != c).map(str::len).max().unwrap_or(0);
+        let longest = |c: char| {
+            code.lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim_start_matches(' ');
+                    if line.len() - trimmed.len() > 3 {
+                        return None;
+                    }
+                    let run = trimmed.trim_end_matches([' ', '\t']);
+                    run.chars().all(|x| x == c).then_some(run.len())
+                })
+                .max()
+                .unwrap_or(0)
+        };
         let ticks = longest('`');
         let tildes = longest('~');
         let fence = if ticks <= 2 || ticks <= tildes {
@@ -1012,7 +1038,7 @@ mod tests {
         let md = extract_html(html, "https://example.org", 500).markdown;
         assert_eq!(
             md.trim_end(),
-            "Before here\n\n~~~\ndef f():\n\ttext = '''é  \n\n\n  ```'''\n    return text  \n~~~\n\nAfter"
+            "Before here\n\n```\ndef f():\n\ttext = '''é  \n\n\n  ```'''\n    return text  \n```\n\nAfter"
         );
     }
 
@@ -1065,6 +1091,40 @@ mod tests {
         }
         let md = extract_html("<p>```</p><pre>a</pre><p>~~~</p>", "", 64).markdown;
         assert_eq!(md.trim_end(), "\\```\n\n```\na\n```\n\n\\~~~");
+    }
+
+    #[test]
+    fn hidden_styles_and_literal_tags_do_not_swallow_programs() {
+        let html = r#"<p>&lt;pre&gt;<span style="font-size:0px/* hide */">junk</span></p><pre>def f():
+    <span style="opacity:0!important">bad()</span><span style="font-size:/**/0em">bad()</span><span style="opacity:0.8">return 1</span></pre>"#;
+        let expected = "\\<pre>\n\n```\ndef f():\n    return 1\n```";
+        assert_eq!(extract_html(html, "", expected.len()).markdown, expected);
+        assert_eq!(
+            extract_html(html, "", expected.len() - 1)
+                .markdown
+                .trim_end(),
+            "\\<pre>"
+        );
+        let link = extract_html(
+            r#"<a href="https://example.org/docs">Read docs<pre hidden>junk</pre></a>"#,
+            "",
+            128,
+        );
+        assert_eq!(
+            link.markdown.trim_end(),
+            "[Read docs](https://example.org/docs)"
+        );
+        assert_eq!(
+            extract_html("<pre>x```~~~</pre>", "", 15).markdown,
+            "```\nx```~~~\n```"
+        );
+        assert_eq!(extract_html("<pre>x```~~~</pre>", "", 14).markdown, "");
+        assert_eq!(
+            extract_html("<pre>  ``` \n</pre>", "", 32)
+                .markdown
+                .trim_end(),
+            "~~~\n  ``` \n~~~"
+        );
     }
 
     #[test]
