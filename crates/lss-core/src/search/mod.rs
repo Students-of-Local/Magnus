@@ -49,9 +49,9 @@ pub struct SearchOptions {
     pub private_mode: bool,
     /// Require Tor SOCKS5h routing (implies private_mode).
     pub use_tor: bool,
-    /// Optional domain allowlist (Exa-style `includeDomains`, merged with `site:` operators).
+    /// Optional domain allowlist merged with `site:` operators.
     pub include_domains: Vec<String>,
-    /// Optional domain blocklist (Exa-style `excludeDomains`, merged with `-site:` operators).
+    /// Optional domain blocklist merged with `-site:` operators.
     pub exclude_domains: Vec<String>,
     /// Optional filetype filter (merged with `filetype:` / `ext:` operators).
     pub filetype: Option<String>,
@@ -430,9 +430,7 @@ pub async fn meta_search(
     let mut network = cfg.network.clone();
     let scans = discovery && sources[0] == discovery::scans::SOURCE;
     if scans {
-        network.user_agent =
-            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
-                .into();
+        network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
     }
     if capture.is_some() || scans {
         network.max_redirects = 0;
@@ -442,9 +440,7 @@ pub async fn meta_search(
     if books {
         network.max_redirects = 0;
         network.allow_private_urls = false;
-        network.user_agent =
-            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
-                .into();
+        network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
     }
     let client = build_client_with_privacy(
         &network,
@@ -508,7 +504,7 @@ pub async fn meta_search(
                     let mut net = cfg_clone.network.clone();
                     net.allow_private_urls = false;
                     net.max_redirects = 0;
-                    net.user_agent = "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)".into();
+                    net.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
                     let client = build_client_with_privacy(&net, proxy_clone.as_deref(), priv_flag)?;
                     return primary.search(async |url| {
                         crate::http::fetch_bounded_with_transport(&client, &url, &net, None, via_tor_flag, priv_flag).await
@@ -899,7 +895,7 @@ pub async fn meta_search(
 
     fused.truncate(opts.limit.max(1));
 
-    // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
+    // Optional live BM25 passage highlights on top results (fetched concurrently).
     if opts.with_highlights && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {

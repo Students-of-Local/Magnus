@@ -1,36 +1,39 @@
 <p align="center">
-  <img src="docs/brand/mark.svg" width="84" alt="Local Studio mark: a cobalt disc cut by a cloud with three inner leaves">
+  <img src="docs/brand/magnus.svg" width="224" alt="A fawn mastiff as Sherlock Holmes, holding a brass lens in one paw">
 </p>
 
-<h1 align="center">Local Studio Search (<code>lss</code>)</h1>
+<h1 align="center"><img src="docs/brand/wordmark.svg" width="308" alt="Magnus"></h1>
 
-<p align="center">
-  Single-binary Rust search, crawl, social, archive, media, and multimodal decision engine for Linux, macOS, and Windows, paired with a thin TypeScript MCP server and SDK.
-</p>
+<p align="center">Search the web, research papers, archives, media and your own files from a terminal or an AI agent.</p>
 
-Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
+Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
-It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dependencies (no Docker, Redis, or Python stack) and works out of the box with zero API keys.
+## Choose a starting point
 
-## Why `lss` instead of cloud search stacks
+| What you have | What to run | What you get |
+| --- | --- | --- |
+| A topic | `lss search --sources builtin:frontier "solar eclipse"` | Ranked links from several public sources |
+| A question | `lss answer "How is a leap second announced?"` | Passages with numbered citations |
+| A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
+| A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
 
-| Capability | Exa | Firecrawl | SearXNG | Local Studio Search (`lss`) |
-| --- | --- | --- | --- | --- |
-| Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single native Rust binary (Linux, macOS, Windows) |
-| Search + operators + domain filters | Yes | Limited | Yes | 29 built-in sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
-| Social & forums | Limited | No | Partial | X (official search, separate post lookup), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
-| Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
-| Clean Markdown + `--raw-html` + `/extract` | Basic | Paid/Docker | No | Readability pruning, `--raw-html`, `/llms.txt` + `robots.txt` map, zero-LLM `lss extract` |
-| Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest`, `LightOnOCR-3-4B` / `GLM-OCR` VLM OCR, `tesseract` fallback |
-| Security & privacy | Cloud logged | Cloud logged | Self-hosted | Socket-time SSRF + DNS-rebinding guard, polite per-host rate limiter, `--private`/`--tor`, SIMD AV + prompt-injection scanner |
+For JSON output, try one of these searches without an API key.
+
+```sh
+lss search --sources builtin:frontier --limit 5 --json -- "GitHub astral-sh/uv"
+lss search --sources builtin:docs --json -- "Python asyncio.TaskGroup"
+lss search --sources builtin:news --json -- "human rights"
+```
+
+The Rust CLI runs on Linux, macOS and Windows. Public searches send terms to selected services unless the source filters a public feed locally. Check each result against the original source. Before processing sensitive files, check which local tools and remote services are configured.
 
 ## Connect an agent
 
 Use Rust stable and Node.js 20 or later. From a trusted checkout, build the CLI and the stdio server. The last command prints an MCP entry with the local paths. It leaves the agent’s settings alone.
 
 ```sh
-git clone https://github.com/Students-of-Local/local-studio-search
-cd local-studio-search
+git clone https://github.com/Students-of-Local/magnus
+cd magnus
 cargo build --locked --release --bin lss
 (cd packages/mcp && npm ci && npm run build)
 node packages/mcp/dist/cli.js --compact --print-config
@@ -167,7 +170,7 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss search` fans out concurrently across engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), a polite per-host rate limiter with `Retry-After` backoff (0 ms overhead on the first request to a host), an adaptive circuit breaker, bounded owner-only disk+memory TTL caching (`--no-cache`, `LSS_NO_CACHE=1`, or `lss cache clear`), Reciprocal Rank Fusion plus lexical query-token coverage scoring, query operators (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`), live BM25 passage `--highlights`, and `--hidden-gems`.
 
-`lss answer` runs an Exa `/answer` equivalent locally: parallel search, parallel top-source fetch, corpus-wide Okapi BM25 evidence extraction with `[1]..[N]` exact quotes, and SIMD prompt-injection screening. `lss similar` finds conceptually similar pages while excluding the seed domain by default.
+`lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Check the source before relying on a quote. `lss similar` finds related pages outside the seed domain by default.
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
@@ -205,7 +208,9 @@ lss search "linear algebra" --sources mylib --json
 lss research "LFM3 d1-Omni-2B architecture" --crawl-top 4 --json
 ```
 
-Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `huggingface` / `hf_datasets` (Hugging Face Datasets Hub with license/size/downloads/gated metadata), `hf_models` (Hugging Face Models Hub with pipeline/library/license), `zenodo` (CERN open-science datasets with DOI/SPDX license), `dataverse` (Harvard Dataverse open academic datasets), `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `archive_video` (Internet Archive movies/B-roll), `archive_audio` (Internet Archive audio/speeches), `wikimedia` / `wikimedia_video` / `wikimedia_audio` (Wikimedia Commons CC0/CC-BY/PD media with license + creator metadata), `openverse` / `openverse_audio` (zero-key Creative Commons images & audio), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+The following list covers common sources. Web presets can also contact optional search providers when their keys are configured.
+
+Sources include `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `huggingface` / `hf_datasets` (Hugging Face Datasets Hub with license/size/downloads/gated metadata), `hf_models` (Hugging Face Models Hub with pipeline/library/license), `zenodo` (CERN open-science datasets with DOI/SPDX license), `dataverse` (Harvard Dataverse open academic datasets), `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `archive_video` (Internet Archive movies/B-roll), `archive_audio` (Internet Archive audio/speeches), `wikimedia` / `wikimedia_video` / `wikimedia_audio` (Wikimedia Commons CC0/CC-BY/PD media with license + creator metadata), `openverse` / `openverse_audio` (zero-key Creative Commons images & audio), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
@@ -263,6 +268,10 @@ The [ICC directory](https://www.icccodesolutions.org/text-library/) covers some 
 ### 2. Social and forum search (X, Reddit, Bluesky)
 
 - **X keyword search** uses the [official recent search API](https://docs.x.com/x-api/posts/search-recent-posts) for the past seven days. Run `lss x search "from:NASA moon" --latest --json` or use `x_search` with `{"mode":"search","queryOrTweet":"from:NASA moon","latest":true}`. This requires authorized `X_BEARER_TOKEN` access. Check your [developer terms](https://docs.x.com/developer-terms/agreement) and costs first. No mirror or web search receives the query on empty results, missing access, limits or errors. Legacy mirror settings are ignored. Library callers supplying a custom HTTP client must disable redirects.
+
+  Only after a user offers authorized access and opts in, a trusted Unix host can pipe one token directly from its secret manager to `lss x search "public topic" --token-stdin --require-proxy --json`. Never request or put a key in chat, agent arguments, shell history, logs or files. Agents must not sign in automatically, trigger paid requests or bypass access controls. Official API usage can incur costs. A missing key is a stop, not an invitation to solicit one. Supply 1 to 4096 visible ASCII bytes, optionally ending in LF or CRLF, then close the pipe. Invalid input fails even if another token was configured. LSS keeps the override in process memory for this command. It does not save the token. There is no pipe support on Windows.
+
+  `--require-proxy` refuses a direct route. Set a trusted static proxy or combine with `--private` or `--tor` for the existing private routing policy. These protected searches exclude cached public proxies. A proxy can observe destination and timing. X still receives the query and authorization. Respect blocks, rate limits and terms.
 - **Choose sources deliberately.** The `x` and `twitter` sources use the same API. Multi-source searches send terms to each selected provider independently. Search highlights, answers and research skip automatic HTTP reads of X, Twitter and Goodreads pages. Explicit URL reads and browser sessions are separate.
 - **Individual X posts** use separate commands (`lss x post`, `thread`, `article`) that can contact third-party embed providers and Wayback. These are not keyword search fallbacks.
 - **Search one community** with `lss search "borrow checker" --sources reddit:rust --json`. Use `*` as the quoted query to browse recent posts. The explicit source sends only the community name to [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift/blob/master/api/README.md), samples up to 100 public posts and ranks titles and bodies locally. Use it alone. No automatic pivots or model reranking run. Research and highlights can open the resulting links. Check the original and date before citing. Empty results apply only to this sample.
@@ -289,7 +298,7 @@ lss search "open weights" --sources bluesky --json
 
 `lss scrape`, `lss extract`, `lss crawl`, `lss map`, `lss ingest`, and `lss ocr` convert HTML (Readability prose-density scoring, boilerplate pruning, Markdown tables, optional `--raw-html`), PDFs, standalone document images (PNG/JPG/WEBP), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and raw text into clean Markdown, structured JSON (`lss extract`), and BM25 query-ranked agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
 
-- **SOTA VLM OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
+- **Document OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
 - **Browser rendering and archive recovery.** When public pages need JavaScript, automatic discovery tries `lsc` before headless Chromium. Search reads the rendered HTML in a temporary session, including headings and links. Explicit Browserless, CLI and Chromium settings take priority. Private mode skips local CLI rendering. Use the Ardia CLI separately for signed-in tabs. A configured HTTP renderer and Wayback recovery remain available. Pass `--no-archive` to disable archive lookup. Challenge pages return `challenge_blocked`.
 
@@ -387,6 +396,9 @@ Check `d1_probability` and `warnings`. Times locate samples and can miss the res
 `python3 scripts/check-omni.py` uses a loopback test double after `./check.sh`.
 
 ### 5. Media, archives, privacy-first downloads, and SIMD threat scanner
+
+- **Live Twitch channels** with `lss media live "Chess" --twitch-stdin --limit 5 --json`. Only use this when the caller explicitly authorizes a direct Twitch request. Connect a trusted credential provider to stdin through a pipe. It must write the Twitch client ID and matching app or user access token on separate lines, then close the pipe. Never put them in chat, arguments or files. This command accepts 12 to 256 ASCII letters or digits per line. It ignores ambient credentials and rejects private and Tor mode.
+  The [official Twitch search endpoint](https://dev.twitch.tv/docs/api/reference/search) matches channel names and categories. Read the fenced JSON in `report`. Check `observed_at`, `started_at` and `skipped`. One page contains up to 20 results. A true `more` means Twitch has another page. Streams can end immediately. Ordinary Twitch links and recordings do not establish live status.
 
 - **YouTube metadata** with `lss search "backpropagation | creator=Andrej Karpathy | min=3600" --sources youtube --limit 4 --json`. Use `builtin:youtube` if a custom source owns the short name. The local yt-dlp process searches up to 30 public candidates without downloading videos. At least one topic term must match the title or description. It ignores user configuration and plugins. This source rejects private, proxy and Tor modes. Research skips automatic follow-up searches.
   - Put optional filters after the topic, separated by pipes. Creator matches the whole display name ignoring case. Display names can repeat. Use `channel=UC…` for an exact 24-character channel ID. Min and max mean inclusive seconds. Missing required metadata excludes a candidate. Creator and channel searches also require a whole topic word in the title or description. Common filler words alone do not qualify when more specific terms are present. An empty list applies only to this sample. Check descriptions against the original video or timestamped transcript.
