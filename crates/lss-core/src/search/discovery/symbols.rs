@@ -73,7 +73,20 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     let mut parts = line.splitn(5, ' ');
     let name = parts.next()?;
     let kind = parts.next()?.strip_prefix("py:")?;
-    if kind == "module" || kind.is_empty() || !identifier(name) {
+    if !matches!(
+        kind,
+        "function"
+            | "data"
+            | "class"
+            | "exception"
+            | "method"
+            | "classmethod"
+            | "staticmethod"
+            | "attribute"
+            | "property"
+            | "type"
+    ) || !identifier(name)
+    {
         return None;
     }
     parts.next()?.parse::<i32>().ok()?;
@@ -98,12 +111,29 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 pub(super) fn parse(query: &str, bytes: &[u8], limit: usize) -> Option<Vec<SearchHit>> {
     let (project, root) = project(query)?;
     let (version, text) = inventory(project, bytes)?;
-    let terms: Vec<_> = query.split_whitespace().skip(1).collect();
-    let explicit = terms[0].contains('.');
+    // Each prefix is a complete candidate, including a dotted scope
+    // followed by a spaced method name. Stop at the first prose delimiter.
+    let mut prefixes = Vec::new();
+    let mut key = String::new();
+    for word in query
+        .split_whitespace()
+        .skip(1)
+        .take_while(|w| identifier(w))
+    {
+        if !key.is_empty() {
+            key.push('.');
+        }
+        key.push_str(word);
+        if key.len() > 240 {
+            break;
+        }
+        prefixes.push(key.clone());
+    }
+    let explicit = prefixes.first()?.contains('.');
     let mut candidates = Vec::new();
     let mut valid = false;
     for (i, line) in text.lines().enumerate() {
-        if i >= 50_000 || line.len() > 2048 {
+        if i >= 50_000 || line.len() > 2048 || line.split_whitespace().take(5).count() < 5 {
             return None;
         }
         let Some((name, page)) = entry(line) else {
@@ -114,34 +144,23 @@ pub(super) fn parse(query: &str, bytes: &[u8], limit: usize) -> Option<Vec<Searc
             .split_once('.')
             .filter(|(p, _)| p.eq_ignore_ascii_case(project))
             .map_or(name, |(_, s)| s);
-        let leaf = name.rsplit('.').next()?;
-        // A qualified identifier is a constraint. In a spaced name, the
-        // leading scope must match and earlier symbols beat context words.
-        let (matched, exact) = if explicit {
-            if ![name, relative]
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(terms[0]))
-            {
-                continue;
-            }
-            (1, terms[0] == name || terms[0] == relative)
-        } else {
-            let Some(position) = terms.iter().position(|t| t.eq_ignore_ascii_case(leaf)) else {
-                continue;
-            };
-            let mut parts = relative.rsplit('.');
-            let mut matched = 1;
-            parts.next();
-            for (term, part) in terms[..position].iter().rev().zip(parts) {
-                if !term.eq_ignore_ascii_case(part) {
-                    break;
+        let Some((matched, exact)) = prefixes.iter().enumerate().rev().find_map(|(i, term)| {
+            for candidate in [name, relative] {
+                if candidate.eq_ignore_ascii_case(term) {
+                    return Some((i, candidate == term));
                 }
-                matched += 1;
             }
-            if matched != position + 1 {
-                continue;
+            if !explicit
+                && let Some(start) = relative.len().checked_sub(term.len())
+                && relative[..start].ends_with('.')
+                && relative[start..].eq_ignore_ascii_case(term)
+            {
+                let tail = &relative[start..];
+                return Some((i, tail == term));
             }
-            (matched, terms[position] == leaf)
+            None
+        }) else {
+            continue;
         };
         candidates.push((
             Reverse(matched),
@@ -256,6 +275,21 @@ mod tests {
             assert!(entry(&format!("x py:class 1 {link} -")).is_none());
         }
         assert!(entry("a py:module 1 lib.html#$ -").is_none());
+    }
+
+    #[test]
+    fn rank_the_longest_complete_qualification_first() {
+        let data = fixture(
+            "datetime.time py:class 1 a.html#$ -\ntime.time py:function 1 b.html#$ -\npathlib.Path py:class 1 c.html#$ -\npathlib.Path.glob py:method 1 d.html#$ -\nx py:unknown 1 e.html#$ -\n",
+        );
+        for (query, expected) in [
+            ("Python time time", "time.time"),
+            ("Python pathlib.Path glob patterns", "pathlib.Path.glob"),
+        ] {
+            assert_eq!(parse(query, &data, 1).unwrap()[0].title, expected);
+        }
+        assert!(parse("Python x", &data, 1).unwrap().is_empty());
+        assert!(parse("Python wait_for", &fixture(&format!("{ROW}broken")), 1).is_none());
     }
 
     #[test]
