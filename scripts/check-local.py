@@ -40,17 +40,18 @@ with tempfile.TemporaryDirectory() as root:
     notes.write_text("one\nLunar transit 東京\nEND\nBEGIN\n", encoding="utf-8")
     records = [row(1, "Lunar eclipse password=SENTINEL", thread="token=SENTINEL"),
                row(2, "SENTINEL", role="system"), row(3, "SENTINEL", visible=False),
-               row(4, "a@example.org 192.0.2.1 555-0100", role="assistant"),
-               row(5, "a.example.org 192-0-2-1 555.0100"), row(6, "a@example.org.net 192.0.2.11 555-0100-4"),
+               row(4, "a@example.org 192.0.2.1 555-0100 [2001:db8::1]", role="assistant"),
+               row(5, "a.example.org 192-0-2-1 555.0100 2001:db8::1:2 foo%a@example.org +1 555-0100"), row(6, "a@example.org.net 192.0.2.11 555-0100-4"),
                row(7, "Lunar launch", id="password=SENTINEL")]
-    chats.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    records.append(row(8, "co\u0301de\u2028and\u2029t\u0301est"))
+    chats.write_bytes(b"\r\n".join(json.dumps(r, ensure_ascii=False).encode() for r in records) + b"\n")
     chain = {"root": node(None, "moon rise"), "side": node("root"), "tool": node("root", recipient="private"),
              "hidden": node("tool", metadata={"is_visually_hidden_from_conversation": True}),
              "mixed": node("hidden", content={"content_type": "text", "parts": ["SENTINEL", {}]}),
              "internal": node("mixed", channel="analysis"), "last": node("internal", "setting sun", channel="final")}
     export = [{"id": "sky", "current_node": "last", "mapping": chain}]
     history.write_text(json.dumps(export), encoding="utf-8")
-    assert call("build", notes, chats, history) == {"indexed": 11, "skipped": 7}
+    assert call("build", notes, chats, history) == {"indexed": 12, "skipped": 7}
     assert db.stat().st_mode & 0o777 == 0o600 and db.parent.stat().st_mode & 0o777 == 0o700
     snapshot = db.read_bytes()
     assert b"SENTINEL" not in snapshot
@@ -59,26 +60,40 @@ with tempfile.TemporaryDirectory() as root:
     assert call("search", "--phrase", "moon rise")["hits"][0]["thread"] == "sky"
     for query in ["end begin", "rise setting", "eclipse launch", 'lunar" OR "transit']:
         assert not call("search", "--phrase", query)["hits"]
-    for identifier in ["a@example.org", "192.0.2.1", "555-0100"]:
+    for mode in [[], ["--phrase"]]:
+        assert call("search", *mode, "co\u0301de and t\u0301est")["hits"][0]["message"] == "8"
+    for identifier in ["a@example.org", "192.0.2.1", "555-0100", "2001:db8::1"]:
         assert [h["message"] for h in call("search", "--literal", "-", stdin=identifier)["hits"]] == ["4"]
 
     call("search", "--stream", stdin="x" * 481 + "\n", fail=True)
     assert call("search", "--stream", stdin="東京\n")["hits"][0]["line"] == 2
     bad = folder / "SENTINEL.jsonl"
-    for line in ["SENTINEL", json.dumps(row(1, "test", id=" ")), json.dumps(row(1, "test", thread="")), json.dumps({**records[0], "channel": "analysis"}), json.dumps(records[0]).replace(
+    for line in [json.dumps(records[0]) + "\n\n" + json.dumps(records[1]),
+                 json.dumps({k: v for k, v in records[0].items() if k != "visible"}), "SENTINEL", json.dumps(row(1, "test", id=" ")), json.dumps(row(1, "test", thread="")), json.dumps({**records[0], "channel": "analysis"}), json.dumps(records[0]).replace(
             '"visible": true', '"visible": false, "visible": true'), json.dumps({"text": "SENTINEL"})]:
         bad.write_text(line, encoding="utf-8")
         call("build", notes, bad, fail=True)
+    for content in [{"content_type": "text"}, {"content_type": "text", "parts": "SENTINEL"}]:
+        chain["last"] = node("internal", content=content)
+        history.write_text(json.dumps(export), encoding="utf-8")
+        call("build", notes, history, fail=True)
+        assert db.read_bytes() == snapshot
+    chain["last"] = node("internal", "setting sun")
+    history.write_text(json.dumps(export).replace('"id": "sky"', '"id": "x", "id": "sky"'), encoding="utf-8")
+    call("build", notes, history, fail=True)
     for parent in ["last", "absent"]:
         chain["root"]["parent"] = parent
         history.write_text(json.dumps(export), encoding="utf-8")
         call("build", notes, history, fail=True)
-    history.write_text('[{"mapping":{"id":1,"id":2}}]', encoding="utf-8")
-    call("build", notes, history, fail=True)
-    for name in [".private.md", "tokens.txt", "auth.txt", "notes.csv"]:
+    for name in [".private.md", "tokens.txt", "auth.txt", "notes.csv", "api_keys.txt", "apikey.txt", "API-Key.md"]:
         invalid = folder / name
         invalid.write_text("SENTINEL", encoding="utf-8")
         call("build", notes, invalid, fail=True)
+    real_db = db
+    db = folder / "SENTINEL.db"
+    db.symlink_to(db)
+    call("search", "test", fail=True)
+    db = real_db
     linked = folder / "linked.txt"
     linked.symlink_to(notes)
     bridge = folder / "bridge"

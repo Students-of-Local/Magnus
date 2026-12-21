@@ -3,7 +3,10 @@
 
 import argparse
 from contextlib import closing
+import io
+import ipaddress
 import json
+import unicodedata
 import os
 from pathlib import Path
 import re
@@ -25,7 +28,7 @@ def unpack(raw):
 
 def messages(path, text):
     if path.suffix == ".jsonl":
-        for line in text.splitlines():
+        for line in io.StringIO(text, newline='\n'):
             row = unpack(line)
             require(type(row) is dict and row.keys() == {"thread", "id", "role", "text", "visible"})
             require(type(row["visible"]) is bool and all(isinstance(row[k], str) for k in ("thread", "id", "role", "text")))
@@ -51,16 +54,17 @@ def messages(path, text):
                     continue
                 meta = msg.get("metadata")
                 body = msg["content"]
-                parts = body.get("parts")
                 if (msg["author"]["role"] in ("user", "assistant")
                         and msg.get("recipient") == "all" and msg.get("channel") in (None, "final")
                         and isinstance(meta, dict)
                         and not any("hidden" in k and v is not False for k, v in meta.items())
-                        and body["content_type"] == "text" and isinstance(parts, list)
-                        and all(isinstance(part, str) for part in parts)):
-                    yield thread["id"], msg["id"], " ".join(parts)
-                else:
-                    yield None
+                        and body["content_type"] == "text"):
+                    parts = body["parts"]
+                    require(isinstance(parts, list))
+                    if all(isinstance(part, str) for part in parts):
+                        yield thread["id"], msg["id"], " ".join(parts)
+                        continue
+                yield None
             for _ in range(len(nodes) - len(seen)):
                 yield None
     else:
@@ -72,7 +76,7 @@ def read_export(path, remaining):
     require(path.suffix in (".md", ".txt", ".jsonl") or path.name == "conversations.json")
     parts = path.absolute().parts
     require(not any(p.startswith(".") for p in parts[1:]))
-    require(not re.search(r"(?i)(credentials?|passwords?|secrets?|cookies?|(?:^|[._-])auth(?:$|[._-])|tokens?|id_rsa|id_ed25519)", path.stem))
+    require(not re.search(r"(?i)(api[ ._-]*keys?|credentials?|passwords?|secrets?|cookies?|(?:^|[._-])auth(?:$|[._-])|tokens?|id_rsa|id_ed25519)", path.stem))
     # Walk the supplied path without following even intermediate links.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     directory = os.open(parts[0], flags)
@@ -135,14 +139,35 @@ def build(path, files):
     return {"indexed": count, "skipped": skipped}
 
 
+def boundary(text):
+    left, right = r"(?<![\w@.+-])", r"(?![\w@+-]|\.\w)"
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        if "@" in text:
+            left = r"(?<![\w@.!#$%&'*+/=?^~`{|}-])"
+        elif re.fullmatch(r"[+()0-9. -]+", text):
+            left += r"(?<!\+\d )(?<!\d{3} )(?<!\) )"
+            right += r"(?! \d{3})"
+    else:
+        left += r"(?<!:)"
+        if address.version == 6:
+            right += r"(?![:%])"
+    return re.compile(left + re.escape(text) + right)
+
+
 def search(db, args, text):
     require(len(text) <= 480 and 1 <= args.limit <= 10)
-    text = " ".join(text.split())
-    words = re.findall(r"[^\W_]+", text)
+    text = unicodedata.normalize("NFC", " ".join(text.split()))
+    # Let the index tokenizer split and normalize terms, including combining marks.
+    # The connection forces all temporary tables into memory.
+    db.execute("DELETE FROM temp.query_terms")
+    db.execute("INSERT INTO temp.query_terms VALUES(?)", (text,))
+    words = [r[0] for r in db.execute("SELECT term FROM temp.tokens ORDER BY offset LIMIT 33")]
     require(1 <= len(words) <= 32)
     quoted = ['"' + word + '"' for word in words]
     query = " AND ".join(quoted) if not (args.phrase or args.literal) else '"' + " ".join(words) + '"'
-    literal = re.compile(r"(?<![\w@.+-])" + re.escape(text) + r"(?![\w@+-]|\.\w)") if args.literal else None
+    literal = boundary(text) if args.literal else None
     result = {"safety_notice": evidence["NOTICE"], "hits": [], "more": False}
     sql = """SELECT file,thread,locator,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
              FROM docs WHERE docs MATCH ? ORDER BY rank"""
@@ -199,6 +224,8 @@ def main():
         sys.stdout.buffer.write(encode(build(path, args.files)))
         return
     with connect(path) as db:
+        db.execute("CREATE VIRTUAL TABLE temp.query_terms USING fts5(text)")
+        db.execute("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(query_terms,instance)")
         if args.stream:
             while line := sys.stdin.buffer.readline(1922):
                 require(line.endswith(b"\n"))
@@ -212,5 +239,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, AttributeError, TypeError, KeyError, IndexError, OSError, sqlite3.Error, RecursionError, OverflowError):
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError, OSError, sqlite3.Error, RuntimeError, OverflowError):
         raise SystemExit("Check export format, input limits, private file permissions and SQLite FTS5 support.") from None
