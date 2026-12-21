@@ -63,7 +63,8 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         .collect();
     let dotted: Vec<_> = words
         .iter()
-        .filter(|w| w.contains('.') && symbols::project(&format!("Python {w}")).is_some())
+        .filter(|w| w.contains('.'))
+        .filter_map(|w| symbols::query_name(w))
         .collect();
     let hostname = [
         "dns",
@@ -303,6 +304,21 @@ mod tests {
             ("Hugging Face org/acme-4", "builtin:hf:models", "org/acme-4"),
             ("GitHub github/.github", GITHUB, "github/.github"),
             ("GitHub Python org/lib.py", GITHUB, "org/lib.py"),
+            (
+                "Python asyncio.wait_for() timeout",
+                symbols::SOURCE,
+                "Python asyncio.wait_for",
+            ),
+            (
+                "NumPy numpy.linalg.solve()",
+                symbols::SOURCE,
+                "numpy numpy.linalg.solve",
+            ),
+            (
+                "scipy.signal.zoom_fft()",
+                symbols::SOURCE,
+                "scipy scipy.signal.zoom_fft",
+            ),
             ("Python 3.12 os.remove", symbols::SOURCE, "Python os.remove"),
             ("GitHub repo rust-lang/rust", GITHUB, "rust-lang/rust"),
             (
@@ -334,6 +350,11 @@ mod tests {
             "python things",
             "how to zip a file",
             "two scipy.foo scipy.bar",
+            "Python asyncio.wait_for() os.remove",
+            "Python domain example.org()",
+            "Python os.remove(filename)",
+            "Python os.remove()()",
+            "NumPy scipy.zeros()",
             "org/repo",
             "github ../repo",
             "github a/b/c",
@@ -393,19 +414,22 @@ mod tests {
                 writeln!(z, "os.remove py:function 1 library/other.html#$ -").unwrap();
             }
             z.finish().unwrap();
-            let rows = plan("Python os.remove")
-                .unwrap()
-                .search(async |url| {
-                    Ok(FetchedBody {
-                        bytes,
-                        ..body(url, Value::Null)
+            for query in ["Python os.remove", "Python os.remove()"] {
+                let rows = plan(query)
+                    .unwrap()
+                    .search(async |url| {
+                        assert_eq!(url, "https://docs.python.org/3/objects.inv");
+                        Ok(FetchedBody {
+                            bytes: bytes.clone(),
+                            ..body(url, Value::Null)
+                        })
                     })
-                })
-                .await
-                .unwrap();
-            assert_eq!(rows.len(), usize::from(!ambiguous));
-            if !ambiguous {
-                assert_eq!(rows[0].source, symbols::SOURCE);
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), usize::from(!ambiguous));
+                if !ambiguous {
+                    assert_eq!(rows[0].source, symbols::SOURCE);
+                }
             }
         }
     }
