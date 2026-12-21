@@ -220,7 +220,7 @@ pub fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
 }
 
-/// Query the configured web index with its subscription token.
+/// The web and all presets send terms here when `brave_api_key` or `LSS_BRAVE_API_KEY` is set.
 pub async fn search_brave(
     client: &Client,
     api_key: &str,
@@ -828,7 +828,7 @@ pub async fn search_marginalia(
     Ok(hits)
 }
 
-/// Request web results from the configured neural search service.
+/// The web and all presets send terms here when `exa_api_key` or `LSS_EXA_API_KEY` is set.
 pub async fn search_exa(
     client: &Client,
     api_key: &str,

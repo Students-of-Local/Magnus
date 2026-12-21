@@ -762,6 +762,11 @@ allow_private_urls = false
 default_limit = 10
 # Self-hosted or trusted SearXNG instances (JSON API enabled)
 searxng_urls = []
+# Each configured service below also receives queries for the web and all presets.
+# Prefer the corresponding environment variable to storing a key in this file.
+# brave_api_key = ""  # LSS_BRAVE_API_KEY
+# exa_api_key = ""    # LSS_EXA_API_KEY
+# tavily_api_key = "" # LSS_TAVILY_API_KEY
 
 [liquid]
 # Local llama-server running LiquidAI/d1-Omni-2B-GGUF:Q8_0

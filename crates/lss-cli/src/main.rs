@@ -162,7 +162,7 @@ enum Commands {
         browser: bool,
     },
 
-    /// Read one web page as Markdown with links and structured metadata
+    /// Read one or more web pages as Markdown with links and structured metadata
     Scrape {
         /// One or more URLs (multiple URLs are scraped concurrently over the shared HTTP/2 pool)
         #[arg(required = true)]
