@@ -24,4 +24,9 @@ fi
 echo "==> TypeScript MCP typecheck, build & integration tests"
 (cd packages/mcp && LSS_BIN="$LSS_BIN_PATH" npm run typecheck && LSS_BIN="$LSS_BIN_PATH" npm test)
 
+if [[ "$OSTYPE" == linux* || "$OSTYPE" == darwin* ]]; then
+  echo "==> Offline evidence imports and search"
+  python3 -I scripts/check-evidence.py
+fi
+
 echo "All Local Studio Search checks passed."

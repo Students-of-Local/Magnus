@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Search deliberately saved LSS responses with SQLite FTS5. No network."""
+"""Search saved LSS responses or imported local records with SQLite FTS5. No network."""
 
 import argparse
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -113,7 +115,15 @@ def rows(doc):
         raise ValueError
 
 
-def open_db(path, write):
+def check_id(db, local, initialize=False):
+    expected = 0x4C535332 if local else 0x4C535331
+    if initialize and db.execute("PRAGMA application_id").fetchone() == (0,):
+        require(not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone())
+        db.execute(f"PRAGMA application_id={expected}")
+    require(db.execute("PRAGMA application_id").fetchone() == (expected,))
+
+
+def open_db(path, write, local=False):
     require(sqlite3.sqlite_version_info >= (3, 35, 0))
     if write and not path.exists():
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -123,10 +133,11 @@ def open_db(path, write):
     if os.name == "posix":
         require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
     db = sqlite3.connect(path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True)
-    if info.st_size:
-        require(db.execute("PRAGMA application_id").fetchone() == (0x4C535331,))
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA temp_store=MEMORY")
+    if write:
+        db.execute("BEGIN IMMEDIATE")
+    check_id(db, local, initialize=write and not info.st_size)
     return db
 
 
@@ -140,18 +151,90 @@ def invalid_constant(_):
     raise ValueError
 
 
-def replace(path, label):
+XREF = r"@[A-Za-z0-9_.-]{1,64}@"
+LOCAL = ("notes", "csv", "gedcom")
+PUBLIC = ("youtube", "reddit", "web")
+
+
+def tree(text):
+    lines = iter(text)
+    require(next(lines, "").rstrip("\r\n") == "0 HEAD")
+    seen = set()
+    key, kind, body, level = None, "HEAD", [], 0
+    for line in lines:
+        line = line.rstrip("\r\n")
+        match = re.fullmatch(rf"([0-9]{{1,2}}) (?:({XREF}) )?([A-Z_][A-Z0-9_]*)(?: (.*))?", line)
+        require(match and int(match[1]) <= level + 1)
+        level = int(match[1])
+        if level == 0:
+            if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
+                require(key and body)
+                yield f"{key} {kind}", "\n".join(body), key
+            if line == "0 TRLR":
+                require(next(lines, None) is None)
+                return
+            key, kind, body = match[2], match[3], []
+            require(kind not in {"HEAD", "TRLR"} and key and key not in seen and clean(key) == key)
+            seen.add(key)
+        else:
+            require(not match[2])
+            if kind == "HEAD" and match[3] == "CHAR":
+                require(match[4] == "UTF-8")
+        body.append(clean(line))
+    raise ValueError
+
+
+def local_rows(raw, fmt):
+    require(b"\0" not in raw)
+    text = io.StringIO(raw.decode("utf-8-sig"), newline="")
+    if fmt == "gedcom":
+        yield from tree(text)
+    elif fmt == "notes":
+        for number, line in enumerate(text, 1):
+            if body := clean(line):
+                yield "", body, f"line {number}"
+    else:
+        reader = csv.reader(text, strict=True)
+        names = [clean(name) for name in next(reader, [])]
+        require(1 <= len(names) <= 128 and all(names) and sum(map(len, names)) <= 2048)
+        require(len(set(n.casefold() for n in names)) == len(names))
+        start = reader.line_num + 1
+        for row in reader:
+            require(len(row) == len(names) and any(value.strip() for value in row))
+            fields = [clean(f"{name}: {clean(value)}") for name, value in zip(names, row)]
+            end = reader.line_num
+            yield "", "\n".join(fields), f"line {start}" if start == end else f"lines {start}-{end}"
+            start = end + 1
+
+
+def show(path, batch, key):
+    require(re.fullmatch(XREF, key))
+    with open_db(path, False, True) as db:
+        row = db.execute(
+            "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?", (batch, key)
+        ).fetchone()
+    return dict(safety_notice=NOTICE, batch=batch, locator=key, record=row[0] if row else None)
+
+
+def replace(path, label, fmt=None):
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label))
     require(clean(label) == label)
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     records = []
-    for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
-        require(len(records) < 20000 and (row[2] or row[3]))
-        records.append((*row, label))
-    with open_db(path, True) as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("PRAGMA application_id=0x4C535331")
+    if fmt:
+        total = 0
+        for title, body, locator in local_rows(raw, fmt):
+            size = len(encode(body))
+            total += size
+            require(size <= 12 * 1024 and total <= 16 * 1024 * 1024 and len(records) < 20000)
+            records.append((fmt, None, title, body, locator, label))
+        require(records)
+    else:
+        for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
+            require(len(records) < 20000 and (row[2] or row[3]))
+            records.append((*row, label))
+    with open_db(path, True, bool(fmt)) as db:
         db.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
         )
@@ -167,15 +250,20 @@ def lookup(path, args):
     phrase = '"' + " ".join(terms) + '"'
     query = phrase if args.phrase else " AND ".join(f'"{w}"' for w in terms)
     result = {"safety_notice": NOTICE, "hits": [], "more": False}
-    with open_db(path, False) as db:
+    require(args.local or args.batch is None)
+    require(args.source is None or args.source in (LOCAL if args.local else PUBLIC))
+    with open_db(path, False, args.local) as db:
         sql = """SELECT source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch
-          FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?)
+          FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)
           ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"""
         seen = set()
-        for source, url, title, body, locator, batch in db.execute(sql, (query, args.source, args.source)):
-            if (url, locator) in seen:
+        for source, url, title, body, locator, batch in db.execute(
+            sql, (query, args.source, args.source, args.batch, args.batch)
+        ):
+            identity = (batch if args.local else url, locator)
+            if identity in seen:
                 continue
-            seen.add((url, locator))
+            seen.add(identity)
             hits = result["hits"]
             offset = max(0, body.find(chr(1)) - 120)
             excerpt = body[offset : offset + 550].replace(chr(1), "[").replace(chr(2), "]")
@@ -199,15 +287,31 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     add = actions.add_parser("add", help="replace one named batch with LSS JSON on stdin")
     add.add_argument("batch")
+    load = actions.add_parser("import", help="replace a local batch from one UTF-8 file on stdin")
+    load.add_argument("batch")
+    load.add_argument("--format", choices=LOCAL, required=True)
+    exact = actions.add_parser("show", help="open a GEDCOM record by tree batch and exact ID")
+    exact.add_argument("batch")
+    exact.add_argument("id")
     find = actions.add_parser("search")
+    find.add_argument("--local", action="store_true")
+    find.add_argument("--batch")
     find.add_argument("query")
-    find.add_argument("--source", choices=("youtube", "reddit", "web"))
+    find.add_argument("--source", choices=PUBLIC + LOCAL)
     find.add_argument("--phrase", action="store_true")
     find.add_argument("--limit", type=int, default=4)
     a = parser.parse_args()
     try:
-        result = replace(a.db, a.batch) if a.action == "add" else lookup(a.db, a)
-        sys.stdout.buffer.write(encode(result))
+        if a.action == "search":
+            result = lookup(a.db, a)
+        elif a.action == "show":
+            require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", a.batch) and clean(a.batch) == a.batch)
+            result = show(a.db, a.batch, a.id)
+        else:
+            result = replace(a.db, a.batch, getattr(a, "format", None))
+        output = encode(result)
+        require(len(output) <= MAX_OUTPUT)
+        sys.stdout.buffer.write(output)
     except (
         ValueError,
         AttributeError,
@@ -216,11 +320,12 @@ def main():
         IndexError,
         OSError,
         sqlite3.Error,
+        csv.Error,
         RecursionError,
         OverflowError,
     ):
         raise SystemExit(
-            "Check the LSS response, input limits, private index permissions and SQLite FTS5 support."
+            "Check the LSS response or local format, index type, input limits, private index permissions and SQLite FTS5 support."
         ) from None
 
 
