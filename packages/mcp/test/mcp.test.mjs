@@ -361,6 +361,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x") }] : [],
       }));
     } else if (req.url === "/v1/media/transcript") {
+      if (body.query === "missing") return res.end("{}");
+      if (body.query === "empty") return res.end('{"cues":[]}');
+      if (body.query.startsWith("invalid")) {
+        const [, start_ms, end_ms] = body.query.split(" ").map(Number);
+        return res.end(JSON.stringify({ cues: [{ start_ms, end_ms, text: "bad times" }] }));
+      }
       assert.deepEqual(body, { url: video, lang: "en", query: "ocean spray" });
       res.end(JSON.stringify({ cues: [{ start_ms: 1120, end_ms: 3700, text: "ocean spray" }] }));
     } else {
@@ -411,6 +417,9 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.ok(m.suffix.startsWith(" next"));
     }
     assert.deepEqual((await call("read", { url, find: "past limit" })).matches, []);
+    for (const find of ["missing", "invalid -1000 500", "invalid 10 9", "invalid 1 3600000001", "invalid 1.5 2"])
+      await call("read", { url: video, find, captions: "en" }, true);
+    assert.deepEqual((await call("read", { url: video, find: "empty", captions: "en" })).matches, []);
     const timed = await call("read", { url: video, find: "ocean spray", captions: "en" });
     assert.deepEqual(timed.matches, [{ start_ms: 1120, end_ms: 3700, text: "ocean spray", play: video + "&t=1s" }]);
     await call("read", { url, captions: "en", find: "word" }, true);

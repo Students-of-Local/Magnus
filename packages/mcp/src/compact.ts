@@ -61,7 +61,11 @@ async function captions(client: LssClient, url: string, language: string, find: 
     return failure("Use a canonical YouTube watch URL for captions.");
   try {
     const transcript = await client.mediaTranscript(url, language, find);
-    const cues = transcript.cues ?? [];
+    const cues = transcript.cues;
+    if (!Array.isArray(cues) || cues.some(c => !Number.isSafeInteger(c.start_ms) || c.start_ms < 0
+        || !Number.isSafeInteger(c.end_ms) || c.end_ms <= c.start_ms || c.end_ms > 3_600_000_000
+        || typeof c.text !== "string" || !c.text.trim()))
+      return failure("Invalid caption data. Check the transcript.");
     const matches = [];
     for (const cue of cues.slice(0, 5)) {
       const { start_ms, end_ms, text } = cue;
@@ -96,7 +100,8 @@ export function compactTools(server: McpServer, client: LssClient) {
         }
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
-        for (const h of res.hits.slice(0, 5)) {
+        for (const h of res.hits.slice(0, 12)) {
+          if (hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
           const details = kind ? Object.fromEntries(
             ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id"]
