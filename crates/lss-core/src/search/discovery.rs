@@ -1,6 +1,7 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 pub(super) mod books;
 mod hub;
+pub(super) mod inventory;
 pub(super) mod pinpoint;
 mod records;
 pub(super) mod scans;
@@ -110,7 +111,18 @@ fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String 
     url.into()
 }
 
-pub(super) async fn search(
+#[cfg(test)]
+async fn search(
+    source: &str,
+    query: &str,
+    limit: usize,
+    fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
+) -> Result<Vec<SearchHit>> {
+    search_with_index(None, source, query, limit, fetch).await
+}
+
+pub(super) async fn search_with_index(
+    reuse: Option<usize>,
     source: &str,
     query: &str,
     limit: usize,
@@ -122,13 +134,11 @@ pub(super) async fn search(
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
+    if source == symbols::SOURCE {
+        return inventory::lookup(query, limit, reuse, fetch).await;
+    }
     let url = if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
-    } else if source == symbols::SOURCE {
-        format!(
-            "{}objects.inv",
-            symbols::project(query).ok_or_else(invalid)?.1
-        )
     } else {
         request(source, query, limit, now.date_naive())
     };
@@ -140,9 +150,6 @@ pub(super) async fn search(
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
-    }
-    if source == symbols::SOURCE {
-        return symbols::parse(query, &body.bytes, limit).ok_or_else(invalid);
     }
     let mut hits = if source == scans::SOURCE {
         let malformed = || LssError::Parse {
