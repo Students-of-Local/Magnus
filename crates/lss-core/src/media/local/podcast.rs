@@ -12,31 +12,45 @@ struct Transcript {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Segment {
-    start_time: Option<f64>,
-    end_time: Option<f64>,
+    #[serde(default, deserialize_with = "seconds")]
+    start_time: Option<u128>,
+    #[serde(default, deserialize_with = "seconds")]
+    end_time: Option<u128>,
     speaker: Option<String>,
     body: Option<String>,
 }
 
-fn stamp(seconds: f64) -> Option<u64> {
-    (0.0..=3_600_000.0)
-        .contains(&seconds)
-        .then(|| (seconds * 1000.).round() as u64)
+// Parse decimal seconds before any binary floating-point conversion.
+const SECOND: u128 = 1_000_000_000_000_000_000;
+fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?;
+    Ok(decimal(raw.get()))
+}
+
+fn decimal(raw: &str) -> Option<u128> {
+    let (s, exp) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let power = 18i32
+        .checked_add(exp.parse().ok()?)?
+        .checked_sub(fraction.len() as i32)?;
+    let value = format!("{whole}{fraction}").parse::<u128>().ok()?;
+    let ticks = value.checked_mul(10u128.checked_pow(power.try_into().ok()?)?)?;
+    (ticks <= 3_600_000 * SECOND).then_some(ticks)
+}
+
+fn stamp(ticks: u128) -> u64 {
+    const MS: u128 = SECOND / 1000;
+    ((ticks + MS / 2) / MS) as u64
 }
 
 impl Segment {
-    fn timed(&self) -> Option<(&str, f64, f64)> {
+    fn timed(&self) -> Option<(&str, u128, u128)> {
         let (a, b, text) = (
             self.start_time?,
             self.end_time?,
             self.body.as_deref()?.trim(),
         );
-        (stamp(a)? < stamp(b)?
-            && b - a <= 30.0
-            && text.len() <= 4096
-            && words(text).next().is_some()
-            && sanitize_external_text(text, 1024) == text)
-            .then_some((text, a, b))
+        (a < b && !text.is_empty()).then_some((text, a, b))
     }
 }
 
@@ -59,7 +73,16 @@ fn matches(rows: &[Segment], terms: &[&str], limit: usize) -> Vec<(u64, u64, Str
             matched = 0;
             continue;
         };
-        if previous.is_some_and(|prev| start < prev || start > prev + 1.0) {
+        if stamp(start) >= stamp(end)
+            || end - start > 30 * SECOND
+            || body.len() > 4096
+            || words(body).next().is_none()
+            || sanitize_external_text(body, 1024) != body
+        {
+            matched = 0;
+            continue;
+        }
+        if previous.is_some_and(|prev| start < prev || start > prev + SECOND) {
             matched = 0;
         }
         previous = Some(end);
@@ -87,7 +110,8 @@ fn matches(rows: &[Segment], terms: &[&str], limit: usize) -> Vec<(u64, u64, Str
                 .filter_map(|r| r.speaker.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if end > from + 30. || speakers.next().is_some_and(|s| speakers.any(|t| t != s)) {
+            if end > from + 30 * SECOND || speakers.next().is_some_and(|s| speakers.any(|t| t != s))
+            {
                 continue;
             }
             let text = span
@@ -95,8 +119,8 @@ fn matches(rows: &[Segment], terms: &[&str], limit: usize) -> Vec<(u64, u64, Str
                 .map(|r| r.body.as_deref().unwrap().trim())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let a = stamp(from).unwrap();
-            let b = stamp(end).unwrap();
+            let a = stamp(from);
+            let b = stamp(end);
             if text.chars().count() <= 1024
                 && found.last().is_none_or(|(x, y, _)| (*x, *y) != (a, b))
             {
@@ -162,12 +186,27 @@ mod tests {
 
     #[test]
     fn supplied_boundaries_and_breaks() {
-        let seg = |start, end, text: &str, who: Option<&str>| Segment {
-            start_time: Some(start),
-            end_time: end,
+        let seg = |start: f64, end: Option<f64>, text: &str, who: Option<&str>| Segment {
+            start_time: decimal(&format!("{start}")),
+            end_time: end.and_then(|v: f64| decimal(&v.to_string())),
             speaker: who.map(str::to_owned),
             body: Some(text.into()),
         };
+        for (t, want) in [
+            ("0.500499999999999999", 500),
+            ("0.5005", 501),
+            ("5.005e-1", 501),
+            ("0.500500000000000001", 501),
+        ] {
+            assert_eq!(stamp(decimal(t).unwrap()), want);
+        }
+        for (next, count) in [(1.57, 1), (1.570001, 0)] {
+            let rows = [
+                seg(0., Some(0.57), "blue", None),
+                seg(next, Some(2.), "moon", None),
+            ];
+            assert_eq!(matches(&rows, &["blue", "moon"], 1).len(), count);
+        }
         let repeat = seg(0., Some(1.), "go go go now", None);
         assert_eq!(matches(&[repeat], &["go", "go", "now"], 1).len(), 1);
         let a = || seg(1.1126, Some(2.), "The blue", Some("Ann"));
@@ -210,11 +249,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seek("topic")[0].start_ms, Some(101));
+        assert!(
+            seek("topic")[0]
+                .evidence
+                .starts_with("Supplied segment times")
+        );
+        assert!(seek("supplied").is_empty());
         assert!(seek("other").is_empty());
         let extra = dir.path().join("alias");
         std::fs::hard_link(&sub, &extra).unwrap();
         assert!(seek("topic").is_empty());
         std::fs::remove_file(&extra).unwrap();
+        std::fs::write(
+            &sub,
+            r#"{"version":"1.0.0","segments":[{"startTime":0,"endTime":31,"body":"other"}]}"#,
+        )
+        .unwrap();
+        assert!(seek("other").is_empty());
+        std::fs::write(&sub, r#"{"version":"1.0.0","segments":[{"startTime":0.5005,"endTime":8,"body":"The blue moon rose."}]}"#).unwrap();
+        let sentence = &seek("blue moon")[0];
+        assert_eq!(sentence.start_ms, Some(501));
+        assert_eq!(
+            sentence.evidence,
+            "Supplied segment times (ms) | The blue moon rose."
+        );
         std::fs::write(&sub, "{").unwrap();
         assert_eq!(seek("other").len(), 1);
     }

@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory() as folder:
     transcript.write_text(json.dumps(dict(version="1.0.0", segments=rows)), encoding="utf-8")
     hit, = search(query, [audio], flag=None)["items"]
     assert (hit["source"], hit["start_ms"], hit["end_ms"]) == (str(transcript), 1117, 3029)
+    assert hit["evidence"] == "Supplied segment times (ms) | " + query
     with wave.open(str(audio)) as stream:
         stream.setpos(hit["start_ms"] * 8)
         excerpt = stream.readframes((hit["end_ms"] - hit["start_ms"]) * 8)

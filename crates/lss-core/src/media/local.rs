@@ -252,7 +252,8 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
             && let Some(matches) = podcast::search(&transcript, &terms, limit - timed.len())
         {
             for (a, b, text) in matches {
-                if let Some(item) = hit(&transcript, &text, Some(a), Some(b)) {
+                if let Some(mut item) = hit(&transcript, &text, Some(a), Some(b)) {
+                    item.evidence = format!("Supplied segment times (ms) | {}", item.evidence);
                     timed.push(item);
                     found = true;
                 }
