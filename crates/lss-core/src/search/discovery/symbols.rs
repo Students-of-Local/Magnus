@@ -122,22 +122,30 @@ pub(super) fn parse(query: &str, bytes: &[u8], limit: usize) -> Option<Vec<Searc
     let mut words = query.split_whitespace().skip(1).peekable();
     let explicit = words.peek()?.contains('.');
     for word in words {
-        let Some(name) = query_name(word) else { break };
-        if !key.is_empty() {
-            key.push('.');
-        }
-        key.push_str(name);
-        if key.len() > 240 {
-            if name != word {
-                return Some(Vec::new());
+        if let Some(method) = word.strip_suffix("()") {
+            // A separately qualified call in trailing prose starts a new reference.
+            // Only a single component can complete the preceding spaced name.
+            if !key.is_empty() && method.contains('.') {
+                break;
+            }
+            if !key.is_empty() {
+                key.push('.');
+            }
+            key.push_str(method);
+            prefixes.clear();
+            if identifier(&key) {
+                prefixes.push(key);
             }
             break;
         }
-        if name != word {
-            // The caller specified the complete method. Neither a shorter parent
-            // nor words after the call can stand in for a missing definition.
-            prefixes.clear();
-            prefixes.push(key);
+        if !identifier(word) {
+            break;
+        }
+        if !key.is_empty() {
+            key.push('.');
+        }
+        key.push_str(word);
+        if key.len() > 240 {
             break;
         }
         prefixes.push(key.clone());
@@ -267,6 +275,7 @@ mod tests {
             "Python asyncio.wait_for()",
             "Python asyncio wait_for() timeout",
             "Python asyncio.wait_for() timeout",
+            "Python asyncio.wait_for versus asyncio.timeout()",
         ] {
             let hits = parse(query, &data, 5).unwrap();
             assert_eq!(hits.len(), 1);
@@ -285,6 +294,25 @@ mod tests {
             assert!(project(&format!("Python {bad}")).is_none());
         }
         assert!(entry("asyncio.wait_for() py:function 1 task.html#$ -").is_none());
+    }
+
+    #[test]
+    fn overlong_calls_keep_the_inventory_checks_without_matching_a_parent() {
+        let parent = "pathlib.Path";
+        let suffix = "a".repeat(240 - parent.len() - 1);
+        let rows =
+            format!("{parent} py:class 1 a.html#$ -\n{parent}.{suffix} py:method 1 b.html#$ -\n");
+        let valid = fixture(&rows);
+        let malformed = fixture(&format!("{rows}bad row\n"));
+        for tail in [suffix.clone(), format!("{suffix}a"), "a".repeat(241)] {
+            let query = format!("Python {parent} {tail}()");
+            assert!(parse(&query, &malformed, 5).is_none());
+            let hits = parse(&query, &valid, 5).unwrap();
+            assert_eq!(hits.len(), usize::from(tail == suffix));
+            if tail == suffix {
+                assert_eq!(hits[0].title, format!("{parent}.{suffix}"));
+            }
+        }
     }
 
     #[test]
