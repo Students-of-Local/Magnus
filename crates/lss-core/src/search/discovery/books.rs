@@ -11,23 +11,32 @@ const FIELDS: &str =
 // Serialize this low-volume route. The shared HTTP transport also honors Retry-After.
 static NEXT: Mutex<Option<Instant>> = Mutex::const_new(None);
 
-pub(super) async fn reserve() -> tokio::sync::MutexGuard<'static, Option<Instant>> {
-    let mut next = NEXT.lock().await;
+pub(super) struct Reservation(tokio::sync::MutexGuard<'static, Option<Instant>>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Count from completion, even on an error or cancelled fetch. Transport
+        // backoff and DNS can delay the actual request past its original slot.
+        *self.0 = Some(Instant::now() + Duration::from_secs(1));
+    }
+}
+
+pub(super) async fn reserve() -> Reservation {
+    let next = NEXT.lock().await;
     if let Some(t) = *next {
         tokio::time::sleep_until(t).await;
     }
-    *next = Some(Instant::now() + Duration::from_secs(1));
-    next
+    Reservation(next)
 }
 
 pub(super) fn valid(query: &str) -> bool {
-    query
-        .chars()
-        .all(|c| c.is_alphanumeric() || " .,’'-&".contains(c))
+    static PLAIN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{N}\p{M} .,’'&-]+$").unwrap());
+    PLAIN.is_match(query)
         && !query.contains("&&")
         && !query
             .split_whitespace()
-            .any(|s| matches!(s, "AND" | "OR" | "NOT"))
+            .any(|s| s.starts_with('-') || matches!(s, "AND" | "OR" | "NOT"))
 }
 
 pub(super) fn request(query: &str) -> String {
@@ -144,8 +153,18 @@ mod tests {
         let src = SOURCE.to_owned();
         assert!(plan(&[src.clone(), "web".into()], "Poems").is_err());
         assert!(plan(&[format!("{SOURCE}:other")], "Poems").is_err());
-        for bad in ["title:book", "a OR b", "foo*", "?q=1", "(a|b)"] {
+        for bad in [
+            "Poems -translations",
+            "title:book",
+            "a OR b",
+            "foo*",
+            "?q=1",
+            "(a|b)",
+        ] {
             assert!(plan(std::slice::from_ref(&src), bad).is_err());
+        }
+        for title in ["978-1-56619-909-4", "Sainte-Beuve", "Café", "गोदान"] {
+            assert!(plan(std::slice::from_ref(&src), title).unwrap());
         }
         let q = "Español & English";
         assert!(plan(&[src], q).unwrap());
@@ -153,11 +172,7 @@ mod tests {
             let target = Url::parse(&url).unwrap();
             assert_eq!(target.origin().ascii_serialization(),"https://openlibrary.org");
             assert_eq!(target.path(), "/search.json");
-            let params: Vec<_> = target.query_pairs().collect();
-            assert_eq!(params.len(),3);
-            assert_eq!(params[0].1,q);
-            assert_eq!(params[1].1,FIELDS);
-            assert_eq!(params[2].1,"15");
+            assert!(target.query_pairs().eq([("q".into(),q.into()),("fields".into(),"key,title,author_name,id_goodreads,editions,editions.key,editions.title,editions.id_goodreads".into()),("limit".into(),"15".into())]));
             Ok(FetchedBody{status:200,final_url:url,content_type:"application/json".into(),
                 bytes:json!({"numFound":6, "start":0, "docs":[work("1","8"),work("1","3"),work("2","8"),work("3","../4"),work("4","3"),work("5","7")]}).to_string().into_bytes()})
         }).await.unwrap();
@@ -205,6 +220,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        for n in [15, 16] {
+            let docs = vec![work("1", "1"); n];
+            assert_eq!(
+                parse(&json!({"numFound":n,"start":0,"docs":docs})).is_some(),
+                n == 15
+            );
+        }
         for bad in [
             json!({}),
             json!({"numFound":0,"start":0,"docs":[],"errors":["denied"]}),
@@ -216,13 +238,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_public_book_requests_are_spaced() {
+    async fn a_delayed_dispatch_cannot_consume_the_next_cooldown() {
         let first = reserve().await;
-        let started = Instant::now();
+        // Model a queued request held up by transport backoff past its reservation.
+        tokio::time::sleep(Duration::from_millis(1050)).await;
         let second = tokio::spawn(async {
             let _guard = reserve().await;
             Instant::now()
         });
+        let started = Instant::now();
         drop(first);
         assert!(second.await.unwrap().duration_since(started) >= Duration::from_millis(990));
     }

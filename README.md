@@ -118,7 +118,7 @@ Run `lss search --sources builtin:goodreads --timeout-ms 10000 --json -- "Middle
 
 LSS sends the public title, author or ISBN to [Open Library](https://openlibrary.org/dev/docs/api/search). It checks up to 15 works in catalog order. The first usable edition with its own Goodreads ID gets `scope: edition`. Otherwise `scope: work` means the ID belongs to a related edition and the language or printing can differ. Check the Open Library record in `url` before using `goodreads_url`. Missing IDs can mean no hits. This search never opens Goodreads or collects reviews or ratings.
 
-Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. The local database is unencrypted.
+Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. Search it with `python3 -I scripts/lss-evidence --db shelf.db search --local --batch shelf "Middlemarch"`. The local database is unencrypted.
 
 ## Trace a Hugging Face repository to a paper and back
 
