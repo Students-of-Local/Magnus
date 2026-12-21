@@ -48,7 +48,12 @@ fn preferred_hits(
     limit: usize,
     filters: &super::operators::ParsedQuery,
 ) -> Option<Vec<SearchHit>> {
-    let hits = parse_ddg_html(html, limit);
+    let sample = if filters.has_filters() {
+        limit.saturating_mul(2).clamp(6, 60)
+    } else {
+        limit
+    };
+    let hits = parse_ddg_html(html, sample);
     hits.iter().any(|h| filters.matches_hit(h)).then_some(hits)
 }
 
@@ -425,8 +430,9 @@ fn hn_hits(val: &Value, limit: usize) -> Vec<SearchHit> {
             }
             let snippet = item
                 .get("story_text")
-                .or_else(|| item.get("comment_text"))
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| item.get("comment_text").and_then(Value::as_str))
                 .map(strip_simple_html_tags)
                 .unwrap_or_else(|| {
                     format!(
@@ -1006,6 +1012,11 @@ mod tests {
             crate::search::operators::ParsedQuery::parse("manual site:example.org", &[], &[], None);
         let html = r#"<div class="result"><a class="result__a" href="https://example.com/">Manual</a></div>"#;
         assert_eq!(parse_ddg_html(html, 1).len(), 1);
+        let both = format!("{html}{}", html.replace("example.com", "example.org"));
+        assert_eq!(
+            preferred_hits(&both, 1, &filters).unwrap()[1].url,
+            "https://example.org/"
+        );
         let backup = parse_ddg_html(&html.replace("example.com", "example.org"), 1);
         let hits = prefer_web(async { preferred_hits(html, 1, &filters) }, async {
             Ok(backup)
@@ -1023,7 +1034,7 @@ mod tests {
             &json!({"hits":[
                 {"objectID":"1","title":"Reference","url":"https://example.org/doc"},
                 {"objectID":"2","title":"Ask HN","url":null},
-                {"objectID":"3","title":null,"story_title":"Comment","comment_text":"words"}
+                {"objectID":"3","title":null,"story_title":"Comment","story_text":null,"comment_text":"words"}
             ]}),
             5,
         );

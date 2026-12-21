@@ -133,7 +133,7 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
             // A matching host label is a relevance hint, never proof of ownership.
             let title = hit.title.to_lowercase();
             let named = host.split(['.', '-']).any(|label| {
-                label.len() >= 4 && terms.contains(label) && super::contains_term(&title, label)
+                label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
             });
             Some((count, host, hit, named))
         })
