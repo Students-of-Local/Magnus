@@ -329,11 +329,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       const hit = { title: "東京", url, snippet: markdown, source: "archive" };
       res.end(JSON.stringify({
         diagnostics: [{ source: "ddg", ok: false }, { source: "archive", ok: body.query !== "failed" }],
-        hits: body.query === "topic" ? [{ ...hit, url: url + "x".repeat(9000) }, hit] : [],
+        hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x") }] : [],
       }));
     } else {
       assert.equal(body.fallback_archive, false);
-      res.end(JSON.stringify({ status: 200, final_url: url, markdown: ++reads === 1 ? markdown : "changed" }));
+      assert.equal(body.max_markdown_chars, 32000);
+      const n = Number(new URL(body.url).searchParams.get("size"));
+      const content = n ? "🌍".repeat(n) : ++reads === 1 ? markdown : "changed";
+      res.end(JSON.stringify({ status: 200, final_url: url, markdown: content }));
     }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -357,6 +360,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.deepEqual(leads.failed, ["ddg"]);
     assert.equal(leads.omitted, 1);
     assert.equal(leads.hits[0].url, url);
+    assert.equal(leads.hits[1].url.length, 2048);
     await call("search", { query: "failed" }, true);
     assert.deepEqual((await call("search", { query: "empty" })).hits, []);
     const first = await call("read", { url });
@@ -372,6 +376,18 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(reads, 1);
     await call("read", { url });
     await call("read", { url, cursor: first.next }, true);
+    for (const size of [31999, 32000, 32001]) {
+      const target = url + "?size=" + size;
+      let part = await call("read", { url: target });
+      let text = part.markdown;
+      while (part.next && text.length <= 64000) {
+        part = await call("read", { url: target, cursor: part.next });
+        text += part.markdown;
+      }
+      assert.equal(part.next, null);
+      assert.equal(part.atLimit, size >= 32000);
+      assert.equal(text, "🌍".repeat(Math.min(size, 32000)));
+    }
   } finally {
     await client.close();
     server.close();

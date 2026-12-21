@@ -21,6 +21,8 @@ function failure(error: string) {
 
 const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).slice(0, length).join("");
 
+const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
+
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Find public leads across six indexes. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/) },
@@ -30,6 +32,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
         for (const h of res.hits.slice(0, 5)) {
+          if (!readUrl.safeParse(h.url).success) continue;
           const lead = { title: short(h.title, 120), url: h.url, source: h.source,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
@@ -44,7 +47,7 @@ export function compactTools(server: McpServer, client: LssClient) {
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
   server.tool("read", "Read a public URL. For more, repeat the same URL with next as cursor. One saved page.",
-    { url: z.string().max(2048).url().regex(/^https?:\/\//i), cursor: z.string().max(60).optional() },
+    { url: readUrl, cursor: z.string().max(60).optional() },
     async ({ url, cursor }) => {
       try {
         let start = 0;

@@ -970,6 +970,12 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
+            if !jurisdiction(&hit.source)
+                && !jurisdiction(&existing.source)
+                && existing.snippet.len() < hit.snippet.len()
+            {
+                existing.snippet = hit.snippet.clone();
+            }
             // A repeated listing from one index is not independent evidence.
             if existing.source.split('+').any(|name| name == hit.source) {
                 continue;
@@ -981,9 +987,6 @@ fn add_source_hits(
                 continue;
             }
             existing.score += rrf_delta;
-            if !jurisdiction(&existing.source) && existing.snippet.len() < hit.snippet.len() {
-                existing.snippet = hit.snippet;
-            }
             existing.source.push('+');
             existing.source.push_str(&hit.source);
         } else {
@@ -1062,13 +1065,12 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
 // Match words rather than substrings ("rust" in "trust"). Allow scripts
 // without whitespace to match a term embedded in a longer run.
 fn contains_term(text: &str, term: &str) -> bool {
-    let unsegmented = term
-        .chars()
-        .any(|c| matches!(c, '぀'..='ヿ' | '一'..='鿿' | 'ก'..='๛'));
+    let unsegmented = |c| matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛');
+    let left = term.starts_with(unsegmented);
+    let right = term.ends_with(unsegmented);
     text.match_indices(term).any(|(i, _)| {
-        unsegmented
-            || (!text[..i].ends_with(char::is_alphanumeric)
-                && !text[i + term.len()..].starts_with(char::is_alphanumeric))
+        (left || !text[..i].ends_with(char::is_alphanumeric))
+            && (right || !text[i + term.len()..].starts_with(char::is_alphanumeric))
     })
 }
 
@@ -1313,10 +1315,26 @@ mod tests {
         let a = mk_hit("A", "https://example.org/a", "hn", "web");
         let b = mk_hit("B", "https://example.org/b", "ddg", "web");
         let mut alias = b.clone();
+        alias.snippet = "additional evidence".into();
         alias.url.push_str("?utm_source=dup");
         let hits = fuse_rrf(vec![vec![b, alias], vec![a]], false);
         assert_eq!(hits[0].title, "A");
         assert_eq!(hits[0].score, hits[1].score);
+        assert_eq!(hits[1].snippet, "additional evidence");
+    }
+
+    #[test]
+    fn frontier_matches_joined_museum_name() {
+        let mut partial = mk_hit("Netsuke", "https://a.org", "wikipedia", "web");
+        partial.snippet = "東京".into();
+        let mut hits = vec![
+            partial,
+            mk_hit("東京国立博物館本館", "https://b.org", "openalex", "web"),
+        ];
+        frontier::order("東京 国立博物館", &mut hits);
+        assert_eq!(hits[0].title, "東京国立博物館本館");
+        assert!(!contains_term("trust 東京", "rust 東京"));
+        assert!(!contains_term("東京 artist", "東京 art"));
     }
 
     #[test]
