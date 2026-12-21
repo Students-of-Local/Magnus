@@ -110,6 +110,8 @@ export function compactTools(server: McpServer, client: LssClient) {
         for (const h of res.hits.slice(0, 12)) {
           if (hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
+          if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
+            !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const details = kind ? Object.fromEntries(
             ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id"]
               .flatMap<[string, string | number]>(key => {
@@ -123,8 +125,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const lead = { title: editions || siteLanguage ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
-            ...(siteLanguage && typeof h.meta?.record_url === "string" && /^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url)
-              ? { record: h.meta.record_url, partial: h.meta.partial === true } : {}),
+            ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...details, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);

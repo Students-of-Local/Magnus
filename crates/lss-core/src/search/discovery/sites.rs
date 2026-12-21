@@ -21,7 +21,7 @@ fn titles(query: &str) -> Vec<String> {
     let named = |s: &str| s.starts_with(char::is_uppercase);
     let mut add = |span: &[&str]| {
         let first = span[0];
-        let acronym = first.len() >= 3 && first.bytes().all(|b| b.is_ascii_uppercase());
+        let acronym = first.len() >= 2 && first.bytes().all(|b| b.is_ascii_uppercase());
         if (span.len() == 1 && acronym)
             || (span.len() > 1
                 && named(first)
@@ -39,7 +39,7 @@ fn titles(query: &str) -> Vec<String> {
     if !words.is_empty() {
         add(&words[..1]);
     }
-    for n in (1..words.len().min(7)).rev() {
+    for n in (1..words.len()).rev() {
         add(&words[..n]);
         add(&words[words.len() - n..]);
     }
@@ -82,7 +82,8 @@ fn website(statement: &Value) -> Option<(u8, String)> {
     if !raw.starts_with("https://")
         || raw.starts_with("https:///")
         || raw.len() > 2048
-        || raw.contains(['\\', '@'])
+        || raw.contains('\\')
+        || raw[8..].split('/').next()?.contains('@')
         || raw.contains(char::is_whitespace)
         || clean(raw, 2048) != raw
     {
@@ -126,7 +127,10 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
     }
     let mut rows = vec![];
     for (id, entity) in entities {
-        if entity.get("missing").is_some() {
+        if let Some(marker) = entity.get("missing") {
+            if marker != "" || id.parse::<i64>().ok()? >= 0 {
+                return None;
+            }
             continue;
         }
         let digits = id.strip_prefix('Q')?;
@@ -223,6 +227,28 @@ mod tests {
     fn fixture() -> Value {
         json!({"success":1,"entities":{"Q1":{"id":"Q1","type":"item","sitelinks":{"enwiki":{"site":"enwiki","title":"World Bank"}},
             "claims":{"P856":[claim("https://www.worldbank.org/")]}}}})
+    }
+
+    #[test]
+    fn include_two_letter_acronyms_and_long_institutions() {
+        let names = titles("UN Earth Science Data Archive");
+        assert_eq!(names.len(), 6);
+        assert!(names.contains(&"UN".into()));
+        assert!(titles("EU climate data").contains(&"EU".into()));
+        assert_eq!(titles("A new idea"), ["A new idea"]);
+        let name = "National Museum of African American History and Culture";
+        assert!(titles(&format!("{name} hours")).contains(&name.into()));
+        assert!(website(&claim("https://www.example.org/@museum")).is_some());
+        assert!(website(&claim("https://a@www.example.org/")).is_none());
+        assert!(
+            parse(
+                SOURCE,
+                "en",
+                "UN",
+                &json!({"success":1,"entities":{"Q1":{"missing":false}}})
+            )
+            .is_none()
+        );
     }
 
     #[test]
