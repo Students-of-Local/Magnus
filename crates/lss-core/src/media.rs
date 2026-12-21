@@ -230,14 +230,15 @@ fn matching_captions(
     limit: usize,
 ) -> Vec<TranscriptCue> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let terms: Vec<_> = local::words(&query.to_lowercase())
-        .map(str::to_owned)
-        .collect();
+    let terms = caption_tokens(query);
     let mut hits = Vec::new();
+    let mut unordered = Vec::new();
     let mut recent = Vec::with_capacity(3);
     let mut previous = String::new();
     for block in normalized.split("\n\n") {
-        if block.trim().is_empty() {
+        if block.trim().is_empty()
+            || (block.split_whitespace().next() == Some("NOTE") && !block.contains("-->"))
+        {
             continue;
         }
         let Some((start_ms, end_ms, body)) = local::cue(block) else {
@@ -271,10 +272,14 @@ fn matching_captions(
             end_ms,
             text,
         });
-        if let Some(hit) = match_ending_here(&recent, &terms, max_chars)
+        if let Some((hit, exact)) = match_ending_here(&recent, &terms, max_chars)
             && (!duplicate || hit.start_ms != start_ms)
         {
-            hits.push(hit);
+            if exact {
+                hits.push(hit);
+            } else if unordered.len() < limit {
+                unordered.push(hit);
+            }
             if hits.len() == limit {
                 break;
             }
@@ -283,7 +288,13 @@ fn matching_captions(
             recent.clear();
         }
     }
+    hits.extend(unordered.into_iter().take(limit - hits.len()));
     hits
+}
+
+// Case conversion can expand a letter into multiple code points.
+fn caption_tokens(text: &str) -> Vec<String> {
+    local::words(text).map(str::to_lowercase).collect()
 }
 
 /// Preserve the all-words rule within a cue. Across cues, match only a
@@ -292,13 +303,12 @@ fn match_ending_here(
     cues: &[TranscriptCue],
     terms: &[String],
     max_chars: usize,
-) -> Option<TranscriptCue> {
+) -> Option<(TranscriptCue, bool)> {
     let last = cues.last()?;
-    let lower = last.text.to_lowercase();
-    let words: Vec<_> = local::words(&lower).collect();
-    let single = terms.iter().all(|term| words.contains(&term.as_str()));
+    let words = caption_tokens(&last.text);
+    let single = terms.iter().all(|term| words.contains(term));
     if terms.len() < 2 || (single && words.windows(terms.len()).any(|part| part == terms)) {
-        return single.then(|| last.clone());
+        return single.then(|| (last.clone(), true));
     }
     for n in 2..=cues.len().min(3) {
         let span = &cues[cues.len() - n..];
@@ -318,9 +328,8 @@ fn match_ending_here(
         if text.chars().count() > max_chars {
             break;
         }
-        let folded = text.to_lowercase();
-        let tokens: Vec<_> = local::words(&folded).collect();
-        let left = local::words(&first.text.to_lowercase()).count();
+        let tokens = caption_tokens(&text);
+        let left = local::words(&first.text).count();
         let right = tokens.len().saturating_sub(words.len());
         if tokens
             .windows(terms.len())
@@ -328,14 +337,17 @@ fn match_ending_here(
             .enumerate()
             .any(|(i, part)| i + terms.len() > right && part == terms)
         {
-            return Some(TranscriptCue {
-                start_ms: first.start_ms,
-                end_ms: last.end_ms,
-                text,
-            });
+            return Some((
+                TranscriptCue {
+                    start_ms: first.start_ms,
+                    end_ms: last.end_ms,
+                    text,
+                },
+                true,
+            ));
         }
     }
-    single.then(|| last.clone())
+    single.then(|| (last.clone(), false))
 }
 
 // Detached cues cannot prove adjacency. Only join while parsing the original blocks.
@@ -1231,6 +1243,29 @@ mod tests {
             matching_captions(&city, "İstanbul", 1024, false, 2).len(),
             1
         );
+    }
+
+    #[test]
+    fn exact_spans_precede_unordered_hits_and_ignore_editor_notes() {
+        let raw = "00:00.000 --> 00:01.000\nspray ocean\n\nNOTE editor comment\n\n00:01.000 --> 00:02.000\nspray";
+        let hit = &matching_captions(raw, "ocean spray", 1024, false, 1)[0];
+        assert_eq!((hit.start_ms, hit.end_ms), (0, 2000));
+        let mut long = String::new();
+        for i in 0..MAX_TRANSCRIPT_CUES {
+            long.push_str(&format!("00:00.000 --> 00:01.000\nspray ocean {i}\n\n"));
+        }
+        long.push_str(raw);
+        let result = parse_vtt_cues_matching(&long, Some("ocean spray"));
+        assert_eq!(result.len(), MAX_TRANSCRIPT_CUES);
+        assert_eq!(result[0].end_ms, 2000);
+        let city = "00:00.000 --> 00:01.000\nİstanbul";
+        for (q, count) in [("stanbul", 0), ("İstanbul", 1)] {
+            assert_eq!(parse_vtt_cues_matching(city, Some(q)).len(), count);
+            assert_eq!(
+                filter_transcript_cues(&parse_vtt_cues(city), q).len(),
+                count
+            );
+        }
     }
 
     #[test]

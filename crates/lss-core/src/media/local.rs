@@ -301,6 +301,14 @@ mod tests {
         let hits = find("ocean spray", &[track], 1).unwrap();
         assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(1120), Some(3700)));
         assert_eq!(hits[0].evidence, "ocean spray");
+        let path = dir.path().join("take.wav");
+        fs::write(
+            path.with_extension("srt"),
+            "00:00.000 --> 00:01.000\nspray ocean\n\n00:01.000 --> 00:02.000\nspray",
+        )
+        .unwrap();
+        let hits = find("ocean spray", &[path], 1).unwrap();
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(0), Some(2000)));
     }
 
     #[test]
