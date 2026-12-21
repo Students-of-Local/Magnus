@@ -146,6 +146,74 @@ mod tests {
         json!({"id":id,"private":false,"tags":["license:mit","arxiv:2401.0111","arxiv:2402.0111","arxiv:2403.0111","arxiv:2404.0111","arxiv:2404.0111","arxiv:2401.1234?x"]})
     }
 
+    #[test]
+    fn name_lookup_keeps_the_first_three_distinct_paper_links() {
+        let mut entry = repo("org/name");
+        entry["tags"] = json!([
+            "arxiv:2401.1111",
+            "arxiv:2401.1111",
+            "arxiv:2402.2222",
+            "arxiv:2403.3333",
+            "arxiv:2404.4444"
+        ]);
+        let rows = parse(SRC, "models", "name", &json!([entry])).unwrap();
+        assert_eq!(
+            rows[0].meta["papers"],
+            json!([
+                "https://arxiv.org/abs/2401.1111",
+                "https://arxiv.org/abs/2402.2222",
+                "https://arxiv.org/abs/2403.3333"
+            ])
+        );
+    }
+
+    #[test]
+    fn hub_requests_limit_the_sample_and_ask_for_supported_fields() {
+        for kind in ["models", "datasets", "spaces"] {
+            for query in ["org/name", "arxiv:2401.1111"] {
+                let url = Url::parse(&request(kind, query)).unwrap();
+                let values = |key: &str| {
+                    url.query_pairs()
+                        .filter(|(k, _)| k == key)
+                        .map(|(_, v)| v.into_owned())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(values("limit"), ["30"]);
+                let mut expected = vec!["private", "tags", "createdAt"];
+                if kind != "spaces" {
+                    expected.push("gated");
+                }
+                assert_eq!(values("expand[]"), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_failures_are_not_empty_searches() {
+        use crate::error::LssError;
+        for (status, redirect) in [(0, false), (503, false), (200, true)] {
+            let error = search(SRC, "name", 5, async |url| {
+                if status == 0 {
+                    return Err(LssError::Config("transport detail".into()));
+                }
+                Ok(FetchedBody {
+                    final_url: if redirect {
+                        format!("{url}&changed=1")
+                    } else {
+                        url
+                    },
+                    status,
+                    content_type: "application/json".into(),
+                    bytes: b"[]".to_vec(),
+                })
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(error, LssError::Upstream { provider, message }
+                if provider==SRC && !message.contains("transport detail")));
+        }
+    }
+
     #[tokio::test]
     async fn paper_filter_is_checked_before_truncation_for_all_routes() {
         for (kind, path) in [
