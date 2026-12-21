@@ -723,14 +723,57 @@ fn research_summary(c: &lss_core::types::ResearchCoverage) -> String {
     text
 }
 
+fn research_body(dossier: &lss_core::types::ResearchDossier) -> String {
+    let mut body = format!(
+        "# Research Dossier: {}\n\n## Ranked Sources ({})\n",
+        dossier.query,
+        dossier.hits.len()
+    );
+    for (i, h) in dossier.hits.iter().enumerate() {
+        body.push_str(&format!(
+            "{}. [{}]({}) ({})\n   {}\n",
+            i + 1,
+            h.title,
+            h.url,
+            h.source,
+            h.snippet
+        ));
+    }
+    if let Some(coverage) = &dossier.coverage {
+        body.push_str(&research_summary(coverage));
+    }
+    body.push_str(&format!(
+        "\n## Crawled Pages ({})\n",
+        dossier.crawled_pages.len()
+    ));
+    for p in &dossier.crawled_pages {
+        body.push_str(&format!(
+            "\n### {} ({})\n{}\n",
+            p.title,
+            p.final_url,
+            p.markdown.chars().take(2500).collect::<String>()
+        ));
+    }
+    body
+}
+
 #[test]
-fn research_summary_reports_missing_evidence() {
-    let coverage = serde_json::from_value(json!({"pivots_attempted":3,"pivots_failed":1,
-      "crawls":[{"rank":1,"outcome":"failed"},{"rank":2,"page":1,"outcome":"extracted"}]}))
+fn plain_research_reports_missing_evidence() {
+    let dossier = serde_json::from_value(json!({
+        "safety_notice":"","query":"topic","elapsed_ms":0,"hits":[],"reranked_with_liquid":false,
+        "sources_queried":[],"crawled_pages":[],"diagnostics":[],
+        "coverage":{"pivots_attempted":3,"pivots_failed":1,"crawls":[
+            {"rank":1,"outcome":"failed"},{"rank":2,"page":1,"outcome":"extracted"},
+            {"rank":3,"page":2,"outcome":"empty"},{"rank":4,"page":3,"outcome":"http_error"}
+        ]}
+    }))
     .unwrap();
-    let summary = research_summary(&coverage);
+    let summary = research_body(&dossier);
     assert!(summary.contains("failed 1/3") && summary.contains("Hit 1 -> fetch failed"));
     assert!(summary.contains("Hit 2 -> page 1, text extracted"));
+    assert!(summary.contains("Hit 3 -> page 2, no text"));
+    assert!(summary.contains("Hit 4 -> page 3, non-2xx response"));
+    assert!(summary.contains("## Crawled Pages") && !summary.contains("Primary Extracts"));
 }
 
 fn main() {
@@ -989,36 +1032,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
             } else {
-                let mut body = format!(
-                    "# Research Dossier: {}\n\n## Ranked Sources ({})\n",
-                    dossier.query,
-                    dossier.hits.len()
-                );
-                for (i, h) in dossier.hits.iter().enumerate() {
-                    body.push_str(&format!(
-                        "{}. [{}]({}) ({})\n   {}\n",
-                        i + 1,
-                        h.title,
-                        h.url,
-                        h.source,
-                        h.snippet
-                    ));
-                }
-                if let Some(coverage) = &dossier.coverage {
-                    body.push_str(&research_summary(coverage));
-                }
-                body.push_str(&format!(
-                    "\n## Crawled Pages ({})\n",
-                    dossier.crawled_pages.len()
-                ));
-                for p in &dossier.crawled_pages {
-                    body.push_str(&format!(
-                        "\n### {} ({})\n{}\n",
-                        p.title,
-                        p.final_url,
-                        p.markdown.chars().take(2500).collect::<String>()
-                    ));
-                }
+                let body = research_body(&dossier);
                 println!(
                     "Research complete in {}ms (Liquid d1: {})\n\n{}",
                     dossier.elapsed_ms,

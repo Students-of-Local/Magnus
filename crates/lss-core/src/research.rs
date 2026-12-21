@@ -369,6 +369,10 @@ fn coverage_preserves_ranks_and_distinguishes_fetch_and_provider_failures() {
             (3, page(200, "   ")),
             (1, page(404, "error")),
             (5, page(503, "")),
+            (6, page(199, "early")),
+            (7, page(201, "created")),
+            (8, page(299, "success")),
+            (9, page(300, "choices")),
         ],
         &mut coverage,
     );
@@ -380,7 +384,9 @@ fn coverage_preserves_ranks_and_distinguishes_fetch_and_provider_failures() {
         json!({"pivots_attempted":2,"pivots_failed":1,"crawls":[
             {"rank":1,"page":1,"outcome":"http_error"},{"rank":2,"outcome":"failed"},
             {"rank":3,"page":2,"outcome":"empty"},{"rank":4,"page":3,"outcome":"extracted"},
-            {"rank":5,"page":4,"outcome":"http_error"}
+            {"rank":5,"page":4,"outcome":"http_error"},
+            {"rank":6,"page":5,"outcome":"http_error"},{"rank":7,"page":6,"outcome":"extracted"},
+            {"rank":8,"page":7,"outcome":"extracted"},{"rank":9,"page":8,"outcome":"http_error"}
         ]})
     );
     assert!(!data.to_string().contains("private detail"));
