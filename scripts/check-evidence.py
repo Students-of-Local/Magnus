@@ -238,6 +238,30 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.cli("add", "a", doc=clip)
         self.assertTrue(self.cli("search", "hammer", "--l", "1")["hits"])
 
+    def test_csv_private_column_with_punctuation(self):
+        for header in ["Password", "Password:", "API_KEY =", "Authorization:", "access_token"]:
+            self.load("csv", f"Name,{header}\nAda,secretvalue\n".encode())
+            self.assertTrue(self.cli("search", "--local", "Ada")["hits"])
+            self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
+            self.assertNotIn(b"secretvalue", self.db.read_bytes())
+
+    def test_gedcom_redacts_continued_values_as_one_field(self):
+        for value in [b"password:\n1 CONT secretvalue", b"pass\n1 CONC word: secretvalue",
+                      b"token=abc\n1 CONC secretvalue", b"bearer\n1 CONT secretvalue"]:
+            self.load("gedcom", b"0 HEAD\n0 @N1@ NOTE " + value + b"\n1 SOUR @S1@\n0 TRLR")
+            record = self.cli("show", "tree", "@N1@")["record"]
+            self.assertIn("1 SOUR @S1@", record)
+            self.assertNotIn("secretvalue", record)
+            self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
+            self.assertNotIn(b"secretvalue", self.db.read_bytes())
+
+    def test_nested_header_and_trailer_abort_replacement(self):
+        tree = b"0 HEAD\n0 @I1@ INDI\n1 NAME Ada\n0 TRLR"
+        self.load("gedcom", tree)
+        for bad in [b"1 HEAD", b"1 TRLR", b"1 TRLR abc", b"1 HEAD\n2 VERS 7.0"]:
+            self.load("gedcom", tree.replace(b"1 NAME Ada", bad), ok=False)
+            self.assertIn("NAME Ada", self.cli("show", "tree", "@I1@")["record"])
+
     def test_ranking(self):
         self.cli(
             "add",

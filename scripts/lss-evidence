@@ -170,6 +170,30 @@ def safe_id(key):
     return bool(re.fullmatch(XREF, key)) and clean(key.replace(".", "_")) == key.replace(".", "_")
 
 
+def tree_body(parts):
+    # CONT and CONC can split a field label or its value. Redact the
+    # entire logical field if joining the pieces reveals a credential.
+    lines = []
+    start = 0
+    while start < len(parts):
+        end = start + 1
+        while end < len(parts) and parts[end][2] in ("CONT", "CONC"):
+            end += 1
+        group = parts[start:end]
+        hide = False
+        if len(group) > 1:
+            joined = "".join(("\n" if tag == "CONT" else "") + text for _, _, tag, text in group)
+            hide = "[redacted]" in clean(joined)
+        for level, key, tag, value in group:
+            if hide:
+                value = "[redacted]"
+            elif value and not safe_id(value):
+                value = clean(value)
+            lines.append(" ".join(p for p in (level, key, tag, value) if p))
+        start = end
+    return "\n".join(lines)
+
+
 def tree(text):
     lines = iter(text)
     require(next(lines, "").rstrip("\r\n") == "0 HEAD")
@@ -183,7 +207,7 @@ def tree(text):
         if level == 0:
             if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
                 require(key and body)
-                yield f"{key} {kind}", "\n".join(body), key
+                yield f"{key} {kind}", tree_body(body), key
             if line == "0 TRLR":
                 require(next(lines, None) is None)
                 return
@@ -191,14 +215,10 @@ def tree(text):
             require(kind not in {"HEAD", "TRLR"} and key and key not in seen and safe_id(key))
             seen.add(key)
         else:
-            require(not match[2])
+            require(not match[2] and match[3] not in {"HEAD", "TRLR"})
             if kind == "HEAD" and match[3] == "CHAR":
                 require(match[4] == "UTF-8")
-        # Keep definitions and exact pointer values separate from prose.
-        value = match[4] or ""
-        if value and not safe_id(value):
-            value = clean(value)
-        body.append(" ".join(part for part in (match[1], match[2], match[3], value) if part))
+        body.append((match[1], match[2], match[3], match[4] or ""))
     raise ValueError
 
 
@@ -237,13 +257,19 @@ def local_rows(raw, fmt):
                 yield "", body, f"line {number}"
     else:
         reader = csv.reader(csv_lines(text), strict=True)
-        names = [clean(name) for name in next(reader, [])]
+        headers = [printable(name).strip() for name in next(reader, [])]
+        # Classify before sanitizing. "Password:" can itself be redacted,
+        # losing the context needed to protect the rest of the column.
+        private = ["[redacted]" in redact_fields(name.rstrip(" :=.") + ": value")
+                   for name in headers]
+        names = [clean(name) for name in headers]
         require(1 <= len(names) <= 128 and all(names) and sum(map(len, names)) <= 2048)
         require(len(set(n.casefold() for n in names)) == len(names))
         start = reader.line_num + 1
         for row in reader:
             require(len(row) == len(names) and any(value.strip() for value in row))
-            fields = [clean(f"{name}: {clean(value)}") for name, value in zip(names, row)]
+            fields = ["[redacted]" if hidden else f"{name}: {clean(value)}"
+                      for name, value, hidden in zip(names, row, private)]
             end = reader.line_num
             yield "", "\n".join(fields), f"line {start}" if start == end else f"lines {start}-{end}"
             start = end + 1
