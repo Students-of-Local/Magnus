@@ -792,12 +792,23 @@ fn main() {
         .name("lss-main".to_string())
         .stack_size(STACK_BYTES)
         .spawn(|| {
-            let cli = Cli::parse();
+            let cli = match Cli::try_parse() {
+                Ok(cli) => cli,
+                Err(e) if e.use_stderr() && std::env::args_os().skip(1).any(|a| a == "files") => {
+                    return finish(
+                        Err(LssError::Config(
+                            "invalid arguments, see lss files --help".into(),
+                        )),
+                        true,
+                    );
+                }
+                Err(e) => e.exit(),
+            };
             let json_mode = cli.json;
             if let Commands::Files { root, query, limit } = &cli.command {
                 return finish(
                     files::search(root, query, *limit).map(|r| println!("{}", json!(r))),
-                    json_mode,
+                    true,
                 );
             }
             let rt = tokio::runtime::Builder::new_multi_thread()

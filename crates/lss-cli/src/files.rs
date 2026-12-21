@@ -60,6 +60,19 @@ fn directory(meta: &fs::Metadata) -> bool {
     meta.is_dir()
 }
 
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ς', "σ")
+}
+
+// Reject network and device paths before attempting any file operation.
+// Windows accepts both separators and mixtures of them in UNC paths.
+fn network_path(root: &Path) -> bool {
+    matches!(
+        root.as_os_str().as_encoded_bytes(),
+        [b'/' | b'\\', b'/' | b'\\', ..]
+    )
+}
+
 impl Scan {
     fn consider(&mut self, q: &Query, path: &str, name: &str) {
         self.scanned += 1;
@@ -68,7 +81,7 @@ impl Scan {
             self.folded.push_str(path);
             self.folded.make_ascii_lowercase();
         } else {
-            self.folded = path.to_lowercase();
+            self.folded = fold(path);
         }
         let folded = self.folded.as_str();
         if !q.terms.iter().all(|s| folded.contains(s)) {
@@ -160,6 +173,16 @@ impl Scan {
 }
 
 pub fn search(root: &Path, query: &str, limit: usize) -> Result<Report> {
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(12);
+    with_workers(root, query, limit, workers)
+}
+
+fn with_workers(root: &Path, query: &str, limit: usize, workers: usize) -> Result<Report> {
+    if network_path(root) {
+        return Err(LssError::Config("expected a local directory path".into()));
+    }
     if !(1..=100).contains(&limit) || query.len() > 256 || query.trim().is_empty() {
         return Err(LssError::Config(
             "expected 1..256 query bytes and limit 1..100".into(),
@@ -172,35 +195,34 @@ pub fn search(root: &Path, query: &str, limit: usize) -> Result<Report> {
             "expected a local directory, excluding links".into(),
         ));
     }
-    let phrase = query.trim().to_lowercase();
+    let phrase = fold(query.trim());
     let q = &Query {
         root: &root,
         phrase: &phrase,
         terms: phrase.split_whitespace().collect(),
         limit,
     };
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(12);
     let (tx, rx) = mpsc::sync_channel::<Job>(workers * 4);
     let rx = Mutex::new(rx);
     let mut total = Scan::default();
     thread::scope(|scope| {
         let pool: Vec<_> = (1..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut scan = Scan::default();
-                    loop {
-                        let job = rx.lock().unwrap().recv();
-                        let Ok((mut path, depth)) = job else {
-                            return scan;
-                        };
-                        scan.visit(q, &mut path, depth, None);
-                    }
-                })
+            .map_while(|_| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let mut scan = Scan::default();
+                        loop {
+                            let job = rx.lock().unwrap().recv();
+                            let Ok((mut path, depth)) = job else {
+                                return scan;
+                            };
+                            scan.visit(q, &mut path, depth, None);
+                        }
+                    })
+                    .ok()
             })
             .collect();
-        total.visit(q, &mut PathBuf::new(), 0, (workers > 1).then_some(&tx));
+        total.visit(q, &mut PathBuf::new(), 0, (!pool.is_empty()).then_some(&tx));
         drop(tx);
         for handle in pool {
             let mut part = handle.join().unwrap();
@@ -281,6 +303,37 @@ mod tests {
                 assert!(search(root, q, n).is_err());
             }
             assert!(search(&root.join("revised"), "x", 1).is_err());
+        });
+    }
+
+    #[test]
+    fn reject_unc_before_filesystem_access() {
+        for path in [
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+            r"//server/share",
+            r"/\server\share",
+        ] {
+            assert!(network_path(Path::new(path)));
+            assert!(search(Path::new(path), "file", 1).is_err());
+        }
+        assert!(!network_path(Path::new(r"C:\records")));
+    }
+
+    #[test]
+    fn sigma_variants_rank_equally_with_or_without_workers() {
+        fixture("greek", |root| {
+            for file in ["a/ΟΣ", "b/οσ.pdf", "c/ος.pdf"] {
+                let p = root.join(file);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "").unwrap();
+            }
+            for q in ["ΟΣ", "οσ", "ος"] {
+                let r = with_workers(root, q, 3, 1).unwrap();
+                assert_eq!(r.matched, 3);
+                assert!(r.paths[0].ends_with("ΟΣ"));
+                assert_eq!(r.paths, with_workers(root, q, 3, 4).unwrap().paths);
+            }
         });
     }
 
