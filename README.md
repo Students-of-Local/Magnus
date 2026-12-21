@@ -178,8 +178,11 @@ lss media find "ocean spray" surf.jpg take.mov sound.wav --json
 
 Pass the same terms as `queryOrUrl` and files as `paths` to MCP `media_find` (local mode), or call
 `client.mediaFind(query, paths, limit)`. Paths always stay local. Supply 1 to 64 regular files,
-up to 512 query bytes and a limit of 1 to 25 (default 8). All words must match in one filename
-stem, photo caption (`surf.jpg.txt`) or cue. The first 1,024 characters of each are searched.
+up to 512 query bytes and a limit of 1 to 25 (default 8). All words can match in one filename
+stem, photo caption (`surf.jpg.txt`) or subtitle cue. A phrase can also span two or three
+consecutive cues in order, with at most one second between cues and 15 seconds overall.
+Local matches cover up to 1,024 characters. The same phrase rule applies to public
+`media transcript --query` results, with up to 512 characters per match.
 For audio and video, append `.vtt` or `.srt` to the filename or use `take.vtt` or `take.srt`
 if the stem is unique among inputs. Use UTF-8 sidecars up to 512 KiB. Links are skipped.
 

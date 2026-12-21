@@ -212,49 +212,130 @@ pub fn parse_vtt_cues(raw: &str) -> Vec<TranscriptCue> {
 
 /// Parse WebVTT / SRT subtitles, optionally filtering cues by query BEFORE applying the cue cap.
 pub fn parse_vtt_cues_matching(raw: &str, query: Option<&str>) -> Vec<TranscriptCue> {
+    matching_captions(
+        raw,
+        query.unwrap_or_default(),
+        512,
+        true,
+        MAX_TRANSCRIPT_CUES,
+    )
+}
+
+// Keep malformed, missing and truncated blocks from joining two unrelated phrases.
+fn matching_captions(
+    raw: &str,
+    query: &str,
+    max_chars: usize,
+    dedup: bool,
+    limit: usize,
+) -> Vec<TranscriptCue> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut all: Vec<TranscriptCue> = Vec::new();
+    let terms: Vec<_> = local::words(query).map(str::to_lowercase).collect();
+    let mut hits = Vec::new();
+    let mut recent = Vec::with_capacity(3);
+    let mut previous = String::new();
     for block in normalized.split("\n\n") {
         let Some((start_ms, end_ms, body)) = local::cue(block) else {
+            recent.clear();
             continue;
         };
-        let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
+        let body = if dedup {
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            body
+        };
+        let text = sanitize_external_text(&body, max_chars);
+        if text.is_empty() || (dedup && previous == text) {
+            recent.clear();
             continue;
         }
-        let text = sanitize_external_text(&collapsed, 512);
-        if text.is_empty() {
-            continue;
+        if dedup {
+            previous.clone_from(&text);
         }
-        if all.last().is_some_and(|prev| prev.text == text) {
-            continue;
+        let complete = text == body;
+        if !complete {
+            recent.clear();
         }
-        all.push(TranscriptCue {
+        if recent.len() == 3 {
+            recent.remove(0);
+        }
+        recent.push(TranscriptCue {
             start_ms,
             end_ms,
             text,
         });
+        if let Some(hit) = match_ending_here(&recent, &terms, max_chars) {
+            hits.push(hit);
+            if hits.len() == limit {
+                break;
+            }
+        }
+        if !complete {
+            recent.clear();
+        }
     }
-    let mut matched = match query {
-        Some(q) => filter_transcript_cues(&all, q),
-        None => all,
-    };
-    matched.truncate(MAX_TRANSCRIPT_CUES);
-    matched
+    hits
 }
 
-/// Filter timestamped transcript cues by whole-word Unicode case-folded token match.
-pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<TranscriptCue> {
-    let query_tokens: Vec<String> = local::words(query).map(str::to_lowercase).collect();
-    if query_tokens.is_empty() {
-        return cues.to_vec();
+/// Preserve the all-words rule within a cue. Across cues, match only a
+/// contiguous phrase that uses words from both ends of the window.
+fn match_ending_here(
+    cues: &[TranscriptCue],
+    terms: &[String],
+    max_chars: usize,
+) -> Option<TranscriptCue> {
+    let last = cues.last()?;
+    let lower = last.text.to_lowercase();
+    let words: Vec<_> = local::words(&lower).collect();
+    if terms.iter().all(|term| words.contains(&term.as_str())) {
+        return Some(last.clone());
     }
+    if terms.len() < 2 {
+        return None;
+    }
+    for n in 2..=cues.len().min(3) {
+        let span = &cues[cues.len() - n..];
+        let first = &span[0];
+        let next = &span[1];
+        if first.end_ms > next.start_ms
+            || next.start_ms - first.end_ms > 1000
+            || last.end_ms.checked_sub(first.start_ms)? > 15000
+        {
+            break;
+        }
+        let text = span
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.chars().count() > max_chars {
+            break;
+        }
+        let folded = text.to_lowercase();
+        let tokens: Vec<_> = local::words(&folded).collect();
+        let left = local::words(&first.text).count();
+        let right = tokens.len().saturating_sub(words.len());
+        if tokens
+            .windows(terms.len())
+            .take(left)
+            .enumerate()
+            .any(|(i, part)| i + terms.len() > right && part == terms)
+        {
+            return Some(TranscriptCue {
+                start_ms: first.start_ms,
+                end_ms: last.end_ms,
+                text,
+            });
+        }
+    }
+    None
+}
+
+pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<TranscriptCue> {
+    let terms: Vec<_> = local::words(query).map(str::to_lowercase).collect();
     cues.iter()
-        .filter(|cue| {
-            let cue_tokens: Vec<String> = local::words(&cue.text).map(str::to_lowercase).collect();
-            query_tokens.iter().all(|qt| cue_tokens.contains(qt))
-        })
-        .cloned()
+        .enumerate()
+        .filter_map(|(i, _)| match_ending_here(&cues[i.saturating_sub(2)..=i], &terms, 512))
         .collect()
 }
 
@@ -1096,6 +1177,27 @@ mod tests {
     }
 
     #[test]
+    fn spoken_phrase_requires_adjacent_words_and_bounded_time() {
+        let raw = "00:01.111 --> 00:03.000\nhear Über\n\n00:04.000 --> 00:05.000\nalle\n\n00:05.001 --> 00:16.111\nDinge now";
+        let find = |v: &str| parse_vtt_cues_matching(v, Some("über alle dinge"));
+        let hits = find(raw);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (1111, 16111));
+        for bad in [
+            raw.replace("04.000", "04.001"),
+            raw.replace("16.111", "16.112"),
+            raw.replace("04.000", "00.020"),
+            raw.replace("alle", "alle extra"),
+            raw.replace("alle", "alle\n\nbroken"),
+            raw.replace("Dinge", "Dingen"),
+        ] {
+            assert!(find(&bad).is_empty());
+        }
+        let four = "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\nb\n\n00:03.000 --> 00:04.000\nc\n\n00:04.000 --> 00:05.000\nd";
+        assert!(parse_vtt_cues_matching(four, Some("a b c d")).is_empty());
+    }
+
+    #[test]
     fn filters_long_transcripts_before_enforcing_cue_cap() {
         let mut vtt = String::from("WEBVTT\n\n");
         for i in 0..2_005u64 {
@@ -1120,6 +1222,8 @@ mod tests {
         let late_hits = parse_vtt_cues_matching(&vtt, Some("golden needle"));
         assert_eq!(late_hits.len(), 1);
         assert_eq!(late_hits[0].text, "final golden needle");
+        let split = parse_vtt_cues_matching(&vtt, Some("2003 final golden"));
+        assert_eq!((split[0].start_ms, split[0].end_ms), (4_006_000, 4_009_000));
     }
 
     #[test]
