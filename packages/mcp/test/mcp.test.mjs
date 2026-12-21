@@ -325,6 +325,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     images: ["wikimedia", "openverse"], video: ["builtin:youtube"],
     audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
     archives: ["archive", "loc", "documentcloud"],
+    uk_records: ["builtin:uk-records"],
   };
   const video = "https://www.youtube.com/watch?v=abcdefghijk";
   const article = "🌍".repeat(42000) + "A+B\n   [C]. next ".repeat(7) + "z".repeat(120000) + "past limit";
@@ -343,6 +344,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
           hits: [link, { ...link, meta: { record_url } }, { ...link, meta: { partial: false, record_url: "invalid" } },
             { ...link, meta: { record_url, partial: false } }, { ...link, meta: { record_url, partial: true } }] }));
+        return;
+      }
+      if (body.query === "1200-1299 Waleton Botle") {
+        assert.deepEqual(body.sources, ["builtin:uk-records"]);
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [{ title: "Grant", source: body.sources[0], url, snippet: "Land", meta: {
+            reference: "DDBL 36/1", repository: "Lancashire Archives", covering_dates: "(28 Mar. 1276)", date_match: "within"
+          } }] }));
         return;
       }
       if (body.query === "Apollo 11") {
@@ -460,6 +469,11 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    const charter = (await call("search", { query: "1200-1299 Waleton Botle", kind: "uk_records" })).hits[0];
+    assert.equal(charter.reference, "DDBL 36/1");
+    assert.equal(charter.repository, "Lancashire Archives");
+    assert.equal(charter.covering_dates, "(28 Mar. 1276)");
+    assert.equal(charter.date_match, "within");
     const archive = await call("search", { query: "Apollo 11", kind: "archives" });
     assert.equal(archive.hits[0].title, "APOLLO  11 liftoff");
     assert.equal(archive.omitted, 2);

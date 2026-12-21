@@ -61,6 +61,18 @@ Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`
 
 Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
 
+## Find a dated archival record
+
+Use compact search with `{"kind":"uk_records","query":"1200-1299 Waleton Botle"}` or the CLI.
+
+```sh
+lss search --sources builtin:uk-records --json -- "1200-1299 Waleton Botle"
+```
+
+Use one inclusive year range between 1000 and 1899, then public names or places. Try historical spellings separately. This sends the range and terms to [Discovery](https://discovery.nationalarchives.gov.uk/), the UK National Archives catalogue. Never paste private notes or a family tree into a public search.
+
+LSS takes the first 30 results and keeps dated records at catalogue levels 6, 7 and 9 with a reference and holding institution. It ranks records inside the range (`within`) before those extending outside it (`overlap`), then prefers narrower intervals. Check the original date label for uncertainty. Open the linked catalogue data and use the reference to request the original. Records can be missing, undigitized or catalogued only at collection level. Names alone cannot establish kinship. Check each generation against the source.
+
 ## Find a topic in another language
 
 Ask compact search for `{"query":"Tokyo National Museum","editions":"en:ja"}`. Use `title` as a local search term, `url` to read the Japanese article and `origin` to check the English match. Leave out `editions` when searching other indexes with the local title.

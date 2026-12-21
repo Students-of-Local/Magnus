@@ -1,5 +1,6 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 mod hub;
+mod records;
 mod sites;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
@@ -18,6 +19,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
     })
@@ -36,6 +38,8 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
             .strip_prefix(sites::PREFIX)
             .is_some_and(|lang| !sites::valid(lang, query))
         || query.len() > 512
+        || (source.starts_with(records::SOURCE)
+            && (source != records::SOURCE || records::request(query).is_none()))
         || !query.chars().any(char::is_alphanumeric)
         || (raw[0].trim().eq_ignore_ascii_case(RECENT) && query.contains(['"', '\\', '*', '?']))
     {
@@ -53,6 +57,9 @@ fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String 
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::request(kind, query);
+    }
+    if source == records::SOURCE {
+        return records::request(query).expect("validated record query");
     }
     let mut url = match source {
         NEWS => return FEED.into(),
@@ -112,6 +119,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::parse(source, kind, query, &data);
+    }
+    if source == records::SOURCE {
+        return records::parse(query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {
