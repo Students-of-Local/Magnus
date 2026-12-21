@@ -345,12 +345,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         assert.deepEqual(body.sources, [source]);
         const id = "9d6d9530-ce29-45f5-af50-8f052716544e";
         const url = (music ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/") + id;
-        const hit = { source, url, title: "曲".repeat(160), snippet: '響"'.repeat(200), author: "Miles Davis",
-          meta: { checked_at: "2026-12-21T13:00:00Z", country: "US", codec: "MP3", duration_ms: 328000,
+        const hit = { source, url, title: "Why? E=mc² " + "曲".repeat(160), snippet: '響"'.repeat(200), author: "Miles Davis",
+          meta: { checked_at: new Date(Date.now() - 60000).toISOString(), country: "US", codec: "MP3", duration_ms: 328000,
             asset_url: "https://invalid.example/?token=secret" } };
         res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
           { ...hit, source: "other" }, { ...hit, url: url + "?token=secret" }, { ...hit, title: "https://secret" },
-          { ...hit, snippet: "Bearer secret" }, ...Array(6).fill(hit)] }));
+          { ...hit, snippet: "Bearer secret" }, { ...hit, author: "//secret/clip" },
+          { ...hit, published_at: "2020-01-01", title: "secret" },
+          ...(music ? [] : [undefined, "bad", "1990-01-01T00:00:00Z", "2999-01-01T00:00:00Z"].map(checked_at =>
+            ({ ...hit, title: "secret", meta: { ...hit.meta, checked_at } }))),
+          ...Array(6).fill(hit)] }));
         return;
       }
       if (body.query === "東京国立博物館") {
@@ -535,7 +539,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(lead.source, "builtin:" + kind);
       assert.equal(lead.duration_ms, kind === "music" ? 328000 : undefined);
       assert.equal(lead.codec, kind === "radio" ? "MP3" : undefined);
-      assert.equal(lead.checked_at, kind === "radio" ? "2026-12-21T13:00:00Z" : undefined);
+      assert.equal(typeof lead.checked_at, kind === "radio" ? "string" : "undefined");
+      assert.ok(lead.title.startsWith("Why? E=mc²"));
     }
     const archive = await call("search", { query: "Apollo 11", kind: "archives" });
     assert.equal(archive.hits[0].title, "APOLLO  11 liftoff");

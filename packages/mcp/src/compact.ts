@@ -121,11 +121,16 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const audio = kind === "radio" || kind === "music";
           if (audio) {
+            if (kind === "radio") {
+              const checked = z.string().datetime().safeParse(h.meta?.checked_at).data;
+              const age = checked ? Date.now() - Date.parse(checked) : NaN;
+              if (!Number.isFinite(age) || age < 0 || age > 7 * 86400000) continue;
+            }
             const prefix = kind === "music" ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/";
             if (h.published_at != null || h.source !== selected[0] || !h.url.startsWith(prefix) ||
               !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
               [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
-                /:[/\\]|[@?=]|www\.|bearer\s|authorization|password|api[_-]?key|token\s*:/i.test(v)))) continue;
+                /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:authorization|password|api[_-]?key|token|secret|signature|access[_-]?token)\s*[:=]/i.test(v)))) continue;
           }
           const book = kind === "goodreads";
           const scope = h.meta?.scope;

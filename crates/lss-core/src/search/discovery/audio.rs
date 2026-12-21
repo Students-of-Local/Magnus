@@ -33,6 +33,13 @@ fn parts(query: &str) -> Option<(&str, Option<&str>)> {
     (fields.next().is_none() && !term.is_empty() && filter != Some("")).then_some((term, filter))
 }
 
+fn radio_term(term: &str) -> (&'static str, &str) {
+    match term.split_once(':') {
+        Some((key, value)) if key.eq_ignore_ascii_case("tag") => ("tag", value.trim()),
+        _ => ("name", term),
+    }
+}
+
 pub(super) fn request(source: &str, query: &str) -> Option<String> {
     let (term, filter) = parts(query)?;
     let mut url = match source {
@@ -52,9 +59,7 @@ pub(super) fn request(source: &str, query: &str) -> Option<String> {
             ("limit", "10"),
         ]);
     } else {
-        let (key, value) = term
-            .strip_prefix("tag:")
-            .map_or(("name", term), |v| ("tag", v.trim()));
+        let (key, value) = radio_term(term);
         if !value.chars().any(char::is_alphanumeric) {
             return None;
         }
@@ -81,10 +86,10 @@ fn country(s: &str) -> bool {
 }
 
 fn text(v: &Value) -> Option<String> {
-    let value = clean(v.as_str()?.trim(), 400);
+    let value = clean(v.as_str()?.trim(), usize::MAX);
     static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)[:][/\\]|[@?=]|www\.|bearer\s|authorization|password|api[_-]?key|token\s*:",
+            r"(?i)[:][/\\]|[/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:authorization|password|api[_-]?key|token|secret|signature|access[_-]?token)\s*[:=]",
         )
         .unwrap()
     });
@@ -174,8 +179,9 @@ pub(super) fn parse(
             };
             valid = true;
             let tags = text(&row["tags"]).unwrap_or_default();
-            let matches = if let Some(tag) = needle.strip_prefix("tag:") {
-                tags.to_lowercase().contains(tag.trim())
+            let matches = if let ("tag", tag) = radio_term(&needle) {
+                tags.split(',')
+                    .any(|item| item.trim().to_lowercase() == tag)
             } else {
                 title.to_lowercase().contains(&needle)
             };
@@ -244,6 +250,22 @@ mod tests {
     fn only_return_matching_credits_and_directory_records() {
         let now = "2026-12-21T12:00:00Z".parse().unwrap();
         let row = json!({"id":ID,"title":"Blue","artist-credit":[{"name":"Jazz"}],"length":12345});
+        assert!(
+            parse(MUSIC, "Blue", now, &json!({"count":0,"recordings":[]}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse(RADIO, "Blue", now, &json!([])).unwrap().is_empty());
+        assert!(parse(RADIO, "Blue", now, &json!([{}])).is_none());
+        assert_eq!(text(&json!("Why? E=mc²")).unwrap(), "Why? E=mc²");
+        for unsafe_text in [
+            "Play //invalid.example/media",
+            "token=abc",
+            "https://example.org",
+            "A?key=1",
+        ] {
+            assert!(text(&json!(unsafe_text)).is_none());
+        }
         let mut other = row.clone();
         other["title"] = json!("Blue Moon");
         other["id"] = json!("9d6d9530-ce29-45f5-af50-8f052716544e");
@@ -255,11 +277,37 @@ mod tests {
             format!("https://musicbrainz.org/recording/{ID}")
         );
         assert_eq!(hits[0].meta["duration_ms"], 12345);
+        assert!(hits[0].published_at.is_none());
         assert!(parse(MUSIC, "Blue | Other", now, &data).unwrap().is_empty());
         assert!(parse(MUSIC, "Blue", now, &json!({"count":3,"recordings":[]})).is_none());
         let station = json!({"name":"KEXP","stationuuid":ID,"countrycode":"US","codec":"MP3",
             "lastcheckok":1,"tags":"public,scanner","lastcheckoktime_iso8601":"2026-12-20T00:00:00Z",
             "url":"https://invalid.example/?token=secret","homepage":"https://invalid.example/"});
+        let mut tagged = station.clone();
+        tagged["tags"] = json!(format!("{} , scAnneR , jazz", "other,".repeat(80)));
+        tagged["lastcheckoktime_iso8601"] = json!("2026-12-14T12:00:00Z");
+        assert!(
+            request(RADIO, "TAG:scanner")
+                .unwrap()
+                .contains("tag=scanner")
+        );
+        assert_eq!(
+            parse(RADIO, "TAG:scanner", now, &json!([tagged]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            parse(RADIO, "tag:scan", now, &json!([tagged]))
+                .unwrap()
+                .is_empty()
+        );
+        tagged["lastcheckoktime_iso8601"] = json!("2026-12-14T11:59:59Z");
+        assert!(
+            parse(RADIO, "tag:scanner", now, &json!([tagged]))
+                .unwrap()
+                .is_empty()
+        );
         let stations = json!([station, station]);
         for q in ["tag:scanner | us", "kexp"] {
             let hits = parse(RADIO, q, now, &stations).unwrap();
