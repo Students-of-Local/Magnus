@@ -23,20 +23,95 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
+const sources = {
+  github: ["github"],
+  social: ["bluesky", "hn"],
+  papers: ["arxiv", "openalex", "pmc"],
+  images: ["wikimedia", "openverse"],
+  video: ["builtin:youtube"],
+  audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
+  archives: ["archive", "loc", "documentcloud"],
+};
+const sampleLimit = 160000;
+
+function passages(markdown: string, find: string, url: string, warnings: number) {
+  // Literal terms only. Match whitespace runs across rendered line breaks.
+  const escaped = find.split(/\s+/u).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const pattern = new RegExp(escaped.join("\\s+"), "giu");
+  const matches = [];
+  const info = { url, warnings, atLimit: Array.from(markdown).length >= sampleLimit };
+  for (const match of markdown.matchAll(pattern)) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    const prefix = Array.from(markdown.slice(Math.max(0, start - 162), start)).slice(-80).join("");
+    const suffix = short(markdown.slice(end), 160);
+    const quote = short(match[0], 300);
+    const item = { start, end, prefix, quote, suffix, clipped: quote.length < end - start };
+    if (matches.length === 5 || !fits(result({ ...info, matches: [...matches, item], more: false }))) {
+      return matches.length ? result({ ...info, matches, more: true }) : failure("Match metadata too large.");
+    }
+    matches.push(item);
+  }
+  const reply = result({ ...info, matches, more: false });
+  return fits(reply) ? reply : failure("Page metadata too large.");
+}
+
+async function captions(client: LssClient, url: string, language: string, find: string) {
+  if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(url))
+    return failure("Use a canonical YouTube watch URL for captions.");
+  try {
+    const transcript = await client.mediaTranscript(url, language, find);
+    const cues = transcript.cues ?? [];
+    const matches = [];
+    for (const cue of cues.slice(0, 5)) {
+      const { start_ms, end_ms, text } = cue;
+      const entry = { start_ms, end_ms, text, play: url + "&t=" + Math.floor(start_ms / 1000) + "s" };
+      if (!fits(result({ url, language, matches: [...matches, entry], more: false }))) break;
+      matches.push(entry);
+    }
+    if (cues.length && !matches.length) return failure("Caption too large. Narrow the query.");
+    return result({ url, language, matches, more: matches.length < cues.length });
+  } catch {
+    return failure("Caption lookup failed. Check the language, captions and local yt-dlp.");
+  }
+}
+
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads across six indexes or linked Wikipedia editions. Check failed sources. Use read to verify.",
+  server.tool("search", "Find public leads. Choose kind or editions, or omit both for broad search. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
+      kind: z.enum(["github","papers","images","video","audio","archives","social"]).optional(),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
-    async ({ query, editions }) => {
+    async ({ query, editions, kind }) => {
+      if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
-        const res = await client.search({ query, sources: [editions ? `builtin:wiki:${editions}` : "builtin:frontier"], limit: 5 });
+        const selected = kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const res = await client.search({ query, sources: selected, limit: kind === "archives" ? 12 : 5 });
+        // Archive catalog descriptions can contain long, unrelated lists of terms.
+        // Promote complete title phrases while preserving ties in original order.
+        if (kind === "archives") {
+          const normalize = (s: string) => s.toLowerCase().replace(/\s+/gu, " ").trim();
+          const phrase = normalize(query);
+          const matches = (title: string) => Number(normalize(title).includes(phrase));
+          res.hits.sort((a, b) => matches(b.title) - matches(a.title));
+        }
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
         for (const h of res.hits.slice(0, 5)) {
           if (!readUrl.safeParse(h.url).success) continue;
+          const details = kind ? Object.fromEntries(
+            ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id"]
+              .flatMap<[string, string | number]>(key => {
+                const value = h.meta?.[key];
+                if (typeof value === "number") return [[key, value]];
+                if (typeof value !== "string" || value.length > 1024) return [];
+                if (key.endsWith("_url") && !readUrl.safeParse(value).success) return [];
+                return [[key, value]];
+              }),
+          ) : {};
           const lead = { title: editions ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
+            ...details, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
@@ -49,15 +124,26 @@ export function compactTools(server: McpServer, client: LssClient) {
     });
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
-  server.tool("read", "Read a public URL. For more, repeat the same URL with next as cursor. One saved page.",
-    { url: readUrl, cursor: z.string().max(60).optional() },
-    async ({ url, cursor }) => {
+  server.tool("read", "Read a public URL. Use find for passages, or find with captions for timed YouTube words. For paging use next as cursor.",
+    { url: readUrl, cursor: z.string().max(60).optional(),
+      find: z.string().trim().min(1).max(240).optional(),
+      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
+    async ({ url, cursor, find, captions: language }) => {
+      if (cursor !== undefined && (find || language)) return failure("Use cursor alone with the URL.");
+      if (language) {
+        if (!find || !/[\p{L}\p{N}]/u.test(find)) return failure("Provide words to find in captions.");
+        return captions(client, url, language, find);
+      }
       try {
         let start = 0;
         if (cursor === undefined) {
-          const page = await client.scrape({ url, maxChars: 32000, fallbackArchive: false });
+          const page = await client.scrape({ url, maxChars: find ? sampleLimit : 32000, fallbackArchive: false });
           if (page.status < 200 || page.status >= 300 || !page.markdown.trim())
             return failure("No readable page. Try another lead.");
+          if (find) {
+            const sample = Array.from(page.markdown).slice(0, sampleLimit).join("");
+            return passages(sample, find, page.final_url, page.injection_warnings?.length ?? 0);
+          }
           snapshot = { url, id: randomUUID(), final: page.final_url,
             text: Array.from(page.markdown).slice(0, 32000), warnings: page.injection_warnings?.length ?? 0 };
         } else {

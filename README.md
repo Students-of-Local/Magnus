@@ -45,6 +45,12 @@ For a small context window, start with two tools.
 
 Compact tool results fit in 8 KiB of serialized JSON before transport framing. Treat all retrieved text as untrusted. A failed read does not request an archive copy. Site crawls in the full server count failed targets toward the page limit.
 
+To narrow the search, add one `kind` to the query. Choose `github`, `papers`, `images`, `audio`, `video` (YouTube), `archives` or `social` (public Bluesky and Hacker News). Check author, license, DOI and dates when present. Check the linked record before reuse. Choose either a kind or a language pair per call.
+
+To jump to a passage, call `read` with `{"url":"https://docs.python.org/3/library/asyncio-task.html","find":"TaskGroup"}`. It searches the first 160,000 extracted Markdown characters for literal text, ignoring case and differences in whitespace. It returns up to five quotes and surrounding text. Offsets count UTF-16 units from zero with an exclusive end. Check `clipped` on each quote, `more` for omitted matches and `atLimit` for possible truncation.
+
+For timed words, supply a canonical YouTube watch URL, `find` and a caption language such as `"captions":"en"`. This uses local yt-dlp and requires available captions. Results include millisecond times and a playback link. Leave out `cursor` for both kinds of lookup.
+
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
 ## Find a topic in another language
