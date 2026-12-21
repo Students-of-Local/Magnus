@@ -112,6 +112,14 @@ lss search --sources builtin:docs --json -- "SciPy optimize minimize"
 
 The fixed indexes are [Python 3](https://docs.python.org/3/), [NumPy stable](https://numpy.org/doc/stable/), [SciPy](https://docs.scipy.org/doc/scipy/) and [pandas](https://pandas.pydata.org/docs/). Check the version in the snippet and open the definition at its anchor before citing it. The index covers named objects, not all prose. If you get no match, shorten the name or use broad search. The `read` tool searches the page as a whole.
 
+## Find a Goodreads book link
+
+Run `lss search --sources builtin:goodreads --timeout-ms 10000 --json -- "Middlemarch George Eliot"` or use compact search with `{"kind":"goodreads","query":"Middlemarch George Eliot"}`.
+
+LSS sends the public title, author or ISBN to [Open Library](https://openlibrary.org/dev/docs/api/search). It checks up to 15 works in catalog order. The first usable edition with its own Goodreads ID gets `scope: edition`. Otherwise `scope: work` means the ID belongs to a related edition and the language or printing can differ. Check the Open Library record in `url` before using `goodreads_url`. Missing IDs can mean no hits. This search never opens Goodreads or collects reviews or ratings.
+
+Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. The local database is unencrypted.
+
 ## Trace a Hugging Face repository to a paper and back
 
 Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.

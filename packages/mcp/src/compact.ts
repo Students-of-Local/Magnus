@@ -26,6 +26,7 @@ const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 const sources = {
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"],
+  goodreads: ["builtin:goodreads"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
@@ -84,7 +85,7 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Check failed sources. Use read to verify.",
+  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Goodreads links via Open Library. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
@@ -99,7 +100,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const selected = siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast ? 1200 : undefined,
+          timeoutMs: fast ? 1200 : kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -116,7 +117,14 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
-          const details = kind ? Object.fromEntries(
+          const book = kind === "goodreads";
+          const scope = h.meta?.scope;
+          const goodreads_url = h.meta?.goodreads_url;
+          if (book && (h.source !== "builtin:goodreads" || typeof goodreads_url !== "string" ||
+            !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
+            !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
+              scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
+          const details = book ? { scope, goodreads_url } : kind ? Object.fromEntries(
             ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
               .flatMap<[string, string | number]>(key => {
