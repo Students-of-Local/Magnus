@@ -75,12 +75,19 @@ impl Topic {
             return 0;
         }
         // Coverage dominates. Prefer headings and literal phrases over repeated mentions.
-        8 * all.len() + 2 * titles.len().min(2) + 3 * usize::from(text.contains(&self.phrase))
+        let exact = text.match_indices(&self.phrase).any(|(i, _)| {
+            !text[..i].ends_with(char::is_alphanumeric)
+                && !text[i + self.phrase.len()..].starts_with(char::is_alphanumeric)
+        });
+        8 * all.len() + 2 * titles.len().min(2) + 3 * usize::from(exact)
     }
 
     pub fn rank(&self, chunks: &mut Vec<AgentChunk>) {
+        let links = regex::Regex::new(r"\]\((?:[^()\n]|\([^()\n]*\))*\)").unwrap();
         for chunk in chunks.iter_mut() {
-            chunk.score = self.score(&chunk.text, chunk.heading.as_deref().unwrap_or("")) as f64;
+            let visible = links.replace_all(&chunk.text, "]");
+            let title = links.replace_all(chunk.heading.as_deref().unwrap_or(""), "]");
+            chunk.score = self.score(&visible, &title) as f64;
         }
         chunks.retain(|c| c.score > 0.0);
         chunks.sort_by_key(|c| std::cmp::Reverse(c.score as usize));
@@ -88,14 +95,18 @@ impl Topic {
 
     pub fn leads(&self, doc: &Html, source: &str) -> Value {
         let mut rows = Vec::new();
-        let mut at_limit = doc
-            .select(&Selector::parse("base[href]").unwrap())
-            .next()
-            .is_some();
-        if !at_limit
-            && let Ok(base) = validate_url_syntax(source, false)
-            && base.scheme() == "https"
-            && let Ok(dir) = base.join(".")
+        let mut at_limit = false;
+        if let Ok(source) = validate_url_syntax(source, false)
+            && source.scheme() == "https"
+            && let Ok(dir) = source.join(".")
+            && let Some(base) = doc
+                .select(&Selector::parse("base[href]").unwrap())
+                .next()
+                .and_then(|e| e.value().attr("href"))
+                .map_or_else(
+                    || Some(source.clone()),
+                    |h| destination(&source, &dir, h.trim()),
+                )
         {
             let selector = Selector::parse("a[href]").unwrap();
             for (i, a) in doc.select(&selector).enumerate() {
@@ -107,6 +118,9 @@ impl Topic {
                 let Some(url) = destination(&base, &dir, href) else {
                     continue;
                 };
+                if url == source {
+                    continue;
+                }
                 let label = sanitize_external_text(&inline_text(a, true), 180);
                 let score = self.score(&label, "");
                 if score > 0 {
@@ -128,7 +142,7 @@ impl Topic {
     }
 }
 
-fn destination(base: &Url, dir: &Url, href: &str) -> Option<String> {
+fn destination(base: &Url, dir: &Url, href: &str) -> Option<Url> {
     if href.is_empty()
         || href.len() > 1024
         || href.contains(['%', '\\'])
@@ -145,7 +159,6 @@ fn destination(base: &Url, dir: &Url, href: &str) -> Option<String> {
         || !target.path().starts_with(dir.path())
         || !target.username().is_empty()
         || target.password().is_some()
-        || target == *base
         || target
             .query()
             .is_some_and(|q| q.len() > 12 || !q.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -153,7 +166,7 @@ fn destination(base: &Url, dir: &Url, href: &str) -> Option<String> {
     {
         return None;
     }
-    Some(target.into())
+    Some(target)
 }
 
 #[cfg(test)]
@@ -228,5 +241,63 @@ mod manual_tests {
         );
         assert!(res.chunks[0].text.contains("A beeper sounds."));
         assert!(lookup(html, "manual: windshield").await.chunks.is_empty());
+    }
+    #[tokio::test]
+    async fn manual_uses_visible_words_and_resolves_contents_bases() {
+        let html = r#"<p><a href="fuel-door.html">Contact support</a></p><aside><nav>
+          <a href="w">Wind<span>shield</span> wipers</a><a href="key">Key<span>less</span></a>
+          <a href="f">Gas <em>flap</em></a><a hidden href="hidden">Windshield</a></nav></aside>"#;
+        let search = |base: &str| {
+            format!(r#"<html><head><base href="{base}"></head><body>{html}</body></html>"#)
+        };
+        for base in ["./", "detail/", "../"] {
+            let data = lookup(&search(base), "manual: windshield").await;
+            let leads = data.metadata["manual"]["leads"].as_array().unwrap();
+            if base == "../" {
+                assert!(leads.is_empty());
+            } else {
+                assert_eq!(leads.len(), 1);
+                assert_eq!(leads[0]["label"], "Windshield wipers");
+                assert_eq!(
+                    leads[0]["url"],
+                    if base == "./" {
+                        "https://example.org/2024/w"
+                    } else {
+                        "https://example.org/2024/detail/w"
+                    }
+                );
+            }
+        }
+        let data = lookup(&search("./"), "manual: gas flap").await;
+        assert!(data.chunks.is_empty());
+        assert_eq!(data.metadata["manual"]["leads"][0]["label"], "Gas flap");
+        assert_eq!(
+            lookup(&search("./"), "manual: key").await.metadata["manual"]["leads"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn manual_coverage_and_specificity() {
+        let topic = super::Topic::parse(Some("manual: tire")).unwrap().unwrap();
+        assert!(topic.score("Tire", "") > topic.score("retire the old tyre", ""));
+        assert!(topic.score("Tire", "tire") > topic.score("Tire", ""));
+        for (count, hits) in [(4096, 5), (4097, 5), (6, 6)] {
+            let html: String = (0..count)
+                .map(|i| {
+                    format!(
+                        "<a href='p{i}'>{}</a>",
+                        if i < hits { "tire" } else { "other" }
+                    )
+                })
+                .collect();
+            let info = topic.leads(
+                &scraper::Html::parse_document(&html),
+                "https://example.org/index.html",
+            );
+            assert_eq!(info["leads"].as_array().unwrap().len(), 5);
+            assert_eq!(info["leads"][4]["url"], "https://example.org/p4");
+            assert_eq!(info["at_limit"], count > 4096 || hits > 5);
+        }
     }
 }

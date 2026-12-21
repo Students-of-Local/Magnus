@@ -92,7 +92,7 @@ async function manual(client: LssClient, url: string, topic: string) {
       data.passages.push(item);
     }
     const out = result(data);
-    return fits(out) && (data.leads.length || data.passages.length || !data.atLimit)
+    return fits(out) && (data.leads.length || data.passages.length || (!info.leads.length && !page.chunks.length))
       ? out : failure("Manual result too large or incomplete. Try a section URL.");
   } catch {
     return failure("Manual lookup failed. Check the URL and installed CLI version.");

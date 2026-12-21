@@ -745,43 +745,40 @@ fn collect_inline_text(el: ElementRef<'_>) -> String {
 pub(crate) fn inline_text(el: ElementRef<'_>, contents: bool) -> String {
     let omit = |e: ElementRef<'_>| {
         let tag = e.value().name();
-        (should_skip_tag(tag) && !(contents && tag == "nav"))
+        (should_skip_tag(tag) && !(contents && matches!(tag, "nav" | "aside")))
             || is_hidden_element(e)
-            || (contents && e.value().attr("aria-hidden") == Some("true"))
+            || (contents
+                && e.value()
+                    .attr("aria-hidden")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true")))
     };
     let mut acc = String::new();
     for node in el.descendants() {
-        if let Node::Element(_) = node.value()
-            && let Some(e) = ElementRef::wrap(node)
-            && omit(e)
-        {
+        let text = match node.value() {
+            Node::Text(t) => t.as_ref(),
+            Node::Element(e) if contents && e.name() == "br" => " ",
+            _ => continue,
+        };
+        if node.ancestors().filter_map(ElementRef::wrap).any(omit) {
             continue;
         }
-        if let Node::Text(t) = node.value() {
-            // Skip text whose ancestor is hidden/skipped.
-            let mut skip = false;
-            let mut cur = node.parent();
-            while let Some(p) = cur {
-                if let Some(pe) = ElementRef::wrap(p)
-                    && omit(pe)
-                {
-                    skip = true;
-                    break;
+        if contents {
+            acc.push_str(text);
+        } else {
+            let piece = normalize_inline_ws(text);
+            if !piece.is_empty() {
+                if !acc.is_empty() {
+                    acc.push(' ');
                 }
-                cur = p.parent();
-            }
-            if !skip {
-                let piece = normalize_inline_ws(t);
-                if !piece.is_empty() {
-                    if !acc.is_empty() {
-                        acc.push(' ');
-                    }
-                    acc.push_str(&piece);
-                }
+                acc.push_str(&piece);
             }
         }
     }
-    acc
+    if contents {
+        normalize_inline_ws(&acc)
+    } else {
+        acc
+    }
 }
 
 fn normalize_inline_ws(s: &str) -> String {

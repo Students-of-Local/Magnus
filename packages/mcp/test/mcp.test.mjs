@@ -406,6 +406,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       }));
     } else if (req.url === "/v1/ingest") {
       assert.equal(body.target, url);
+      if (body.query === "manual: absent" || body.query === "manual: oversize")
+        return res.end(JSON.stringify({ source: url, title: "Manual", scan: { findings: [] },
+          metadata: { manual: { at_limit: true, check_edition: true, leads: [] } },
+          chunks: body.query.endsWith("absent") ? [] : [{ index: 0, score: 2, text: "x".repeat(9000) }] }));
       assert.equal(body.query, "manual: gas flap");
       res.end(JSON.stringify({ source: url, title: "Example 2024", scan: { findings: [] },
         metadata: { manual: { at_limit: false, check_edition: true, leads: [{ label: "Fuel door", url: url + "#door" }] } },
@@ -452,6 +456,9 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    const empty = await call("read", { url, manual: "absent" });
+    assert.ok(empty.atLimit && empty.title === "Manual" && !empty.passages.length && !empty.leads.length);
+    await call("read", { url, manual: "oversize" }, true);
     const manual = await call("read", { url, manual: "gas flap" });
     assert.equal(manual.leads[0].url, url + "#door");
     assert.equal(manual.passages[0].heading, "Fuel");
