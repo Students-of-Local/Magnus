@@ -25,6 +25,7 @@ const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 const sources = {
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
+  docs: ["builtin:docs"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
@@ -87,7 +88,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("For hf_* use a Hugging Face repo name or arxiv:YYMM.NNNN or arxiv:YYMM.NNNNN."),
+        .describe("For docs start with Python, NumPy, SciPy or pandas, then a symbol. For hf_* use a Hugging Face repo name or arxiv:YYMM.NNNN or arxiv:YYMM.NNNNN."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -127,7 +128,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const hub = kind?.startsWith("hf_");
           const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
             typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
-          const lead = { title: editions || siteLanguage || hub ? h.title : short(h.title, 120),
+          const lead = { title: editions || siteLanguage || hub || kind === "docs" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),

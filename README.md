@@ -89,6 +89,17 @@ LSS sends the public title and up to five shorter names from its ends to Wikidat
 
 Check `partial` and the [website statement](https://www.wikidata.org/wiki/Property:P856) linked by `record` (CLI `meta.record_url`). Listings can be stale. LSS skips deprecated statements and any with an end date. Plain search returns a link without visiting it. Open the site and verify the specific document before citing it.
 
+## Find the definition of an API symbol
+
+Use compact search with `{"kind":"docs","query":"Python asyncio.wait_for"}`. Start with Python, NumPy, SciPy or pandas, then the symbol. A dotted name is the most precise. Spaces also work, as in `pandas DataFrame merge`. Plain search fetches one publisher index and matches the name locally. It sends no query terms to the publisher. A later read or research request can open the page.
+
+```sh
+lss search --sources builtin:docs --json -- "NumPy linalg.solve"
+lss search --sources builtin:docs --json -- "SciPy optimize minimize"
+```
+
+The fixed indexes are [Python 3](https://docs.python.org/3/), [NumPy stable](https://numpy.org/doc/stable/), [SciPy](https://docs.scipy.org/doc/scipy/) and [pandas](https://pandas.pydata.org/docs/). Check the version in the snippet and open the definition at its anchor before citing it. The index covers named objects, not all prose. If you get no match, shorten the name or use broad search. The `read` tool searches the page as a whole.
+
 ## Trace a Hugging Face repository to a paper and back
 
 Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.
