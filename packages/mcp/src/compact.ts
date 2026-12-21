@@ -120,7 +120,7 @@ export function compactTools(server: McpServer, client: LssClient) {
                 return [[key, value]];
               }),
           ) : {};
-          const lead = { title: editions ? h.title : short(h.title, 120),
+          const lead = { title: editions || siteLanguage ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage && typeof h.meta?.record_url === "string" && /^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url)

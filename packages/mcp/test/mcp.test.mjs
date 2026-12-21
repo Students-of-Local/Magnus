@@ -338,7 +338,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
-          hits: [{ title: body.query, source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Full title",
+          hits: [{ title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Full title",
             meta: { record_url: "https://www.wikidata.org/wiki/Q653433#P856", partial: false } }] }));
         return;
       }
@@ -422,6 +422,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const site = await call("search", { query: "東京国立博物館", siteLanguage: "ja" });
     assert.equal(site.hits[0].record, "https://www.wikidata.org/wiki/Q653433#P856");
     assert.equal(site.hits[0].partial, false);
+    assert.equal(site.hits[0].title.length, 130);
     assert.equal(budgets.length, 4);
     for (const kind of Object.keys(kinds)) {
       const { hits: [hit] } = await call("search", { kind, query: kind });

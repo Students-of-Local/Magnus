@@ -1,7 +1,6 @@
 //! Resolve public title candidates to Wikidata website statements. A statement is a lead.
 use super::{SearchHit, Url, Value, clean, hit, json};
 use crate::security::validate_url_syntax;
-use std::collections::HashSet;
 
 pub(super) const PREFIX: &str = "builtin:sites:";
 
@@ -37,10 +36,14 @@ fn titles(query: &str) -> Vec<String> {
             }
         }
     };
+    if !words.is_empty() {
+        add(&words[..1]);
+    }
     for n in (1..words.len().min(7)).rev() {
         add(&words[..n]);
         add(&words[words.len() - n..]);
     }
+    out.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
     out
 }
 
@@ -141,7 +144,12 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
         if link["site"] != site || clean(title, 512) != title {
             return None;
         }
-        let key = title.replace('_', " ").to_lowercase();
+        let key = title
+            .replace('_', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let Some(pos) = requested.iter().position(|name| name.to_lowercase() == key) else {
             continue;
         };
@@ -152,8 +160,27 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
         let Some(sites) = claims.get("P856") else {
             continue;
         };
+        let sites = sites.as_array()?;
+        for entry in sites {
+            let snak = &entry["mainsnak"];
+            if !matches!(
+                entry["rank"].as_str()?,
+                "preferred" | "normal" | "deprecated"
+            ) || snak["property"] != "P856"
+                || !matches!(
+                    snak["snaktype"].as_str()?,
+                    "value" | "somevalue" | "novalue"
+                )
+                || (snak["snaktype"] == "value"
+                    && (snak["datatype"] != "url"
+                        || snak["datavalue"]["type"] != "string"
+                        || !snak["datavalue"]["value"].is_string()))
+                || entry.get("qualifiers").is_some_and(|q| !q.is_object())
+            {
+                return None;
+            }
+        }
         let Some((_, url)) = sites
-            .as_array()?
             .iter()
             .filter_map(website)
             .min_by_key(|(rank, _)| *rank)
@@ -180,13 +207,7 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
         rows.push((pos, row));
     }
     rows.sort_by_key(|(pos, _)| *pos);
-    let mut seen = HashSet::new();
-    Some(
-        rows.into_iter()
-            .map(|(_, h)| h)
-            .filter(|h| seen.insert(h.url.clone()))
-            .collect(),
-    )
+    Some(rows.into_iter().map(|(_, h)| h).collect())
 }
 
 #[cfg(test)]
@@ -204,10 +225,36 @@ mod tests {
             "claims":{"P856":[claim("https://www.worldbank.org/")]}}}})
     }
 
+    #[test]
+    fn preserve_acronym_and_distinct_records_sharing_a_site() {
+        let names = titles("NASA Earth Science Data Archive");
+        assert_eq!(names.len(), 6);
+        assert_eq!(names.last().unwrap(), "NASA");
+        let mut data = fixture();
+        let mut group = data["entities"]["Q1"].clone();
+        group["sitelinks"]["enwiki"]["title"] = json!("World Bank Group");
+        group["id"] = json!("Q2");
+        data["entities"]["Q2"] = group;
+        data["entities"]["Q1"]["sitelinks"]["enwiki"]["title"] = json!("World__Bank");
+        let rows = parse(SOURCE, "en", "World  Bank_Group", &data).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].url, rows[1].url);
+        assert_eq!(rows[0].meta["partial"], false);
+        assert_ne!(rows[0].meta["record_url"], rows[1].meta["record_url"]);
+        data["entities"]["Q1"]["claims"]["P856"] = json!([null]);
+        assert!(parse(SOURCE, "en", "World Bank Group", &data).is_none());
+    }
+
     #[tokio::test]
     async fn one_public_request_returns_partial_lead_with_evidence() {
         let q = "World Bank population data";
         assert!(plan(&[SOURCE.into()], q).unwrap());
+        let mut error = fixture();
+        error["error"] = json!({"code":"failed"});
+        assert!(
+            super::super::parse(SOURCE, q, chrono::Utc::now(), error.to_string().as_bytes())
+                .is_none()
+        );
         let rows = search(SOURCE, q, 1, async |url| {
             let parsed = Url::parse(&url).unwrap();
             assert_eq!(
