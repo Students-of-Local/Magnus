@@ -83,13 +83,18 @@ async function captions(client: LssClient, url: string, language: string, find: 
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Find public leads. Choose kind or editions, or omit both for broad search. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
+      fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(["github","papers","images","video","audio","archives","social"]).optional(),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
-    async ({ query, editions, kind }) => {
+    async ({ query, editions, kind, fast }) => {
+      if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         const selected = kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
-        const res = await client.search({ query, sources: selected, limit: kind === "archives" ? 12 : 5 });
+        const res = await client.search({
+          query, sources: selected, limit: kind === "archives" ? 12 : 5,
+          timeoutMs: fast ? 1200 : undefined,
+        });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
         if (kind === "archives") {
