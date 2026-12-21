@@ -465,8 +465,8 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
     {
       action: z.enum(["add", "list", "remove", "test"]).describe("Registry action"),
       name: z.string().optional().describe("Short source slug (required for add/remove/test)"),
-      url: z.string().optional().describe("URL template with {query} or base URL (required for add)"),
-      kind: z.enum(["auto", "html", "json", "opds", "rss"]).optional(),
+      url: z.string().optional().describe("For feed use a fixed public HTTPS URL. Other modes accept a {query} template or base URL."),
+      kind: z.enum(["auto", "html", "json", "opds", "rss", "feed"]).optional(),
       category: z.string().optional().describe("Category label such as catalog, web, commerce, paper, forum"),
       presets: z.array(z.string()).optional().describe("Presets to subscribe this source to (e.g. ['books', 'gems'])"),
       itemSelector: z.string().optional().describe("Optional CSS selector (HTML) or dotted JSON array path"),

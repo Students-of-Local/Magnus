@@ -124,6 +124,19 @@ Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bi
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
+#### Search a publisher directly
+
+Register a public RSS or Atom feed and search it by name. The full MCP source tool accepts `kind: "feed"` too.
+
+```sh
+lss source add nasa_updates --kind feed --url https://www.nasa.gov/feed/
+lss search "NASA" --sources nasa_updates --no-cache --json
+```
+
+The publisher receives a request for its fixed feed URL. LSS matches all search terms in the title and summary locally before applying the result limit. It can find an item missing from a general search index. It cannot establish why an item was missing or confirm the publisher's claims.
+
+Choose the final HTTPS feed URL without query parameters, fragments, credentials, headers or browser mode. Only article links on that same HTTPS origin qualify. Redirected feeds and private-network mode overrides are rejected. Results cover the current feed only. Check the original link and publisher-supplied date. Use the registered name alone with plain search. Other sources, research or configured model ranking can send terms elsewhere.
+
 #### Search across public indexes
 
 Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --json` for broad public discovery. Use this source alone. Check provider errors, then open the best original. If coverage is thin, try an earlier name, identifier or date in the relevant archive. Empty results cannot prove absence.

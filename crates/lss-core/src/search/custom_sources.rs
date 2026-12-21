@@ -1,3 +1,5 @@
+mod feed;
+
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use scraper::{Html, Selector};
@@ -24,7 +26,7 @@ pub struct CustomSourceSpec {
     pub name: String,
     /// URL template containing `{query}` (or a base URL that expands to `{base}/search?q={query}`).
     pub url_template: String,
-    /// Parser mode: `auto` (default), `html`, `json`, `opds`, or `rss`.
+    /// Parser mode: `auto` (default), `html`, `json`, `opds`, `rss`, or fixed `feed`.
     #[serde(default = "default_kind")]
     pub kind: String,
     /// Category label used for hidden-gem ranking (`catalog`, `web`, `commerce`, `paper`, `forum`).
@@ -76,6 +78,9 @@ impl CustomSourceSpec {
     }
 
     pub fn build_query_url(&self, query: &str) -> String {
+        if self.kind == "feed" {
+            return self.url_template.clone();
+        }
         let encoded = urlencoding_component(query);
         let tpl = self.url_template.trim();
         if tpl.contains("{query}") {
@@ -172,6 +177,9 @@ pub fn save_custom_sources(sources: &[CustomSourceSpec]) -> Result<PathBuf> {
 
 pub fn upsert_custom_source(mut spec: CustomSourceSpec) -> Result<(CustomSourceSpec, PathBuf)> {
     spec.name = normalize_source_name(&spec.name)?;
+    if spec.kind == "feed" {
+        feed::endpoint(&spec)?;
+    }
     let url_check = spec.build_query_url("test");
     let parsed = url::Url::parse(&url_check).map_err(|e| LssError::InvalidUrl {
         url: spec.url_template.clone(),
@@ -224,6 +232,34 @@ pub async fn query_custom_source(
     via_tor: bool,
     private_mode: bool,
 ) -> Result<Vec<SearchHit>> {
+    if spec.kind == "feed" {
+        let url = feed::endpoint(spec)?;
+        let unavailable = || LssError::Upstream {
+            provider: spec.name.clone(),
+            message: "Expected a fixed public RSS or Atom feed and 1 to 32 search terms.".into(),
+        };
+        if cfg.network.allow_private_urls {
+            return Err(unavailable());
+        }
+        let mut net = cfg.network.clone();
+        net.max_redirects = 0;
+        let fixed = crate::http::build_client_with_privacy(&net, proxy_url, private_mode)?;
+        let body = crate::http::fetch_bounded_with_transport(
+            &fixed,
+            url.as_str(),
+            &net,
+            None,
+            via_tor,
+            private_mode,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        if body.status != 200 || body.final_url != url.as_str() {
+            return Err(unavailable());
+        }
+        let xml = std::str::from_utf8(&body.bytes).map_err(|_| unavailable())?;
+        return feed::parse(spec, &url, xml, query, limit).ok_or_else(unavailable);
+    }
     let target_url = spec.build_query_url(query);
     let validated =
         validate_remote_url_with_transport(&target_url, cfg.network.allow_private_urls, via_tor)
