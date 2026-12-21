@@ -320,23 +320,36 @@ mod tests {
             sentence.evidence,
             "Supplied segment times (ms) | The blue moon rose."
         );
+        std::fs::write(&sub, "{").unwrap();
+        assert_eq!(seek("other").len(), 1);
+    }
+
+    #[test]
+    fn malformed_shapes_and_unicode_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("sample.wav");
+        let sub = track.with_added_extension("transcript.json");
+        let side = track.with_added_extension("vtt");
+        let seek = |q| super::super::find(q, std::slice::from_ref(&track), 1).unwrap();
+        std::fs::write(&track, b"").unwrap();
+        std::fs::write(side, "00:01.000 --> 00:02.000\nother").unwrap();
         std::fs::write(
             &sub,
-            r#"{"version":"1.0.0","segments":[{"startTime":0,"endTime":1,"body":"İstanbul"}]}"#,
+            r#"{"version":"1.0.0","segments":[{"startTime":0,"endTime":1,"body":"İstanbul"},{"startTime":1,"endTime":2,"body":"talks"}]}"#,
         )
         .unwrap();
-        assert_eq!(seek("İstanbul").len(), 1);
+        assert_eq!(seek("İstanbul talks")[0].end_ms, Some(2000));
+        assert!(seek("stanbul talks").is_empty());
         assert!(seek("stanbul").is_empty());
         assert!(seek("i").is_empty());
         for bad in [
             r#"{"version":"1.0.0","segments":[[0,1,null,"blue moon"]]}"#,
             r#"["1.0.0",[{"startTime":0,"endTime":1,"body":"blue moon"}]]"#,
+            r#"{"version":"1.0.0","segments":[{"startTime":0,"endTime":1,"body":"blue moon"},[1,2,null,"other"]]}"#,
         ] {
             std::fs::write(&sub, bad).unwrap();
             assert!(seek("blue moon").is_empty());
-            assert_eq!(seek("other").len(), 1);
+            assert_eq!(seek("other")[0].source, track.with_added_extension("vtt"));
         }
-        std::fs::write(&sub, "{").unwrap();
-        assert_eq!(seek("other").len(), 1);
     }
 }

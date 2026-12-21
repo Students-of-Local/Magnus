@@ -230,11 +230,19 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
     let mut timed = vec![];
     let mut assets = vec![];
     for (path, kind) in files {
+        let transcript = path.with_added_extension("transcript.json");
         let hit = |source: &Path, text: &str, start_ms, end_ms| {
             let evidence = sanitize_external_text(text, 1024).trim().to_owned();
-            let folded = evidence.to_lowercase();
-            let tokens: std::collections::HashSet<_> = words(&folded).collect();
-            terms.iter().all(|t| tokens.contains(t)).then(|| Hit {
+            let valid = if source == transcript {
+                let tokens: std::collections::HashSet<_> =
+                    words(&evidence).map(str::to_lowercase).collect();
+                podcast_query.iter().all(|t| tokens.contains(t))
+            } else {
+                let folded = evidence.to_lowercase();
+                let tokens: std::collections::HashSet<_> = words(&folded).collect();
+                terms.iter().all(|t| tokens.contains(t))
+            };
+            valid.then(|| Hit {
                 path: path.clone(),
                 kind,
                 source: source.to_owned(),
@@ -249,7 +257,6 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
         let mut found = false;
-        let transcript = path.with_added_extension("transcript.json");
         if kind != "image"
             && let Some(matches) = podcast::search(&transcript, &podcast_terms, limit - timed.len())
         {
