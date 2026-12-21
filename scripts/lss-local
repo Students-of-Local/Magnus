@@ -172,7 +172,8 @@ def phone_group(token):
     return True
 
 
-def exact(pattern, body):
+def locate(pattern, body):
+    possible = None
     regex, kind = pattern
     for match in regex.finditer(body):
         start, end = match.span()
@@ -186,18 +187,20 @@ def exact(pattern, body):
             if start and body[start - 1] == " ":
                 before = body[body.rfind(" ", 0, start - 1) + 1:start - 1]
                 if phone_group(re.split(r"[:=,;]", before)[-1]):
+                    possible = possible or match
                     continue
             if body.startswith(" ", end):
                 pos = body.find(" ", end + 1)
                 after = body[end + 1:pos if pos != -1 else len(body)]
                 if phone_group(re.split(r"[,;]", after, maxsplit=1)[0]):
+                    possible = possible or match
                     continue
         if kind == "ip" and start and body[start - 1] == ":":
             # Accept field:value but never match the tail of an IPv6 address.
             if re.search(r"(?:[:%]|(?<!\w)[a-fA-F0-9]{1,4})$", body[max(0, start - 6):start - 1]):
                 continue
-        return match
-    return None
+        return match, False
+    return possible, True
 
 
 def search(db, args, text):
@@ -213,11 +216,15 @@ def search(db, args, text):
     query = " AND ".join(quoted) if not (args.phrase or args.literal) else '"' + " ".join(words) + '"'
     literal = boundary(text) if args.literal else None
     result = {"safety_notice": evidence["NOTICE"], "hits": [], "more": False}
+    candidates = []
+    if literal:
+        result["possible"] = []
     sql = """SELECT file,source_no,thread,locator,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
              FROM docs WHERE docs MATCH ? ORDER BY rank"""
     for file, number, thread, key, body in db.execute(sql, (args.literal, query)):
+        uncertain = False
         if literal:
-            match = exact(literal, body)
+            match, uncertain = locate(literal, body)
             if not match:
                 continue
             start = max(0, match.start() - 80)
@@ -225,9 +232,22 @@ def search(db, args, text):
             start = max(0, body.find(chr(1)) - 100)
         hit = {"file": file, "source_no": number, "excerpt": body[start:start + 560].replace(chr(1), "")}
         hit.update({"thread": thread, "message": key} if thread else {"line": int(key)})
+        if uncertain:
+            if len(candidates) < args.limit:
+                candidates.append(dict(hit, reason="adjacent_numeric_group"))
+            else:
+                result["more"] = True
+            continue
         result["hits"].append(hit)
         if len(result["hits"]) > args.limit or len(encode(result)) > 8192:
             result["hits"].pop()
+            result["more"] = True
+            break
+    # Only spend the remaining result and byte budgets on unconfirmed leads.
+    for hit in candidates:
+        result["possible"].append(hit)
+        if len(result["hits"]) + len(result["possible"]) > args.limit or len(encode(result)) > 8192:
+            result["possible"].pop()
             result["more"] = True
             break
     return result

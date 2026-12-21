@@ -57,6 +57,22 @@ def test_phone_spans(folder):
         assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
 
 
+def test_ambiguous_evidence(folder):
+    path = folder / "ambiguous.txt"
+    path.write_text("555-0100 555-0199\n+44 20 7946 0958\n555-0100, 555-0199\n"
+                    "555-0100 555-0199; confirmed=555-0100\n", encoding="utf-8")
+    call("build", path)
+    find = lambda q, n=5: call("search", "--literal", q, "--limit", str(n))
+    result = find("555-0100")
+    assert sorted(hit["line"] for hit in result["hits"]) == [3, 4]
+    assert [hit["line"] for hit in result["possible"]] == [1]
+    assert result["possible"][0]["reason"] == "adjacent_numeric_group"
+    suffix = find("7946 0958")
+    assert not suffix["hits"] and suffix["possible"][0]["line"] == 2
+    assert find("555-0199", 1)["hits"][0]["line"] == 3 and find("555-0199", 1)["more"]
+    assert not find("555-0199", 1)["possible"]
+
+
 with tempfile.TemporaryDirectory() as root:
     folder = Path(root).resolve()
     db = folder / "private" / "snapshot.db"
@@ -139,6 +155,7 @@ with tempfile.TemporaryDirectory() as root:
 
     test_identifier_fields(folder)
     test_phone_spans(folder)
+    test_ambiguous_evidence(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()
     second.write_bytes(notes.read_bytes())
