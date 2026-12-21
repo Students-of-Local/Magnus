@@ -364,6 +364,18 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           } }] }));
         return;
       }
+      if (body.query === "Middlemarch") {
+        assert.deepEqual(body.sources, ["builtin:goodreads"]);
+        const goodreads_url = "https://www.goodreads.com/book/show/19089";
+        const book = { title: "本".repeat(240), source: body.sources[0], snippet: "🌍".repeat(400),
+          url: "https://openlibrary.org/books/OL42M", meta: { scope: "edition", goodreads_url } };
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [{ ...book, url }, { ...book, meta: { ...book.meta, scope: "work" } },
+            { ...book, meta: { ...book.meta, goodreads_url: goodreads_url + "?other" } },
+            { ...book, url: "https://openlibrary.org/works/OL7W", meta: { scope: "work", goodreads_url } },
+            ...Array(8).fill(book)] }));
+        return;
+      }
       if (body.query === "Apollo 11") {
         assert.equal(body.limit, 12);
         const other = { title: "Podcast", source: "archive", url, snippet: "Apollo 11" };
@@ -489,6 +501,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(charter.repository, "Lancashire Archives");
     assert.equal(charter.covering_dates, "(28 Mar. 1276)");
     assert.equal(charter.date_match, "within");
+    const books = await call("search", { query: "Middlemarch", kind: "goodreads" });
+    assert.equal(books.hits[0].scope, "work");
+    assert.ok(books.hits.length > 1 && books.omitted >= 7);
+    assert.equal(books.hits[1].scope, "edition");
+    for (const book of books.hits)
+      assert.equal(book.goodreads_url, "https://www.goodreads.com/book/show/19089");
     const archive = await call("search", { query: "Apollo 11", kind: "archives" });
     assert.equal(archive.hits[0].title, "APOLLO  11 liftoff");
     assert.equal(archive.omitted, 2);

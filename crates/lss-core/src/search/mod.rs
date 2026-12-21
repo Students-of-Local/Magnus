@@ -438,6 +438,14 @@ pub async fn meta_search(
         network.max_redirects = 0;
         network.allow_private_urls = false;
     }
+    let books = discovery && sources[0] == discovery::books::SOURCE;
+    if books {
+        network.max_redirects = 0;
+        network.allow_private_urls = false;
+        network.user_agent =
+            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
+                .into();
+    }
     let client = build_client_with_privacy(
         &network,
         transport.proxy_url.as_deref(),

@@ -1,4 +1,5 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
+pub(super) mod books;
 mod hub;
 mod records;
 pub(super) mod scans;
@@ -25,6 +26,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
+            || source.starts_with(books::SOURCE)
             || source.starts_with(symbols::SOURCE)
     })
 }
@@ -57,6 +59,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         || source
             .strip_prefix(sites::PREFIX)
             .is_some_and(|lang| !sites::valid(lang, query))
+        || (source.starts_with(books::SOURCE) && (source != books::SOURCE || !books::valid(query)))
         || query.len() > 512
         || (source.starts_with(records::SOURCE)
             && (source != records::SOURCE || records::request(query).is_none()))
@@ -82,6 +85,7 @@ fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String 
         return records::request(query).expect("validated record query");
     }
     let mut url = match source {
+        books::SOURCE => return books::request(query),
         NEWS => return FEED.into(),
         RECENT => Url::parse("https://www.ebi.ac.uk/europepmc/webservices/rest/search").unwrap(),
         PLACES => Url::parse("https://geocoding-api.open-meteo.com/v1/search").unwrap(),
@@ -127,6 +131,11 @@ pub(super) async fn search(
     } else {
         request(source, query, limit, now.date_naive())
     };
+    let _reservation = if source == books::SOURCE {
+        Some(books::reserve().await)
+    } else {
+        None
+    };
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
@@ -167,6 +176,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if source == records::SOURCE {
         return records::parse(query, &data);
+    }
+    if source == books::SOURCE {
+        return books::parse(&data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {
