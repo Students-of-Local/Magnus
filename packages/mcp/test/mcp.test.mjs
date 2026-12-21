@@ -339,6 +339,20 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query === "tag:scanner | US" || body.query === "Blue in Green | Miles Davis") {
+        const music = body.query.startsWith("Blue");
+        const source = music ? "builtin:music" : "builtin:radio";
+        assert.deepEqual(body.sources, [source]);
+        const id = "9d6d9530-ce29-45f5-af50-8f052716544e";
+        const url = (music ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/") + id;
+        const hit = { source, url, title: "曲".repeat(160), snippet: '響"'.repeat(200), author: "Miles Davis",
+          meta: { checked_at: "2026-12-21T13:00:00Z", country: "US", codec: "MP3", duration_ms: 328000,
+            asset_url: "https://invalid.example/?token=secret" } };
+        res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
+          { ...hit, source: "other" }, { ...hit, url: url + "?token=secret" }, { ...hit, title: "https://secret" },
+          { ...hit, snippet: "Bearer secret" }, ...Array(6).fill(hit)] }));
+        return;
+      }
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
@@ -513,6 +527,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(books.hits[1].scope, "edition");
     for (const book of books.hits)
       assert.equal(book.goodreads_url, "https://www.goodreads.com/book/show/19089");
+    for (const [kind, query] of [["music", "Blue in Green | Miles Davis"], ["radio", "tag:scanner | US"]]) {
+      const data = await call("search", { kind, query });
+      assert.doesNotMatch(JSON.stringify(data), /secret/);
+      assert.ok(data.omitted >= 5 && data.hits.length > 0);
+      const lead = data.hits[0];
+      assert.equal(lead.source, "builtin:" + kind);
+      assert.equal(lead.duration_ms, kind === "music" ? 328000 : undefined);
+      assert.equal(lead.codec, kind === "radio" ? "MP3" : undefined);
+      assert.equal(lead.checked_at, kind === "radio" ? "2026-12-21T13:00:00Z" : undefined);
+    }
     const archive = await call("search", { query: "Apollo 11", kind: "archives" });
     assert.equal(archive.hits[0].title, "APOLLO  11 liftoff");
     assert.equal(archive.omitted, 2);

@@ -55,6 +55,18 @@ For timed words, supply a canonical YouTube watch URL, `find` and a caption lang
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find a recording or a radio station
+
+```sh
+lss search --sources builtin:music --json -- "Blue in Green | Miles Davis"
+lss search --sources builtin:radio --json -- "KEXP | US"
+lss search --sources builtin:radio --json -- "tag:scanner | US"
+```
+
+Compact agents can use `kind: music` for [MusicBrainz](https://musicbrainz.org/) recording credits and durations in milliseconds. Supply a title, optionally followed by a pipe and the exact credited artist. Each process waits one second after a request ends. Space separate CLI runs at least one second apart. A busy service can return a failed source.
+
+Use `kind: radio` for [Radio Browser](https://www.radio-browser.info/) station names or `tag:genre`. The two-letter country after the pipe is optional. Results link to directory entries checked successfully within seven days. Scanner tags can include music and compilations. A directory check cannot establish that a stream is live or official. Search never connects to the streams, listens to calls or transcribes incidents.
+
 ## Find an Internet Archive record or an earlier page
 
 Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`. To locate one public page near a date, use `lss search "2019-07-20 https://www.nasa.gov/" --sources builtin:wayback --timeout-ms 12000 --json`. Use the same query and source in full MCP search. The lookup sends the date and original URL to the Internet Archive. Use a canonical, public URL without a query string or fragment.

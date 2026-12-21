@@ -24,6 +24,7 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 const sources = {
+  music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"],
   goodreads: ["builtin:goodreads"],
@@ -88,11 +89,11 @@ async function captions(client: LssClient, url: string, language: string, find: 
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Goodreads links via Open Library. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site by language (en, ja). Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
         .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics only, e.g. en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
@@ -118,6 +119,14 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const audio = kind === "radio" || kind === "music";
+          if (audio) {
+            const prefix = kind === "music" ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/";
+            if (h.source !== selected[0] || !h.url.startsWith(prefix) ||
+              !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
+              [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
+                /:[/\\]|[@?=]|www\.|bearer\s|authorization|password|api[_-]?key|token\s*:/i.test(v)))) continue;
+          }
           const book = kind === "goodreads";
           const scope = h.meta?.scope;
           const goodreads_url = h.meta?.goodreads_url;
@@ -125,7 +134,13 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = book ? { scope, goodreads_url } : kind ? Object.fromEntries(
+          const details = kind === "music" ? {
+            duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,
+          } : kind === "radio" ? {
+            country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
+            codec: z.string().regex(/^[A-Za-z0-9+]{1,16}$/).safeParse(h.meta?.codec).data,
+            checked_at: z.string().datetime().safeParse(h.meta?.checked_at).data,
+          } : book ? { scope, goodreads_url } : kind ? Object.fromEntries(
             ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
               .flatMap<[string, string | number]>(key => {
@@ -145,7 +160,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: h.published_at, snippet: short(h.snippet, 240) };
+            date: audio ? undefined : h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },
