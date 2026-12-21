@@ -124,6 +124,20 @@ The query goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive p
 
 Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
 
+#### Check new papers, public reporting and place names
+
+Use each source alone. The full MCP search accepts the same name in its `sources` array. These searches skip the result cache, automatic follow-up queries and model reranking. Research and highlights can still open links. Check diagnostics before treating an empty list as an empty sample.
+
+```sh
+lss search "breast cancer" --sources builtin:recent --timeout-ms 15000 --limit 5 --json
+lss search "human rights" --sources builtin:news --json
+lss search "München" --sources builtin:places --json
+```
+
+- `builtin:recent` sends a plain phrase to [Europe PMC](https://europepmc.org/RestfulWebService). LSS checks titles and abstracts in the first 10 to 30 matching MED records, sorted by first publication date. The window includes today and the prior 29 UTC dates. Dates can be estimated. Look for the separate first indexing date, author, journal, article types, PMID and available DOI. LSS skips records without author credit and records marked as retracted. There is no citation minimum. Check the original paper, design and corrections before drawing conclusions.
+- `builtin:news` checks a phrase locally against titles and descriptions in the current [English UN News feed](https://news.un.org/feed/subscribe/en/news/all/rss.xml). Results link to UN News stories published in the last seven days, in feed order. Coverage depends on what remains in the feed. Verify claims with independent sources.
+- `builtin:places` sends a place name to [Open-Meteo](https://open-meteo.com/en/docs/geocoding-api). The [free API](https://open-meteo.com/en/terms) is for noncommercial use. Compare regions and countries before using a [GeoNames](https://www.geonames.org/) result. Map links open [OpenStreetMap](https://www.openstreetmap.org/copyright) at the listed coordinates.
+
 #### Find US law by jurisdiction
 
 `lss search directory --sources law:IL,law:DC --json` returns code portals without sending the terms to a search engine. All 50 states, DC and federal law (`law:US`) have a directory. Direct section formats include `17 USC 107` (US), `CIV 1542` (CA), `RPP 235-B` (NY), `3105.01` (OH), `55.1-1200` (VA) and `59.18.060` (WA). A generated URL is an unverified locator. Some publishers restrict automated reading.
