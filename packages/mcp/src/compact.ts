@@ -33,6 +33,7 @@ const sources = {
   video: ["builtin:youtube"],
   audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
   archives: ["archive", "loc", "documentcloud"],
+  uk_records: ["builtin:uk-records"],
 };
 const sampleLimit = 160000;
 
@@ -83,7 +84,7 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. Check failed sources. Use read to verify.",
+  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
@@ -116,7 +117,8 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const details = kind ? Object.fromEntries(
-            ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id"]
+            ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
+              ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
               .flatMap<[string, string | number]>(key => {
                 const value = h.meta?.[key];
                 if (typeof value === "number") return [[key, value]];
