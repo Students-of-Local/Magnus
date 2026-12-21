@@ -598,6 +598,7 @@ echo '<main>LSC</main>'"#,
 set -eu
 test "$1" = repl && test "$2" = --timeout && test "$4" = -e || exit 1
 case "$5" in *unique-marker*) exit 2;; *document.documentElement.outerHTML*) :;; *) exit 3;; esac
+printf '%s' "$5" > "$0.script"
 test "$LSS_RENDER_TARGET" = "https://example.org/unique-marker?x='"
 printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
 "#,
@@ -611,6 +612,8 @@ printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
         )
         .await
         .unwrap();
+        let script = std::fs::read_to_string(bin.with_extension("script")).unwrap();
+        assert!(script.contains(&serde_json::to_string(include_str!("settle.js")).unwrap()));
         assert!(html.contains("<h1>Title</h1>") && html.contains("href="));
     }
 }

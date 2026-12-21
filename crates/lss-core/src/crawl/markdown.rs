@@ -62,7 +62,7 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
     }
     let markdown = sanitize_external_text(&cleaned_ws, max_markdown_chars);
 
-    let challenge_detected = detect_challenge(&title, &markdown, html);
+    let challenge_detected = detect_challenge(&title, &cleaned_ws, html);
     let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
 
     ExtractedPage {
@@ -781,38 +781,62 @@ fn detect_challenge(title: &str, markdown: &str, raw_html: &str) -> Option<Strin
 }
 
 fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
+    static ARTICLE: OnceLock<Selector> = OnceLock::new();
+    static MAIN: OnceLock<Selector> = OnceLock::new();
     static ROOT: OnceLock<Selector> = OnceLock::new();
-    let roots = ROOT.get_or_init(|| Selector::parse(
-        "#__next, #__nuxt, #root, #app, app-root, main[aria-busy], article[aria-busy], [role=main][aria-busy]"
-    ).unwrap());
-    let short = markdown.trim().chars().take(300).count() < 300;
-    if short && markdown.to_ascii_lowercase().contains("enable javascript") {
-        return true;
-    }
-    doc.select(roots).take(12).any(|el| {
+    static NOSCRIPT: OnceLock<Selector> = OnceLock::new();
+    let prompt = |s: &str| s.len() <= 256 && s.to_ascii_lowercase().contains("enable javascript");
+    let pending = |el: ElementRef<'_>| {
         if el
-            .value()
-            .attr("aria-busy")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([el])
+            .any(|a| {
+                a.value()
+                    .attr("aria-busy")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            })
         {
             return true;
         }
-        if !short {
-            return false;
+        let text = collect_inline_text(el);
+        let label = text.trim_matches(|c: char| c.is_whitespace() || ".!…".contains(c));
+        prompt(label)
+            || matches!(
+                label.to_ascii_lowercase().as_str(),
+                "" | "loading"
+                    | "loading article"
+                    | "loading content"
+                    | "loading page"
+                    | "loading data"
+                    | "please wait"
+                    | "initializing"
+                    | "chargement"
+                    | "cargando"
+                    | "読み込み中"
+                    | "加载中"
+            )
+    };
+    for selector in [
+        ARTICLE.get_or_init(|| Selector::parse("article").unwrap()),
+        MAIN.get_or_init(|| Selector::parse("main, [role=main]").unwrap()),
+        ROOT.get_or_init(|| Selector::parse("#__next, #__nuxt, #root, #app, app-root").unwrap()),
+    ] {
+        let mut nodes = doc
+            .select(selector)
+            .filter(|el| !is_hidden_element(*el))
+            .take(12)
+            .peekable();
+        if nodes.peek().is_some() {
+            return nodes.all(pending);
         }
-        let content = collect_inline_text(el);
-        let label = content.trim_matches(|c: char| c.is_whitespace() || ".!…".contains(c));
-        matches!(
-            label.to_ascii_lowercase().as_str(),
-            "" | "loading"
-                | "please wait"
-                | "initializing"
-                | "chargement"
-                | "cargando"
-                | "読み込み中"
-                | "加载中"
-        )
-    })
+    }
+    prompt(markdown)
+        || (markdown.trim().is_empty()
+            && doc
+                .select(NOSCRIPT.get_or_init(|| Selector::parse("noscript").unwrap()))
+                .take(8)
+                .any(|el| el.text().any(prompt)))
 }
 
 #[cfg(test)]
@@ -823,6 +847,11 @@ mod tests {
     fn shell_detection_uses_parsed_roots_before_output_truncation() {
         let shell = |s: &str| extract_html(s, "https://example.org", 1).js_heavy_detected;
         for html in [
+            "<article>Loading article...</article>",
+            "<main>Loading content…</main>",
+            "<main><h1>Archive</h1><article></article></main>",
+            "<main role='main'>Please enable JavaScript.</main>",
+            "<noscript>Please enable JavaScript</noscript>",
             "<div ID='root'>Loading…</div>",
             "<div id=__nuxt></div>",
             "<app-root>読み込み中</app-root>",
@@ -834,6 +863,10 @@ mod tests {
         }
         for html in [
             "<script>let template = '<div id=app>Loading</div>';</script>",
+            "<div id=app></div><main>Real short article</main>",
+            "<p>A useful text version</p><noscript>Please enable JavaScript</noscript>",
+            "<script>const msg='Please enable JavaScript'</script>",
+            "<article>Loading articles faster saves time.</article>",
             "<main id='app'>Short but useful.</main>",
             "<article aria-busy=false>Here</article>",
         ] {

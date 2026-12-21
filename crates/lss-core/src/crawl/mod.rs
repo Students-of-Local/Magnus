@@ -829,6 +829,20 @@ mod tests {
             page("<title>Just a moment...</title>"),
             Err(LssError::ChallengeBlocked { .. })
         ));
+        let gate = build_scrape_result(
+            "https://example.org",
+            "https://example.org",
+            200,
+            "text/html",
+            "<main>Enter the characters you see below</main>",
+            "lsc",
+            true,
+            false,
+            5,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(gate, Err(LssError::ChallengeBlocked { .. })));
         let article =
             page("<main id=app><h1>Ledger</h1><p>Folio Seven</p><p hidden>discard me</p></main>")
                 .unwrap();

@@ -447,6 +447,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       return JSON.parse(text.split("\n")[1]);
     };
     assert.match((await call("read", {url: url + "?shell"}, true)).error, /still loading/);
+    assert.match((await call("read", {url: url + "?shell", find: "Folio Seven"}, true)).error, /still loading/);
     for (const options of [{ fast: true }, {}, { fast: false }]) {
       const reply = await call("search", { query: "topic", ...options });
       assert.deepEqual(reply.failed, ["ddg"]);
@@ -566,7 +567,10 @@ test("renderer samples the article with a bounded clock", async () => {
       closest: () => busy(now), querySelector: () => null };
     const document = {
       body: { innerText: "Permanent navigation ".repeat(60) },
-      querySelector: s => s.includes("main") ? article : null,
+      querySelector(s) {
+        if (s.includes("main")) return { ...article, innerText: "Permanent heading" };
+        return s === "article" ? article : null;
+      },
       documentElement: { get outerHTML() { return "<main>" + article.innerText + "</main>"; } }
     };
     const initial = document.documentElement.outerHTML;
@@ -578,6 +582,12 @@ test("renderer samples the article with a bounded clock", async () => {
   assert.doesNotMatch(late.initial, /Folio Seven/);
   assert.match(late.html, /Folio Seven/);
   assert.equal(late.now, 1100);
+  for (const wait of ["Please enable JavaScript", "Loading article...", "Loading content…", ""]) {
+    const delayed = await capture(t => t < 900 ? wait : "Folio Seven");
+    assert.match(delayed.html, /Folio Seven/);
+    assert.equal(delayed.now, 1100);
+  }
+  assert.equal((await capture(() => "Loading articles takes time.")).now, 200);
   assert.equal((await capture(t => t < 1300 ? "Navigation" : "Record", t => t < 1300)).now, 1500);
   assert.equal((await capture(() => "Ready")).now, 200);
   for (const text of [() => "", () => "Please wait...", t => String(t)])
