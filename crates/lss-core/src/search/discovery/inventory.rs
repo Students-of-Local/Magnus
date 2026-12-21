@@ -49,14 +49,13 @@ pub(super) async fn lookup(
         return Ok(rows);
     }
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
-    if body.status != 200
-        || body.final_url != url
-        || reuse.is_some_and(|max| body.bytes.len() > max)
-    {
+    // The bounded transport and the publisher parser enforce the network and
+    // format limits. A storage budget cannot turn a fresh result into an error.
+    if body.status != 200 || body.final_url != url {
         return Err(invalid());
     }
     let rows = symbols::parse(query, &body.bytes, limit).ok_or_else(invalid)?;
-    if reuse.is_some() {
+    if reuse.is_some_and(|max| body.bytes.len() <= max) {
         cache::put_cached(&key, &STANDARD.encode(&body.bytes), 3600);
     }
     Ok(rows)
@@ -78,6 +77,11 @@ mod tests {
         writeln!(z, "math.isclose py:function 1 library/math.html#$ -").unwrap();
         writeln!(z, "os.remove py:function 1 library/os.html#$ -").unwrap();
         z.finish().unwrap();
+        // Equal encoded lengths at the limit and one byte below it.
+        while !bytes.len().is_multiple_of(3) {
+            let end = bytes.iter().position(|b| *b == b'3').unwrap();
+            bytes.insert(end, b'0');
+        }
         FetchedBody {
             bytes,
             final_url: URL.into(),
@@ -165,6 +169,15 @@ mod tests {
                     .unwrap();
                 assert!(status.success(), "{phase}");
             };
+            let now = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            };
+            run("uncached", "0");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            let before = now();
             run("cold", "0");
             let path = dir.path().join(format!(
                 "{}.json",
@@ -172,6 +185,9 @@ mod tests {
             ));
             let raw = std::fs::read(&path).unwrap();
             let mut env: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert!(
+                (before + 3600..=now() + 3600).contains(&env["expires_at_unix"].as_u64().unwrap())
+            );
             assert_eq!(env["payload"], STANDARD.encode(body().bytes));
             run("warm", "0");
             run("bypass", "1");
@@ -186,7 +202,18 @@ mod tests {
             return;
         }
         let phase = std::env::var("LSS_RUN_INVENTORY_FIXTURE").unwrap();
-        let cap = Some(body().bytes.len());
+        let len = body().bytes.len();
+        let cap = Some(len);
+        if phase == "uncached" {
+            for limit in [None, Some(len - 1)] {
+                let hits = lookup(QUERY, 1, limit, async |_| Ok(body())).await.unwrap();
+                assert_eq!(
+                    hits[0].url,
+                    "https://docs.python.org/3/library/math.html#math.isclose"
+                );
+            }
+            return;
+        }
         if phase == "warm" {
             let lookup = pinpoint::plan("Python os.remove").unwrap();
             let rows = lookup
@@ -199,9 +226,14 @@ mod tests {
             );
             assert_eq!(rows[0].meta["index_cached"], true);
             assert!(
-                super::lookup(QUERY, 1, Some(1), async |_| Ok(body()))
-                    .await
-                    .is_err()
+                super::lookup(QUERY, 1, Some(len - 1), async |_| Err(
+                    LssError::BudgetExceeded {
+                        resource: "fixture".into(),
+                        limit: len - 1,
+                    }
+                ))
+                .await
+                .is_err()
             );
             assert!(
                 super::lookup(QUERY, 1, None, async |_| Err(LssError::Upstream {
@@ -241,7 +273,12 @@ mod tests {
         }
         let rows = search_with_index(cap, symbols::SOURCE, QUERY, 1, async |url| {
             assert_eq!(url, URL);
-            Ok(body())
+            let mut fresh = body();
+            if phase == "bypass" {
+                let pos = fresh.bytes.iter().position(|b| *b == b'3').unwrap();
+                fresh.bytes[pos] = b'4';
+            }
+            Ok(fresh)
         })
         .await
         .unwrap();
