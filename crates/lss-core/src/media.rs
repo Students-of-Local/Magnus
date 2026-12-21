@@ -212,37 +212,145 @@ pub fn parse_vtt_cues(raw: &str) -> Vec<TranscriptCue> {
 
 /// Parse WebVTT / SRT subtitles, optionally filtering cues by query BEFORE applying the cue cap.
 pub fn parse_vtt_cues_matching(raw: &str, query: Option<&str>) -> Vec<TranscriptCue> {
+    matching_captions(
+        raw,
+        query.unwrap_or_default(),
+        512,
+        true,
+        MAX_TRANSCRIPT_CUES,
+    )
+}
+
+// Keep malformed, missing and truncated blocks from joining two unrelated phrases.
+fn matching_captions(
+    raw: &str,
+    query: &str,
+    max_chars: usize,
+    dedup: bool,
+    limit: usize,
+) -> Vec<TranscriptCue> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut all: Vec<TranscriptCue> = Vec::new();
+    let terms = caption_tokens(query);
+    let mut hits = Vec::new();
+    let mut unordered = Vec::new();
+    let mut recent = Vec::with_capacity(3);
+    let mut previous = String::new();
     for block in normalized.split("\n\n") {
+        if block.trim().is_empty()
+            || (block.split_whitespace().next() == Some("NOTE") && !block.contains("-->"))
+        {
+            continue;
+        }
         let Some((start_ms, end_ms, body)) = local::cue(block) else {
+            recent.clear();
             continue;
         };
-        let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            continue;
-        }
-        let text = sanitize_external_text(&collapsed, 512);
+        let body = if dedup {
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            body
+        };
+        let text = sanitize_external_text(&body, max_chars);
         if text.is_empty() {
+            recent.clear();
             continue;
         }
-        if all.last().is_some_and(|prev| prev.text == text) {
-            continue;
+        // Suppress repeated single results, but retain their actual timing for phrases.
+        let duplicate = dedup && previous == text;
+        if dedup {
+            previous.clone_from(&text);
         }
-        all.push(TranscriptCue {
+        let complete = text == body;
+        if !complete {
+            recent.clear();
+        }
+        if recent.len() == 3 {
+            recent.remove(0);
+        }
+        recent.push(TranscriptCue {
             start_ms,
             end_ms,
             text,
         });
+        if let Some((hit, exact)) = match_ending_here(&recent, &terms, max_chars)
+            && (!duplicate || hit.start_ms != start_ms)
+        {
+            if exact {
+                hits.push(hit);
+            } else if unordered.len() < limit {
+                unordered.push(hit);
+            }
+            if hits.len() == limit {
+                break;
+            }
+        }
+        if !complete {
+            recent.clear();
+        }
     }
-    let mut matched = match query {
-        Some(q) => filter_transcript_cues(&all, q),
-        None => all,
-    };
-    matched.truncate(MAX_TRANSCRIPT_CUES);
-    matched
+    hits.extend(unordered.into_iter().take(limit - hits.len()));
+    hits
 }
 
+// Case conversion can expand a letter into multiple code points.
+fn caption_tokens(text: &str) -> Vec<String> {
+    local::words(text).map(str::to_lowercase).collect()
+}
+
+/// Preserve the all-words rule within a cue. Across cues, match only a
+/// contiguous phrase that uses words from both ends of the window.
+fn match_ending_here(
+    cues: &[TranscriptCue],
+    terms: &[String],
+    max_chars: usize,
+) -> Option<(TranscriptCue, bool)> {
+    let last = cues.last()?;
+    let words = caption_tokens(&last.text);
+    let single = terms.iter().all(|term| words.contains(term));
+    if terms.len() < 2 || (single && words.windows(terms.len()).any(|part| part == terms)) {
+        return single.then(|| (last.clone(), true));
+    }
+    for n in 2..=cues.len().min(3) {
+        let span = &cues[cues.len() - n..];
+        let first = &span[0];
+        let next = &span[1];
+        if first.end_ms > next.start_ms
+            || next.start_ms - first.end_ms > 1000
+            || last.end_ms.checked_sub(first.start_ms)? > 15000
+        {
+            break;
+        }
+        let text = span
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.chars().count() > max_chars {
+            break;
+        }
+        let tokens = caption_tokens(&text);
+        let left = local::words(&first.text).count();
+        let right = tokens.len().saturating_sub(words.len());
+        if tokens
+            .windows(terms.len())
+            .take(left)
+            .enumerate()
+            .any(|(i, part)| i + terms.len() > right && part == terms)
+        {
+            return Some((
+                TranscriptCue {
+                    start_ms: first.start_ms,
+                    end_ms: last.end_ms,
+                    text,
+                },
+                true,
+            ));
+        }
+    }
+    single.then(|| (last.clone(), false))
+}
+
+// Detached cues cannot prove adjacency. Only join while parsing the original blocks.
 /// Filter timestamped transcript cues by whole-word Unicode case-folded token match.
 pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<TranscriptCue> {
     let query_tokens: Vec<String> = local::words(query).map(str::to_lowercase).collect();
@@ -1096,6 +1204,71 @@ mod tests {
     }
 
     #[test]
+    fn spoken_phrase_requires_adjacent_words_and_bounded_time() {
+        let raw = "00:01.111 --> 00:03.000\nhear Über\n\n00:04.000 --> 00:05.000\nalle\n\n00:05.001 --> 00:16.111\nDinge now";
+        let find = |v: &str| parse_vtt_cues_matching(v, Some("über alle dinge"));
+        let hits = find(raw);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (1111, 16111));
+        for bad in [
+            raw.replace("04.000", "04.001"),
+            raw.replace("16.111", "16.112"),
+            raw.replace("04.000", "00.020"),
+            raw.replace("alle", "alle extra"),
+            raw.replace("alle", "alle\n\nbroken"),
+            raw.replace("Dinge", "Dingen"),
+        ] {
+            assert!(find(&bad).is_empty());
+        }
+        let four = "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\nb\n\n00:03.000 --> 00:04.000\nc\n\n00:04.000 --> 00:05.000\nd";
+        assert!(parse_vtt_cues_matching(four, Some("a b c d")).is_empty());
+    }
+
+    #[test]
+    fn preserve_phrase_timing_across_repeats_and_extra_blank_lines() {
+        let pair = "00:01.000 --> 00:02.000\nocean\n\n00:02.000 --> 00:03.000\nspray";
+        for input in [
+            format!("00:00.000 --> 00:01.000\nocean\n\n{pair}"),
+            format!("{pair} from the ocean"),
+            pair.replace("\n\n", "\n\n\n\n"),
+        ] {
+            let hits = parse_vtt_cues_matching(&input, Some("ocean spray"));
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].start_ms, hits[0].end_ms), (1000, 3000));
+        }
+        let broken = pair.replace("\n\n", "\n\nbroken\n\n");
+        assert!(filter_transcript_cues(&parse_vtt_cues(&broken), "ocean spray").is_empty());
+        let city = pair.replace("ocean", "İstanbul");
+        assert_eq!(
+            matching_captions(&city, "İstanbul", 1024, false, 2).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn exact_spans_precede_unordered_hits_and_ignore_editor_notes() {
+        let raw = "00:00.000 --> 00:01.000\nspray ocean\n\nNOTE editor comment\n\n00:01.000 --> 00:02.000\nspray";
+        let hit = &matching_captions(raw, "ocean spray", 1024, false, 1)[0];
+        assert_eq!((hit.start_ms, hit.end_ms), (0, 2000));
+        let mut long = String::new();
+        for i in 0..MAX_TRANSCRIPT_CUES {
+            long.push_str(&format!("00:00.000 --> 00:01.000\nspray ocean {i}\n\n"));
+        }
+        long.push_str(raw);
+        let result = parse_vtt_cues_matching(&long, Some("ocean spray"));
+        assert_eq!(result.len(), MAX_TRANSCRIPT_CUES);
+        assert_eq!(result[0].end_ms, 2000);
+        let city = "00:00.000 --> 00:01.000\nİstanbul";
+        for (q, count) in [("stanbul", 0), ("İstanbul", 1)] {
+            assert_eq!(parse_vtt_cues_matching(city, Some(q)).len(), count);
+            assert_eq!(
+                filter_transcript_cues(&parse_vtt_cues(city), q).len(),
+                count
+            );
+        }
+    }
+
+    #[test]
     fn filters_long_transcripts_before_enforcing_cue_cap() {
         let mut vtt = String::from("WEBVTT\n\n");
         for i in 0..2_005u64 {
@@ -1120,6 +1293,8 @@ mod tests {
         let late_hits = parse_vtt_cues_matching(&vtt, Some("golden needle"));
         assert_eq!(late_hits.len(), 1);
         assert_eq!(late_hits[0].text, "final golden needle");
+        let split = parse_vtt_cues_matching(&vtt, Some("2003 final golden"));
+        assert_eq!((split[0].start_ms, split[0].end_ms), (4_006_000, 4_009_000));
     }
 
     #[test]

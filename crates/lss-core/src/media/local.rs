@@ -253,12 +253,8 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
                     found = true;
                 }
             } else {
-                for (a, b, text) in raw
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .split("\n\n")
-                    .filter_map(cue)
-                {
+                for matched in super::matching_captions(&raw, query, 1024, false, usize::MAX) {
+                    let (a, b, text) = (matched.start_ms, matched.end_ms, matched.text);
                     if let Some(item) = hit(&source, &text, Some(a), Some(b))
                         && !timed.iter().any(|h: &Hit| {
                             h.path == *path && h.start_ms == Some(a) && h.end_ms == Some(b)
@@ -291,6 +287,29 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_spoken_audio_across_srt_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("take.wav");
+        fs::write(&track, b"").unwrap();
+        fs::write(
+            track.with_extension("srt"),
+            "1\n00:00:01,120 --> 00:00:02,300\nocean\n\n2\n00:00:02,340 --> 00:00:03,700\nspray",
+        )
+        .unwrap();
+        let hits = find("ocean spray", &[track], 1).unwrap();
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(1120), Some(3700)));
+        assert_eq!(hits[0].evidence, "ocean spray");
+        let path = dir.path().join("take.wav");
+        fs::write(
+            path.with_extension("srt"),
+            "00:00.000 --> 00:01.000\nspray ocean\n\n00:01.000 --> 00:02.000\nspray",
+        )
+        .unwrap();
+        let hits = find("ocean spray", &[path], 1).unwrap();
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(0), Some(2000)));
+    }
 
     #[test]
     fn rejects_bad_times_and_ambiguous_or_oversized_sidecars() {
