@@ -275,13 +275,63 @@ def local_rows(raw, fmt):
             start = end + 1
 
 
-def show(path, batch, key):
+def record_by_id(db, batch, key):
+    # Narrow candidates using the existing indexed title. The tokenizer
+    # folds case and punctuation, so exact identity still needs both checks.
+    sql = "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
+    params = [batch, key]
+    words = re.findall("[A-Za-z0-9]+", key)
+    if words:
+        sql += " AND evidence MATCH ?"
+        params.append('title:"' + " ".join(words) + '"')
+    row = db.execute(sql, params).fetchone()
+    return row[0] if row else None
+
+
+POINTERS = {"FAMC": "FAM", "FAMS": "FAM", "SOUR": "SOUR", "NOTE": "NOTE", "SNOTE": "SNOTE"}
+
+
+def follow_links(db, result):
+    result.update(linked=[], more=False)
+    require(len(encode(result)) <= MAX_OUTPUT)
+    if not result["record"]:
+        return
+    seen = {result["locator"]}
+    queue = [(result["locator"], result["record"], 0)]
+    while queue:
+        parent, body, depth = queue.pop(0)
+        for line in body.splitlines():
+            match = re.fullmatch(rf"[1-9][0-9]? ([A-Z]+) ({XREF})", line)
+            if not match:
+                continue
+            tag, target = match.groups()
+            if tag not in POINTERS or target in seen or not safe_id(target):
+                continue
+            if depth == 2 or len(result["linked"]) == 8:
+                result["more"] = True
+                return
+            seen.add(target)
+            record = record_by_id(db, result["batch"], target)
+            if record and record.splitlines()[0].split()[:3] != ["0", target, POINTERS[tag]]:
+                record = None
+            result["linked"].append({"from": parent, "tag": tag, "locator": target, "record": record})
+            if len(encode(result)) > MAX_OUTPUT:
+                result["linked"].pop()
+                result["more"] = True
+                return
+            if record:
+                queue.append((target, record, depth + 1))
+
+
+def show(path, batch, key, follow=False):
     require(safe_id(key))
     with open_db(path, False, True) as db:
-        row = db.execute(
-            "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?", (batch, key)
-        ).fetchone()
-    return dict(safety_notice=NOTICE, batch=batch, locator=key, record=row[0] if row else None)
+        # A concurrent batch replacement must not mix two versions of a tree.
+        db.execute("BEGIN")
+        result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=record_by_id(db, batch, key))
+        if follow:
+            follow_links(db, result)
+        return result
 
 
 def replace(path, label, fmt=None):
@@ -366,6 +416,7 @@ def main():
     exact = actions.add_parser("show", help="open a GEDCOM record by tree batch and exact ID")
     exact.add_argument("batch")
     exact.add_argument("id")
+    exact.add_argument("--follow", action="store_true", help="include linked families, citations and notes")
     find = actions.add_parser("search")
     find.add_argument("--local", action="store_true")
     find.add_argument("--batch")
@@ -379,7 +430,7 @@ def main():
             result = lookup(a.db, a)
         elif a.action == "show":
             require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", a.batch) and clean(a.batch) == a.batch)
-            result = show(a.db, a.batch, a.id)
+            result = show(a.db, a.batch, a.id, a.follow)
         else:
             result = replace(a.db, a.batch, getattr(a, "format", None))
         output = encode(result)
