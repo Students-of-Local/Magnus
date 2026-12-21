@@ -471,6 +471,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn caller_mistakes_do_not_disable_fast_video_search() {
+        use crate::search::{SearchOptions, meta_search};
+        let mut cfg = crate::config::Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        cfg.media.ytdlp_bin = tmp.path().join("not-installed").to_string_lossy().into();
+        let opts = SearchOptions {
+            no_cache: true,
+            sources: vec![FAST.into()],
+            limit: 5,
+            ..Default::default()
+        };
+        for query in ["topic | min=x", "topic | max=-1", "topic | creator="] {
+            let response = meta_search(query, &cfg, None, &opts).await.unwrap();
+            assert!(!response.diagnostics[0].ok);
+        }
+        let response = meta_search("topic", &cfg, None, &opts).await.unwrap();
+        let error = response.diagnostics[0].error.as_deref().unwrap();
+        assert!(error.contains("yt-dlp"), "{error}");
+    }
+
     #[test]
     fn fast_is_separate_and_preserves_filtered_candidate_pools() {
         assert!(selected(&[FAST.into()]));
@@ -492,7 +513,10 @@ mod tests {
             let cmd = command("yt-dlp", &req);
             let arg = cmd.as_std().get_args().last().unwrap().to_str().unwrap();
             assert!(arg.starts_with(&format!("ytsearch{n}:topic")));
-            let body = serde_json::json!({"entries":vec![serde_json::json!({"ie_key":"Youtube","id":"Abcdefghijk","title":"topic"});n+1]});
+            let row = serde_json::json!({"ie_key":"Youtube","id":"Abcdefghijk","title":"topic"});
+            let mut body = serde_json::json!({"entries":vec![row.clone();n]});
+            assert!(req.playlist(body.to_string().as_bytes()).is_ok());
+            body["entries"].as_array_mut().unwrap().push(row);
             assert!(req.playlist(body.to_string().as_bytes()).is_err());
         }
     }

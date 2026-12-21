@@ -821,7 +821,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    let caller_error = (src_name.starts_with("local:") || src_name == "builtin:youtube")
+                    let caller_error = (src_name.starts_with("local:") || youtube::route(&src_name, true))
                         && matches!(e, crate::error::LssError::InvalidArgument { .. });
                     let skip_penalty = reading_archive || src_name.starts_with("law:") || caller_error
                         || matches!(&e, crate::error::LssError::Upstream { provider, .. } if provider == "reddit_archive");
