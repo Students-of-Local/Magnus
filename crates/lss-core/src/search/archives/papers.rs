@@ -22,6 +22,9 @@ pub(in crate::search) fn lookup(q: &str) -> Option<(&str, bool)> {
     let mut words = q.split_whitespace().peekable();
     let mut first = true;
     while let Some(word) = words.next() {
+        let word = word
+            .trim_start_matches(['(', '[', '{', '"', '“'])
+            .trim_end_matches([')', ']', '}', '"', '”', '.', ',', ';', '!', '?']);
         let prefixed = word
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("arxiv:"))
@@ -35,7 +38,7 @@ pub(in crate::search) fn lookup(q: &str) -> Option<(&str, bool)> {
                 candidate,
                 words.peek().is_none() && (first || (marker && q.split_whitespace().count() == 2)),
             ));
-        } else if prefixed {
+        } else if prefixed || marker && candidate.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
         marker = word.eq_ignore_ascii_case("arxiv") || word.eq_ignore_ascii_case("arxiv:");
@@ -136,8 +139,19 @@ pub(super) fn parse(xml: &str, limit: usize, expected: Option<&str>) -> Result<V
                 .and_then(|n| n.text())
                 .map(str::trim)
         };
-        let id = field("id")
-            .and_then(|s| path_id(s, "abs/"))
+        let mut ids = entry
+            .children()
+            .filter(|n| n.has_tag_name("id") && n.tag_name().namespace() == ns);
+        let identity = ids.next().ok_or_else(invalid)?;
+        if ids.next().is_some()
+            || identity.children().count() != 1
+            || !identity.first_child().is_some_and(|n| n.is_text())
+        {
+            return Err(invalid());
+        }
+        let id = identity
+            .text()
+            .and_then(|s| path_id(s.trim(), "abs/"))
             .ok_or_else(invalid)?;
         if expected.is_some_and(|wanted| !same_id(wanted, id) || !hits.is_empty()) {
             return Err(invalid());
@@ -193,7 +207,13 @@ pub(super) fn parse(xml: &str, limit: usize, expected: Option<&str>) -> Result<V
     Ok(hits)
 }
 
-pub(in crate::search) fn pdfs(hits: &mut Vec<SearchHit>) {
+pub(in crate::search) fn project(
+    mut hits: Vec<SearchHit>,
+    filters: &crate::search::operators::ParsedQuery,
+) -> Vec<SearchHit> {
+    if filters.filetype.as_deref() != Some("pdf") {
+        return hits;
+    }
     hits.retain_mut(|h| {
         let Some(pdf) = h.meta.get("pdf_url").and_then(Value::as_str) else {
             return false;
@@ -203,6 +223,7 @@ pub(in crate::search) fn pdfs(hits: &mut Vec<SearchHit>) {
             .insert("abstract_url".into(), Value::from(abstract_url));
         true
     });
+    hits
 }
 
 pub(in crate::search) fn exact(hit: &SearchHit, id: &str) -> bool {
@@ -239,6 +260,23 @@ mod tests {
         ] {
             assert_eq!(frontier::plan(&sources, q).unwrap(), ["arxiv"]);
             assert!(endpoint(q, 10).ends_with("?id_list=1706.03762&max_results=1"));
+        }
+        for q in [
+            "Explain arXiv:1706.03762v1.",
+            "Read (arXiv:1706.03762v1), please",
+            "See [arXiv 1706.03762v1].",
+        ] {
+            assert_eq!(lookup(q), Some(("1706.03762v1", false)));
+            assert!(endpoint(q, 1).contains("id_list=1706.03762v1"));
+            assert_eq!(frontier::plan(&sources, q).unwrap().len(), 6);
+        }
+        for suffix in [
+            "arXiv 1706.03762v2.",
+            "arxiv:1706.03762v2",
+            "arxiv 1706.03762v0",
+            "arxiv 1706.03762/v",
+        ] {
+            assert!(lookup(&format!("Compare arXiv:1706.03762v1 with {suffix}")).is_none());
         }
         let filtered = ParsedQuery::parse("arXiv:1706.03762 filetype:pdf", &[], &[], None);
         assert_eq!(
@@ -280,6 +318,39 @@ mod tests {
         ] {
             assert!(parse(bad, 5, None).is_err());
         }
+        for extra in [
+            "<!--split-->0",
+            "<t>0</t>",
+            "</a:id><a:id>https://arxiv.org/abs/1706.03762v4",
+        ] {
+            assert!(
+                parse(
+                    &xml.replace("</a:id>", &format!("{extra}</a:id>")),
+                    5,
+                    Some(id)
+                )
+                .is_err()
+            );
+        }
+        let filters = |q| ParsedQuery::parse(q, &[], &[], None);
+        for (q, path) in [
+            ("arxiv:1706.03762", "abs"),
+            ("arxiv:1706.03762 ext:pdf", "pdf"),
+            ("arxiv:1706.03762 filetype:pdf", "pdf"),
+        ] {
+            let records = project(parse(&xml, 5, Some(id)).unwrap(), &filters(q));
+            assert_eq!(records[0].url, format!("https://arxiv.org/{path}/{id}"));
+            assert_eq!(
+                records[0].meta["pdf_url"],
+                format!("https://arxiv.org/pdf/{id}")
+            );
+            if path == "pdf" {
+                assert_eq!(
+                    records[0].meta["abstract_url"],
+                    format!("https://arxiv.org/abs/{id}")
+                );
+            }
+        }
         for wrong in ["1706.03762v1", "1706.03763"] {
             assert!(parse(&xml, 5, Some(wrong)).is_err());
         }
@@ -296,16 +367,16 @@ mod tests {
             "https://arxiv.org/pdf/1706.03762v2?q",
             "https://arxiv.org/pdf/1706.03762v2#ref",
         ] {
-            let mut records = parse(&feed(id, pdf), 1, Some(id)).unwrap();
+            let records = parse(&feed(id, pdf), 1, Some(id)).unwrap();
             assert!(!records[0].meta.contains_key("pdf_url"));
-            pdfs(&mut records);
+            let records = project(records, &filters("ext:pdf"));
             assert!(records.is_empty());
         }
-        let mut hits = parse(&xml, 5, Some("1706.03762")).unwrap();
+        let hits = parse(&xml, 5, Some("1706.03762")).unwrap();
         assert_eq!(hits[0].title, "Earth & Moon");
         assert_eq!(hits[0].author.as_deref(), Some("Ada"));
         let abstract_url = hits[0].url.clone();
-        pdfs(&mut hits);
+        let mut hits = project(hits, &filters("filetype:pdf"));
         assert_eq!(hits[0].meta["abstract_url"], abstract_url);
         assert_eq!(hits[0].url, "https://arxiv.org/pdf/1706.03762v2");
         for (query, ok) in [

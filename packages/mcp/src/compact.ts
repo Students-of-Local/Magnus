@@ -140,7 +140,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
             typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
           const paper = h.source.split("+").includes("arxiv") &&
-            /^https:\/\/arxiv\.org\/(abs|pdf)\/([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[1-9][0-9]{0,8})?)$/.exec(h.url);
+            /^https:\/\/arxiv\.org\/(abs|pdf)\/((?:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}|[A-Za-z][A-Za-z.\-]{0,48}\/[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{3})(?:v[1-9][0-9]{0,8})?)$/.exec(h.url);
           const related = paper && paper[1] === "abs" && h.meta?.pdf_url === "https://arxiv.org/pdf/" + paper[2]
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
