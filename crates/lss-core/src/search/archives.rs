@@ -487,15 +487,14 @@ impl Capture {
             || raw.contains(['*', '\\', '{', '}'])
             || raw.contains(char::is_whitespace)
             || raw.contains(char::is_control)
-            || !raw.starts_with("https://") && !raw.starts_with("http://")
         {
             return Err(bad());
         }
         let page = crate::security::validate_url_syntax(raw, false).map_err(|_| bad())?;
         let domain = page.domain().ok_or_else(bad)?;
-        let (scheme, rest) = raw.split_once("://").ok_or_else(bad)?;
+        let (_, rest) = raw.split_once("://").ok_or_else(bad)?;
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let default_port = if scheme == "https" { 443 } else { 80 };
+        let default_port = if page.scheme() == "https" { 443 } else { 80 };
         if !(authority.eq_ignore_ascii_case(domain)
             || authority.eq_ignore_ascii_case(&format!("{domain}:{default_port}")))
             || page.path().strip_prefix('/') != Some(path)
@@ -512,7 +511,7 @@ impl Capture {
                 if escaped.is_ascii()
                     && escaped != b' '
                     && !escaped.is_ascii_alphanumeric()
-                    && !b"-._~".contains(&escaped)
+                    && !b"-._~!$&'()+,;=:@".contains(&escaped)
                 {
                     return Err(bad());
                 }
@@ -609,6 +608,7 @@ impl Capture {
         let ts = row["timestamp"].as_str()?;
         if ts.len() != 14
             || !ts.bytes().all(|b| b.is_ascii_digit())
+            || ts.ends_with("60")
             || row["available"] != true
             || row["status"] != "200"
         {
@@ -650,10 +650,23 @@ impl Capture {
 mod dated_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn encoded_path_data_keeps_its_spelling() {
+        let sources = vec!["builtin:wayback".to_string()];
+        let plan = |s: &str| Capture::plan(&sources, s);
+        let query = plan("2019-07-20 HTTPS://en.wikipedia.org:443/wiki/C%2B%2B")
+            .unwrap()
+            .unwrap();
+        assert_eq!(query.original, "https://en.wikipedia.org/wiki/C%2B%2B");
+        assert!(query.endpoint().contains("C%252B%252B"));
+        for bad in ["%2A", "%2F", "%0A", "%3F", "%23", "%252A"] {
+            assert!(plan(&format!("2019-07-20 https://en.wikipedia.org/wiki/{bad}")).is_err());
+        }
+    }
     #[tokio::test]
     async fn dated_lookup_checks_target_and_actual_capture() {
         let sources = vec!["builtin:wayback".to_string()];
-        let plan = |s| Capture::plan(&sources, s);
+        let plan = |s: &str| Capture::plan(&sources, s);
         for bad in [
             "2019-02-29 https://www.nasa.gov/",
             "2019-07-20 http://127.0.0.1",
@@ -704,6 +717,17 @@ mod dated_tests {
             changed["archived_snapshots"]["closest"][key] = bad;
             assert!(q.parse(&changed).is_none());
         }
+        for (old, new) in [
+            ("20190721000642", "20190721123460"),
+            ("web.archive.org", "other.org"),
+            ("20190720", "20190719"),
+        ] {
+            let changed = v.to_string().replace(old, new);
+            assert!(q.parse(&serde_json::from_str(&changed).unwrap()).is_none());
+        }
+        let mut wrong = v.clone();
+        wrong["url"] = json!("https://other.org/");
+        assert!(q.parse(&wrong).is_none());
         let invalid = v.to_string().replace("20190721000642", "20190230000642");
         assert!(q.parse(&serde_json::from_str(&invalid).unwrap()).is_none());
         let result=q.lookup(async |url| {
