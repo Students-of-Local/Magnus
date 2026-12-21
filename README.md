@@ -421,7 +421,20 @@ scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
 scripts/lss-evidence --db evidence.db search "motor" --source reddit
 ```
 
-Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Output is capped at 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+
+### Run several searches against one snapshot
+
+Pipe a JSON array to `search-many` to reuse one read-only connection. For example, an agent can check a transcript for three phrases in one call.
+
+```sh
+printf '%s\n' '["motor noise","belt tension","bearing wear"]' |
+  scripts/lss-evidence --db evidence.db search-many --phrase --limit 2
+```
+
+Send 1 to 32 strings in at most 64 KiB of UTF-8 JSON. Each query accepts up to 480 characters and 1 to 24 words. The same search options apply to every query. For private records, use `--local` and optionally `--batch` with the separate records database.
+
+Read one JSON line per query in order, including repeats and misses. Each line has the same safety notice, hits and `more` flag as a single search. The maximum reply is 512 KiB. For a small context, send fewer queries or lower `--limit`. If a query fails, the command exits without printing earlier results.
 
 ### Build a private file from notes, tables and family trees
 
