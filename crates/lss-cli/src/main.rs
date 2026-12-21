@@ -467,6 +467,127 @@ enum CacheAction {
     Clear,
 }
 
+fn pipe_error() -> LssError {
+    LssError::Config("expected one token from a private pipe, see lss x search --help".into())
+}
+
+#[cfg(unix)]
+fn pipe_token(input: &impl std::os::fd::AsFd) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::File::from(
+        input
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|_| pipe_error())?,
+    );
+    if !file
+        .metadata()
+        .map_err(|_| pipe_error())?
+        .file_type()
+        .is_fifo()
+    {
+        return Err(pipe_error());
+    }
+    let mut buf = Vec::with_capacity(4099);
+    file.take(4099)
+        .read_to_end(&mut buf)
+        .map_err(|_| pipe_error())?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if !(1..=4096).contains(&buf.len()) || !buf.iter().all(u8::is_ascii_graphic) {
+        return Err(pipe_error());
+    }
+    String::from_utf8(buf).map_err(|_| pipe_error())
+}
+
+fn select_x_access(
+    cfg: &mut Config,
+    requested: bool,
+    read: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    if requested {
+        cfg.x.api_bearer_token = Some(read()?);
+    }
+    Ok(())
+}
+
+fn require_x_route(required: bool, proxy: Option<&str>) -> Result<()> {
+    if required && proxy.is_none_or(str::is_empty) {
+        return Err(LssError::Config(
+            "X search requires a configured proxy for this request".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod x_access_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_pipe_overrides_only_on_success() {
+        let mut cfg = Config::default();
+        cfg.x.api_bearer_token = Some("configured".into());
+        select_x_access(&mut cfg, false, || panic!()).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("configured"));
+        assert!(select_x_access(&mut cfg, true, || Err(pipe_error())).is_err());
+        select_x_access(&mut cfg, true, || Ok("replacement".into())).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("replacement"));
+        for args in [
+            ["lss", "x", "search", "topic", "--token-stdin"],
+            ["lss", "x", "search", "topic", "--require-proxy"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        assert!(Cli::try_parse_from(["lss", "x", "post", "1", "--token-stdin"]).is_err());
+        assert!(require_x_route(true, None).is_err());
+        assert!(require_x_route(true, Some("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(require_x_route(false, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_input_requires_a_pipe_and_one_line() {
+        use std::io::{Write, pipe};
+        assert!(pipe_token(&std::fs::File::open("Cargo.toml").unwrap()).is_err());
+        assert!(pipe_token(&std::fs::File::open("/dev/null").unwrap()).is_err());
+        let read = |data: String| {
+            let (rx, mut tx) = pipe().unwrap();
+            let writer = std::thread::spawn(move || tx.write_all(data.as_bytes()));
+            let result = pipe_token(&rx);
+            writer.join().unwrap().unwrap();
+            result
+        };
+        for end in ["", "\n", "\r\n"] {
+            assert_eq!(
+                read(format!("{}{end}", "z".repeat(4096))).unwrap().len(),
+                4096
+            );
+            assert!(read(format!("{}{end}", "z".repeat(4097))).is_err());
+        }
+        for invalid in ["", "\n", "mock value", "mock\r", "mock\nsecond", "mock\0"] {
+            assert!(
+                !read(invalid.into())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mock")
+            );
+        }
+        let (rx, mut tx) = pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            tx.write_all(&[b'z'; 4099]).unwrap();
+            tx
+        });
+        assert!(pipe_token(&rx).is_err());
+        drop(writer.join().unwrap());
+    }
+}
+
 #[derive(Subcommand)]
 enum XAction {
     /// Search the last seven days with official API access (X_BEARER_TOKEN, usage may be billed)
@@ -474,6 +595,12 @@ enum XAction {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
+        /// Unix only. Read one authorized token from a pipe, never a terminal or file
+        #[arg(long)]
+        token_stdin: bool,
+        /// Require a configured proxy or private transport. Never retry direct
+        #[arg(long)]
+        require_proxy: bool,
         /// Prefer latest/chronological ordering where supported (official API v2 recency sort)
         #[arg(long)]
         latest: bool,
@@ -1191,15 +1318,47 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::X { action } => {
+            let required = matches!(
+                action,
+                XAction::Search {
+                    require_proxy: true,
+                    ..
+                }
+            );
+            let piped = matches!(
+                action,
+                XAction::Search {
+                    token_stdin: true,
+                    ..
+                }
+            );
+            // An explicitly protected request never borrows a public proxy
+            // discovered by the shared pool.
+            let configured = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
             let transport = resolve_transport(
                 global_private,
                 global_tor,
-                false,
+                required,
                 None,
                 &cfg,
-                Some(&proxies),
+                Some(if required || piped {
+                    &configured
+                } else {
+                    &proxies
+                }),
             )
             .await?;
+            require_x_route(required, transport.proxy_url.as_deref())?;
+            select_x_access(&mut cfg, piped, || {
+                #[cfg(unix)]
+                {
+                    pipe_token(&std::io::stdin())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(pipe_error())
+                }
+            })?;
             let client = build_client_with_privacy(
                 &cfg.network,
                 transport.proxy_url.as_deref(),
@@ -1211,6 +1370,7 @@ async fn run(cli: Cli) -> Result<()> {
                     limit,
                     latest,
                     max_pages,
+                    ..
                 } => {
                     let opts = x::XSearchOptions {
                         limit,
