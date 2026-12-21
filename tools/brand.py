@@ -25,7 +25,7 @@ def layers(svg, required):
 def portrait(master):
     root = layers(master, LAYERS)
     pose = root.find(".//*[@id='investigate']")
-    if not {"glass", "handle", "left-foreleg", "grip"} <= {e.get("id") for e in pose.iter()}:
+    if not {"glass", "handle", "left-foreleg", "grip", "glint"} <= {e.get("id") for e in pose.iter()}:
         raise ValueError("Keep the lens and the paw in one posing group")
     namespace = "http://www.w3.org/2000/svg"
     ET.register_namespace("", namespace)
@@ -52,7 +52,7 @@ if __name__ == "__main__":
     image = portrait((BRAND / "magnus-full.svg").read_text(encoding="utf-8"))
     layers((BRAND / "wordmark.svg").read_text(encoding="utf-8"), set("MAGNUS") | {"spark"})
     if args.check:
-        if output.read_bytes() != image.encode():
+        if output.read_text(encoding="utf-8") != image:
             raise SystemExit("Stale portrait. Run python3 tools/brand.py")
     else:
         output.write_bytes(image.encode())

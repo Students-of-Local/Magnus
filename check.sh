@@ -25,6 +25,8 @@ echo "==> TypeScript MCP typecheck, build & integration tests"
 (cd packages/mcp && LSS_BIN="$LSS_BIN_PATH" npm run typecheck && LSS_BIN="$LSS_BIN_PATH" npm test)
 
 if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* && "$OSTYPE" != win32* ]]; then
+  echo "==> Check the portrait against the seated master"
+  python3 -I tools/brand.py --check
   echo "==> Offline evidence imports and search"
   python3 -I scripts/check-evidence.py
 fi
