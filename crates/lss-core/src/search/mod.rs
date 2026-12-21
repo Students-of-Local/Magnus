@@ -332,6 +332,7 @@ pub async fn meta_search(
     opts: &SearchOptions,
 ) -> Result<SearchResponse> {
     let started = Instant::now();
+    let capture = archives::Capture::plan(&opts.sources, query)?;
     let parsed_q = operators::ParsedQuery::parse(
         query,
         &opts.include_domains,
@@ -343,6 +344,8 @@ pub async fn meta_search(
     let pair = editions::plan(&opts.sources, &parsed_q.clean_query)?;
     let sources = if pair.is_some() {
         vec![opts.sources[0].trim().to_ascii_lowercase()]
+    } else if capture.is_some() {
+        vec!["builtin:wayback".into()]
     } else if wide {
         frontier::plan(&opts.sources, &parsed_q.clean_query)?
     } else {
@@ -374,6 +377,7 @@ pub async fn meta_search(
     .await?;
     let effective_no_cache = pair.is_some()
         || wide
+        || capture.is_some()
         || opts.no_cache
         || transport.private_mode
         || (sources.iter().any(|s| s == "reddit")
@@ -407,8 +411,13 @@ pub async fn meta_search(
         return Ok(hit);
     }
 
+    let mut network = cfg.network.clone();
+    if capture.is_some() {
+        network.max_redirects = 0;
+        network.allow_private_urls = false;
+    }
     let client = build_client_with_privacy(
-        &cfg.network,
+        &network,
         transport.proxy_url.as_deref(),
         transport.private_mode,
     )?;
@@ -424,6 +433,7 @@ pub async fn meta_search(
     );
     let futures = sources.iter().map(|src| {
         let fallback=inferred.as_deref();
+        let capture = capture.as_ref();
         let src_name = src.clone();
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
@@ -550,6 +560,9 @@ pub async fn meta_search(
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
                     "archive" => archives::search_internet_archive(&c, &q, per_source).await,
+                    "builtin:wayback" if capture.is_some() => capture.expect("validated capture").lookup(async |url|{
+                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                    }).await,
                     "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
                     "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
                     "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
@@ -812,7 +825,11 @@ pub async fn meta_search(
 
     let mut reranked_with_liquid = false;
 
-    if !preserve_source_order(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
+    if capture.is_none()
+        && !preserve_source_order(&opts.sources)
+        && opts.rerank_with_liquid
+        && !fused.is_empty()
+    {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,

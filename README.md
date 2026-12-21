@@ -47,6 +47,12 @@ Compact tool results fit in 8 KiB of serialized JSON before transport framing. T
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find an Internet Archive record or an earlier page
+
+Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`. To locate one public page near a date, use `lss search "2019-07-20 https://www.nasa.gov/" --sources builtin:wayback --timeout-ms 12000 --json`. Use the same query and source in full MCP search. The lookup sends the date and original URL to the Internet Archive. Use a canonical, public URL without a query string or fragment.
+
+Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
+
 ## Find a topic in another language
 
 Ask compact search for `{"query":"Tokyo National Museum","editions":"en:ja"}`. Use `title` as a local search term, `url` to read the Japanese article and `origin` to check the English match. Leave out `editions` when searching other indexes with the local title.
