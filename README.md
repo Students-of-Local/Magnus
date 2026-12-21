@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="docs/brand/mark.svg" width="84" alt="Local Studio mark: a cobalt disc cut by a cloud with three inner leaves">
+  <img src="docs/brand/magnus.svg" width="224" alt="A fawn mastiff as Sherlock Holmes, holding a brass lens in one paw">
 </p>
 
-<h1 align="center">Local Studio Search (<code>lss</code>)</h1>
+<h1 align="center"><img src="docs/brand/wordmark.svg" width="308" alt="Magnus"></h1>
 
-Search public sources, read documents and find evidence in your own files. The Rust CLI runs on Linux, macOS and Windows. Agents can use the same commands over MCP.
+<p align="center">Search the web, research papers, archives, media and your own files from a terminal or an AI agent.</p>
+
+Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
 ## Choose a starting point
 
@@ -15,15 +17,23 @@ Search public sources, read documents and find evidence in your own files. The R
 | A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
 | A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
 
-Web queries go to the selected services. Start with public terms. For sensitive material, check which local tools and optional remote endpoints are configured before processing it.
+For JSON output, try one of these searches without an API key.
+
+```sh
+lss search --sources builtin:frontier --limit 5 --json -- "GitHub astral-sh/uv"
+lss search --sources builtin:docs --json -- "Python asyncio.TaskGroup"
+lss search --sources builtin:news --json -- "human rights"
+```
+
+The Rust CLI runs on Linux, macOS and Windows. Public searches send terms to selected services unless the source filters a public feed locally. Check each result against the original source. Before processing sensitive files, check which local tools and remote services are configured.
 
 ## Connect an agent
 
 Use Rust stable and Node.js 20 or later. From a trusted checkout, build the CLI and the stdio server. The last command prints an MCP entry with the local paths. It leaves the agent’s settings alone.
 
 ```sh
-git clone https://github.com/Students-of-Local/local-studio-search
-cd local-studio-search
+git clone https://github.com/Students-of-Local/magnus
+cd magnus
 cargo build --locked --release --bin lss
 (cd packages/mcp && npm ci && npm run build)
 node packages/mcp/dist/cli.js --compact --print-config
@@ -382,6 +392,9 @@ Check `d1_probability` and `warnings`. Times locate samples and can miss the res
 `python3 scripts/check-omni.py` uses a loopback test double after `./check.sh`.
 
 ### 5. Media, archives, privacy-first downloads, and SIMD threat scanner
+
+- **Live Twitch channels** with `lss media live "Chess" --twitch-stdin --limit 5 --json`. Only use this when the caller explicitly authorizes a direct Twitch request. Connect a trusted credential provider to stdin through a pipe. It must write the Twitch client ID and matching app or user access token on separate lines, then close the pipe. Never put them in chat, arguments or files. This command accepts 12 to 256 ASCII letters or digits per line. It ignores ambient credentials and rejects private and Tor mode.
+  The [official Twitch search endpoint](https://dev.twitch.tv/docs/api/reference/search) matches channel names and categories. Read the fenced JSON in `report`. Check `observed_at`, `started_at` and `skipped`. One page contains up to 20 results. A true `more` means Twitch has another page. Streams can end immediately. Ordinary Twitch links and recordings do not establish live status.
 
 - **YouTube metadata** with `lss search "backpropagation | creator=Andrej Karpathy | min=3600" --sources youtube --limit 4 --json`. Use `builtin:youtube` if a custom source owns the short name. The local yt-dlp process searches up to 30 public candidates without downloading videos. At least one topic term must match the title or description. It ignores user configuration and plugins. This source rejects private, proxy and Tor modes. Research skips automatic follow-up searches.
   - Put optional filters after the topic, separated by pipes. Creator matches the whole display name ignoring case. Display names can repeat. Use `channel=UC…` for an exact 24-character channel ID. Min and max mean inclusive seconds. Missing required metadata excludes a candidate. Creator and channel searches also require a whole topic word in the title or description. Common filler words alone do not qualify when more specific terms are present. An empty list applies only to this sample. Check descriptions against the original video or timestamped transcript.
