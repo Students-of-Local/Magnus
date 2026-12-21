@@ -404,6 +404,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         diagnostics: [{ source: "ddg", ok: false }, { source: "archive", ok: body.query !== "failed" }],
         hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x") }] : [],
       }));
+    } else if (req.url === "/v1/ingest") {
+      assert.equal(body.target, url);
+      assert.equal(body.query, "manual: gas flap");
+      res.end(JSON.stringify({ source: url, title: "Example 2024", scan: { findings: [] },
+        metadata: { manual: { at_limit: false, check_edition: true, leads: [{ label: "Fuel door", url: url + "#door" }] } },
+        chunks: [0,1,2,3].map(index => ({ index, score: 1, heading: "Fuel", text: "🔑".repeat(900) })) }));
     } else if (req.url === "/v1/media/transcript") {
       if (body.query === "missing") return res.end("{}");
       if (body.query === "empty") return res.end('{"cues":[]}');
@@ -446,6 +452,13 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    const manual = await call("read", { url, manual: "gas flap" });
+    assert.equal(manual.leads[0].url, url + "#door");
+    assert.equal(manual.passages[0].heading, "Fuel");
+    assert.ok(manual.atLimit && manual.checkEdition);
+    assert.deepEqual((await call("read", { url, find: "manual: gas flap" })).matches, []);
+    for (const options of [{ find: "gas" }, { cursor: "" }, { captions: "en" }, { url: "https://name@example.org/" }])
+      await call("read", { url, manual: "gas flap", ...options }, true);
     assert.match((await call("read", {url: url + "?shell"}, true)).error, /still loading/);
     assert.match((await call("read", {url: url + "?shell", find: "Folio Seven"}, true)).error, /still loading/);
     for (const options of [{ fast: true }, {}, { fast: false }]) {

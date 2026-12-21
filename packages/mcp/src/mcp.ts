@@ -427,7 +427,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
       query: z
         .string()
         .optional()
-        .describe("Optional query to BM25-rank chunks so only the highest-signal passages are returned"),
+        .describe("Rank chunks. Use manual: followed by a space and a vehicle topic for passages and contents links. Check the edition."),
       chunkTokens: z.number().int().min(100).max(4000).optional().describe("Target tokens per chunk (default 400)"),
       topChunks: z.number().int().min(1).max(64).optional().describe("Max chunks returned (default 12)"),
       maxChars: z.number().int().min(500).max(120000).optional().describe("Max markdown preview chars (default 24000)"),
