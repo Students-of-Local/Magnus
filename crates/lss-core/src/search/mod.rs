@@ -49,9 +49,9 @@ pub struct SearchOptions {
     pub private_mode: bool,
     /// Require Tor SOCKS5h routing (implies private_mode).
     pub use_tor: bool,
-    /// Optional domain allowlist (Exa-style `includeDomains`, merged with `site:` operators).
+    /// Optional domain allowlist merged with `site:` operators.
     pub include_domains: Vec<String>,
-    /// Optional domain blocklist (Exa-style `excludeDomains`, merged with `-site:` operators).
+    /// Optional domain blocklist merged with `-site:` operators.
     pub exclude_domains: Vec<String>,
     /// Optional filetype filter (merged with `filetype:` / `ext:` operators).
     pub filetype: Option<String>,
@@ -899,7 +899,7 @@ pub async fn meta_search(
 
     fused.truncate(opts.limit.max(1));
 
-    // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
+    // Optional live BM25 passage highlights on top results (fetched concurrently).
     if opts.with_highlights && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {
