@@ -2,6 +2,8 @@ mod doctor;
 mod extra_cmds;
 mod server;
 
+mod onair;
+
 use clap::{Parser, Subcommand};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
 use lss_core::cache;
@@ -535,6 +537,15 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Search currently live Twitch channels. Direct public request with explicit authorization.
+    Live {
+        query: String,
+        /// Read a client ID and access token on separate lines from a pipe.
+        #[arg(long, required = true)]
+        twitch_stdin: bool,
+        #[arg(long, short, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=20))]
+        limit: u8,
+    },
     /// Find local images, video and audio by name or caption. Return edit points in ms.
     Find {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
@@ -1442,6 +1453,23 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::Live {
+                query,
+                twitch_stdin,
+                limit,
+            } => {
+                let report =
+                    onair::search(&query, limit, twitch_stdin, global_private || global_tor)
+                        .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        json!({"safety_notice":UNTRUSTED_DATA_NOTICE, "report":report})
+                    );
+                } else {
+                    println!("{report}");
+                }
+            }
             MediaAction::Find {
                 like,
                 start_frame,
