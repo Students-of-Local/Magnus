@@ -1,5 +1,6 @@
 mod doctor;
 mod extra_cmds;
+mod files;
 mod server;
 
 use clap::{Parser, Subcommand};
@@ -60,6 +61,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Rank file names under a trusted local directory. JSON output, no content reads
+    Files {
+        root: PathBuf,
+        query: String,
+        #[arg(long, short, default_value_t = 10)]
+        limit: usize,
+    },
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
@@ -784,12 +792,20 @@ fn main() {
         .name("lss-main".to_string())
         .stack_size(STACK_BYTES)
         .spawn(|| {
+            let cli = Cli::parse();
+            let json_mode = cli.json;
+            if let Commands::Files { root, query, limit } = &cli.command {
+                return finish(
+                    files::search(root, query, *limit).map(|r| println!("{}", json!(r))),
+                    json_mode,
+                );
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_BYTES)
                 .build()
                 .expect("failed to initialize Tokio runtime");
-            rt.block_on(async_main())
+            finish(rt.block_on(Box::pin(run(cli))), json_mode)
         })
         .expect("failed to spawn lss main thread")
         .join()
@@ -799,10 +815,8 @@ fn main() {
     }
 }
 
-async fn async_main() -> i32 {
-    let cli = Cli::parse();
-    let json_mode = cli.json;
-    if let Err(err) = Box::pin(run(cli)).await {
+fn finish(result: Result<()>, json_mode: bool) -> i32 {
+    if let Err(err) = result {
         if json_mode {
             println!(
                 "{}",
@@ -831,6 +845,7 @@ async fn run(cli: Cli) -> Result<()> {
     let _ = proxies.load_cache().await;
 
     match cli.command {
+        Commands::Files { .. } => unreachable!(),
         Commands::Search {
             query,
             sources,
