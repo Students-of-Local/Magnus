@@ -386,7 +386,8 @@ fn normalized(node: &Value, key: &str) -> Option<f64> {
         weighted += index as f64 * p;
     }
     // Allow rounding of the probabilities printed by the server.
-    ((total - 1.0).abs() <= 0.001)
+    (0.999..=1.001)
+        .contains(&total)
         .then(|| (weighted / total / (probs.len() - 1) as f64).clamp(0., 1.))
 }
 
@@ -461,6 +462,55 @@ mod tests {
             json!({"type":"noul","noul":0.25}),
         ] {
             assert_eq!(read(answer), Some(0.25));
+        }
+    }
+
+    #[test]
+    fn require_complete_decisions_and_valid_envelopes() {
+        let base = json!({
+            "relevance":{"type":"score","score":3},
+            "primary_source":{"type":"noul","noul":1},
+            "prompt_injection":{"type":"noul","noul":0},
+            "hidden_gem":{"type":"noul","noul":0.4}
+        });
+        assert_eq!(rerank_bonus(&base, false), Some(0.8));
+        assert_eq!(rerank_bonus(&json!({"results":base}), true), Some(0.9));
+        for key in base.as_object().unwrap().keys() {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert_eq!(rerank_bonus(&missing, true), None);
+            assert_eq!(
+                rerank_bonus(&missing, false),
+                (key == "hidden_gem").then_some(0.8)
+            );
+            let mut wrong = base.clone();
+            wrong[key] = if key == "relevance" {
+                json!({"type":"noul","noul":1})
+            } else {
+                json!({"type":"score","score":1,"legend":{"0":"no","1":"yes"}})
+            };
+            assert_eq!(rerank_bonus(&wrong, true), None);
+        }
+        for invalid in [Value::Null, json!([]), json!(1)] {
+            let mut bad = base.clone();
+            bad["answers"] = invalid;
+            assert_eq!(rerank_bonus(&bad, true), None);
+        }
+    }
+
+    #[test]
+    fn accept_legacy_distribution_rounding_at_both_boundaries() {
+        for (p, valid) in [
+            (0.99899, false),
+            (0.999, true),
+            (1.001, true),
+            (1.00101, false),
+        ] {
+            let data = json!({"results":{"rank":{"probabilities":[p/2.,p/2.]}}});
+            assert_eq!(
+                extract_probability_or_score(&data, "rank"),
+                valid.then_some(0.5)
+            );
         }
     }
 }
