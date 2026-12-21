@@ -111,6 +111,18 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
+## Check what research actually read
+
+```sh
+lss research "SQLite" --sources github --no-auto --no-rerank --crawl-top 0 --json
+```
+
+Use `--no-auto` (full MCP `autoResearch: false`) to stop generated follow-up searches. Initial sources, reranking and opening result pages have separate controls. Set `crawlTop` to zero and `rerank` to false for just the selected search.
+
+Read `coverage.pivots_failed` alongside `pivots_attempted`. Only whole follow-up query errors count here. Check `diagnostics` for failures at individual providers, even when no whole query failed.
+
+Each `coverage.crawls` entry gives a one-based hit `rank`. A failed fetch has no page. Otherwise `page` counts from one in `crawled_pages`. Check for `http_error` before using text. A 2xx response is `empty` for blank Markdown or `extracted` for nonblank Markdown. Verify the final URL, archive flags, warnings and quoted passage before relying on it. A page can be unrelated even when extraction succeeds.
+
 ```bash
 # Grounded citation-backed brief ($0 local)
 lss answer "transformer attention scaling laws" --sources arxiv,hn,wikipedia --json
