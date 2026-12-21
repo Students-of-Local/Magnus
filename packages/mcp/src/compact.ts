@@ -173,6 +173,8 @@ export function compactTools(server: McpServer, client: LssClient) {
         let start = 0;
         if (cursor === undefined) {
           const page = await client.scrape({ url, maxChars: find ? sampleLimit : 32000, fallbackArchive: false });
+          if (page.js_heavy_detected)
+            return failure("Page still loading. Try a public text version or a configured renderer.");
           if (page.status < 200 || page.status >= 300 || !page.markdown.trim())
             return failure("No readable page. Try another lead.");
           if (find) {
