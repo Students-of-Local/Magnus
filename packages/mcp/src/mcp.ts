@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { compactTools } from "./compact.js";
 import { z } from "zod";
 
 import { LssClient, type LssClientOptions } from "./client.js";
@@ -10,13 +11,15 @@ import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */
-export function createSearchMcpServer(options: LssClientOptions = {}): McpServer {
+export function createSearchMcpServer(options: LssClientOptions & { compact?: boolean } = {}): McpServer {
   const client = new LssClient(options);
 
   const server = new McpServer({
     name: "local-studio-search",
     version: "0.1.0",
   });
+
+  if (options.compact) return compactTools(server, client);
 
   server.tool(
     "search",
@@ -563,7 +566,7 @@ export function createSearchMcpServer(options: LssClientOptions = {}): McpServer
   return server;
 }
 
-export async function runStdioMcpServer(options: LssClientOptions = {}): Promise<void> {
+export async function runStdioMcpServer(options: LssClientOptions & { compact?: boolean } = {}): Promise<void> {
   const server = createSearchMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
