@@ -130,7 +130,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             if (h.published_at != null || h.source !== selected[0] || !h.url.startsWith(prefix) ||
               !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
               [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
-                /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:authorization|password|api[_-]?key|token|secret|signature|access[_-]?token)\s*[:=]/i.test(v)))) continue;
+                /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
           }
           const book = kind === "goodreads";
           const scope = h.meta?.scope;

@@ -349,7 +349,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           meta: { checked_at: new Date(Date.now() - 60000).toISOString(), country: "US", codec: "MP3", duration_ms: 328000,
             asset_url: "https://invalid.example/?token=secret" } };
         res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
-          { ...hit, source: "other" }, { ...hit, url: url + "?token=secret" }, { ...hit, title: "https://secret" },
+          hit, { ...hit, source: "other" }, { ...hit, url: url + "?token=secret" }, { ...hit, title: "https://secret" },
+          { ...hit, snippet: "Cookie: sid=secret" }, { ...hit, title: "scanner,sessionid=secret" },
           { ...hit, snippet: "Bearer secret" }, { ...hit, author: "//secret/clip" },
           { ...hit, published_at: "2020-01-01", title: "secret" },
           ...(music ? [] : [undefined, "bad", "1990-01-01T00:00:00Z", "2999-01-01T00:00:00Z"].map(checked_at =>

@@ -89,7 +89,7 @@ fn text(v: &Value) -> Option<String> {
     let value = clean(v.as_str()?.trim(), usize::MAX);
     static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)[:][/\\]|[/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:authorization|password|api[_-]?key|token|secret|signature|access[_-]?token)\s*[:=]",
+            r"(?i)[:][/\\]|[/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+",
         )
         .unwrap()
     });
@@ -117,7 +117,7 @@ pub(super) fn parse(
     } else {
         data.as_array()?
     };
-    if rows.len() > 20 {
+    if rows.len() > if music { 10 } else { 20 } {
         return None;
     }
     let mut seen = HashSet::new();
@@ -136,7 +136,9 @@ pub(super) fn parse(
             continue;
         };
         let mut h = if music {
-            let credits = row["artist-credit"].as_array()?;
+            let Some(credits) = row["artist-credit"].as_array() else {
+                continue;
+            };
             let artists: Vec<_> = credits
                 .iter()
                 .filter_map(|v| text(&v["name"]).or_else(|| text(&v["artist"]["name"])))
@@ -200,7 +202,8 @@ pub(super) fn parse(
                 format!("https://www.radio-browser.info/history/{id}"),
                 &format!("Directory listing. Audio unverified. {tags}"),
             )?;
-            h.meta.insert("country".into(), json!(cc));
+            h.meta
+                .insert("country".into(), json!(cc.to_ascii_uppercase()));
             h.meta.insert("checked_at".into(), json!(checked));
             if let Some(codec) = text(&row["codec"]).filter(|c| {
                 c.len() <= 16 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+')
@@ -335,6 +338,58 @@ mod tests {
                 parse(RADIO, "kexp", now, &json!([bad]))
                     .unwrap_or_default()
                     .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn display_fields_exclude_access_parameters_and_skip_malformed_records() {
+        let now = Utc::now();
+        for field in [
+            "public,scanner,sessionid=abc123",
+            "Cookie: sessionid=example",
+            "auth=example",
+            "X-Auth-Token: example",
+            "session_key:value",
+            "sid=example",
+            "access_key=example",
+        ] {
+            assert!(text(&json!(field)).is_none());
+        }
+        let row = json!({"id":ID,"title":"What? E=mc²","artist-credit":[{"name":"Jazz"}]});
+        let bad = json!({"id":ID,"title":"Invalid"});
+        assert!(parse(MUSIC, "What?", now, &json!({"count":1,"recordings":[bad]})).is_none());
+        assert_eq!(
+            parse(
+                MUSIC,
+                "What?",
+                now,
+                &json!({"count":2,"recordings":[bad,row]})
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let station = json!({"stationuuid":ID,"name":"KEXP","tags":"public,Cookie: sid=example","countrycode":"us","lastcheckok":1,"lastcheckoktime_iso8601":now});
+        let hits = parse(RADIO, "KEXP", now, &json!([station])).unwrap();
+        assert_eq!(hits[0].meta["country"], "US");
+        assert!(!hits[0].snippet.contains("example"));
+        for n in [10, 11] {
+            assert_eq!(
+                parse(
+                    MUSIC,
+                    "What?",
+                    now,
+                    &json!({"count":n,"recordings":vec![row.clone();n]})
+                )
+                .is_some(),
+                n == 10
+            );
+        }
+        for n in [20, 21] {
+            assert_eq!(
+                parse(RADIO, "KEXP", now, &json!(vec![station.clone(); n])).is_some(),
+                n == 20
             );
         }
     }
