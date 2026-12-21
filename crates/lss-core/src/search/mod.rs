@@ -4,6 +4,7 @@ pub mod assets;
 pub(crate) mod community;
 pub mod custom_sources;
 pub mod datasets;
+mod discovery;
 pub(crate) mod editions;
 pub(crate) mod frontier;
 pub mod knowledge;
@@ -85,7 +86,7 @@ impl Default for SearchOptions {
 }
 
 pub(crate) fn preserve_source_order(sources: &[String]) -> bool {
-    editions::selected(sources) || community::explicit(sources)
+    editions::selected(sources) || community::explicit(sources) || discovery::selected(sources)
 }
 
 fn charges_bing(source: &str) -> bool {
@@ -341,7 +342,8 @@ pub async fn meta_search(
     community::check(&opts.sources, &parsed_q.clean_query)?;
     let wide = frontier::selected(&opts.sources);
     let pair = editions::plan(&opts.sources, &parsed_q.clean_query)?;
-    let sources = if pair.is_some() {
+    let discovery = discovery::plan(&opts.sources, &parsed_q.clean_query)?;
+    let sources = if pair.is_some() || discovery {
         vec![opts.sources[0].trim().to_ascii_lowercase()]
     } else if wide {
         frontier::plan(&opts.sources, &parsed_q.clean_query)?
@@ -372,7 +374,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = pair.is_some()
+    let effective_no_cache = discovery
+        || pair.is_some()
         || wide
         || opts.no_cache
         || transport.private_mode
@@ -517,6 +520,9 @@ pub async fn meta_search(
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                         }).await
                     }
+                    _ if discovery => discovery::search(&src_name,&q,per_source,async |url|{
+                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                    }).await,
                     _ if pair.is_some() => {
                         let route = pair.expect("validated language pair");
                         let url = route.request(&q, per_source);

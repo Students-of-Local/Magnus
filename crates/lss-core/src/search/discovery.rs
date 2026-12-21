@@ -1,0 +1,387 @@
+//! Explicit, source-ordered searches. Never expand a topic into other providers.
+use crate::error::{LssError, Result};
+use crate::http::FetchedBody;
+use crate::security::sanitize_external_text as clean;
+use crate::types::SearchHit;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde_json::{Value, json};
+use url::Url;
+
+const RECENT: &str = "builtin:recent";
+const PLACES: &str = "builtin:places";
+const NEWS: &str = "builtin:news";
+const FEED: &str = "https://news.un.org/feed/subscribe/en/news/all/rss.xml";
+
+pub(super) fn selected(raw: &[String]) -> bool {
+    raw.iter().any(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            RECENT | NEWS | PLACES
+        )
+    })
+}
+
+pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
+    if !selected(raw) {
+        return Ok(false);
+    }
+    if raw.len() != 1
+        || query.len() > 512
+        || !query.chars().any(char::is_alphanumeric)
+        || (raw[0].trim().eq_ignore_ascii_case(RECENT) && query.contains(['"', '\\', '*', '?']))
+    {
+        return Err(LssError::InvalidArgument {
+            field: "sources".into(),
+            message: "Use one discovery source with a plain public topic up to 512 bytes.".into(),
+        });
+    }
+    Ok(true)
+}
+
+fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
+    let mut url = match source {
+        NEWS => return FEED.into(),
+        RECENT => Url::parse("https://www.ebi.ac.uk/europepmc/webservices/rest/search").unwrap(),
+        PLACES => Url::parse("https://geocoding-api.open-meteo.com/v1/search").unwrap(),
+        _ => unreachable!(),
+    };
+    if source == RECENT {
+        let start = today - Duration::days(29);
+        let terms = format!(
+            r#"TITLE_ABS:"{query}" AND SRC:MED AND FIRST_PDATE:[{start} TO {today}] sort_date:y"#
+        );
+        url.query_pairs_mut().extend_pairs([
+            ("query", terms.as_str()),
+            ("format", "json"),
+            ("resultType", "core"),
+            ("pageSize", &limit.max(10).to_string()),
+        ]);
+    } else {
+        url.query_pairs_mut()
+            .extend_pairs([("name", query), ("count", &limit.to_string())]);
+    }
+    url.into()
+}
+
+pub(super) async fn search(
+    source: &str,
+    query: &str,
+    limit: usize,
+    fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
+) -> Result<Vec<SearchHit>> {
+    let now = Utc::now();
+    let url = request(source, query, limit, now.date_naive());
+    let invalid = || LssError::Upstream {
+        provider: source.into(),
+        message: "Unavailable or inconsistent public records.".into(),
+    };
+    let body = fetch(url.clone()).await.map_err(|_| invalid())?;
+    if body.status != 200 || body.final_url != url {
+        return Err(invalid());
+    }
+    let mut hits = parse(source, query, now, &body.bytes).ok_or_else(invalid)?;
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if source == NEWS {
+        return news(std::str::from_utf8(body).ok()?, query, now);
+    }
+    let data: Value = serde_json::from_slice(body).ok()?;
+    if !data["error"].is_null() {
+        return None;
+    }
+    if source == PLACES {
+        if data.get("results").is_none() && data["generationtime_ms"].is_number() {
+            return Some(vec![]);
+        }
+        let rows = data["results"].as_array()?;
+        if rows.len() > 30 {
+            return None;
+        }
+        return rows.iter().map(place).collect();
+    }
+    let rows = data["resultList"]["result"].as_array()?;
+    let total = data["hitCount"].as_u64()?;
+    if rows.len() > 30 || total < rows.len() as u64 || (total == 0) != rows.is_empty() {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for row in rows {
+        if let Some(hit) = article(row, query, now.date_naive())? {
+            hits.push(hit);
+        }
+    }
+    // Ask for date order upstream and keep ties stable.
+    hits.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Some(hits)
+}
+
+fn hit(source: &str, category: &str, title: &str, url: String, snippet: &str) -> Option<SearchHit> {
+    let title = clean(title.trim(), 400);
+    (!title.is_empty()).then(|| SearchHit {
+        source: source.into(),
+        category: category.into(),
+        title,
+        url,
+        snippet: clean(snippet, 600),
+        published_at: None,
+        author: None,
+        decisions: Default::default(),
+        score: 0.,
+        meta: Default::default(),
+    })
+}
+
+fn article(row: &Value, query: &str, today: NaiveDate) -> Option<Option<SearchHit>> {
+    let date: NaiveDate = row["firstPublicationDate"].as_str()?.parse().ok()?;
+    let types = row["pubTypeList"]["pubType"]
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    if !(today - Duration::days(29)..=today).contains(&date)
+        || !types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("Journal Article"))
+        || types
+            .iter()
+            .any(|t| t.to_ascii_lowercase().contains("retract"))
+        || row["commentCorrectionList"]["commentCorrection"]
+            .as_array()
+            .is_some_and(|links| {
+                links.iter().any(|link| {
+                    link["type"]
+                        .as_str()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("retract"))
+                })
+            })
+        || row
+            .get("isRetracted")
+            .is_some_and(|v| v != "N" && v != false)
+    {
+        return Some(None);
+    }
+    let pmid = row["pmid"].as_str()?;
+    if row["source"] != "MED"
+        || pmid.is_empty()
+        || pmid.len() > 10
+        || !pmid.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let title = row["title"].as_str()?;
+    let abstract_text = row["abstractText"].as_str().unwrap_or("");
+    let phrase = query.to_lowercase();
+    if ![title, abstract_text].iter().any(|s| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .contains(&phrase)
+    }) {
+        return Some(None);
+    }
+    let journal = clean(row["journalInfo"]["journal"]["title"].as_str()?, 220);
+    let mut h = hit(
+        RECENT,
+        "paper",
+        title,
+        format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"),
+        abstract_text,
+    )?;
+    let author = clean(row["authorString"].as_str().unwrap_or("").trim(), 250);
+    if author.is_empty() || journal.trim().is_empty() {
+        return Some(None);
+    }
+    h.author = Some(author);
+    h.published_at = Some(date.to_string());
+    let indexed: NaiveDate = row["firstIndexDate"].as_str()?.parse().ok()?;
+    h.meta.insert("first_indexed".into(), json!(indexed));
+    h.meta.insert("pmid".into(), json!(pmid));
+    h.meta.insert("journal".into(), json!(journal));
+    h.meta.insert(
+        "publication_types".into(),
+        json!(clean(&types.join(", "), 240)),
+    );
+    if let Some(doi) = row["doi"].as_str() {
+        h.meta.insert("doi".into(), json!(clean(doi, 200)));
+    }
+    Some(Some(h))
+}
+
+fn place(row: &Value) -> Option<SearchHit> {
+    let lat = row["latitude"].as_f64()?;
+    let lon = row["longitude"].as_f64()?;
+    if lat.abs() > 90. || lon.abs() > 180. {
+        return None;
+    }
+    let region = ["admin1", "country"]
+        .iter()
+        .filter_map(|k| row[*k].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut h = hit(
+        PLACES,
+        "place",
+        row["name"].as_str()?,
+        format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=11/{lat}/{lon}"),
+        &region,
+    )?;
+    h.meta.insert("latitude".into(), json!(lat));
+    h.meta.insert("longitude".into(), json!(lon));
+    h.meta
+        .insert("geonames_id".into(), json!(row["id"].as_u64()?));
+    h.meta
+        .insert("publisher".into(), json!("Open-Meteo / GeoNames"));
+    Some(h)
+}
+
+fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: 10000,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
+    let rss = doc.root_element();
+    if !rss.has_tag_name("rss") {
+        return None;
+    }
+    let channel = rss.children().find(|n| n.has_tag_name("channel"))?;
+    let mut hits = Vec::new();
+    let phrase = query.to_lowercase();
+    let mut items = channel
+        .children()
+        .filter(|n| n.has_tag_name("item"))
+        .peekable();
+    items.peek()?;
+    for item in items {
+        let read = |name: &str| item.children().find(|n| n.has_tag_name(name))?.text();
+        let date = DateTime::parse_from_rfc2822(read("pubDate")?)
+            .ok()?
+            .with_timezone(&Utc);
+        let title = read("title")?;
+        let desc = read("description").unwrap_or("");
+        if !(now - Duration::days(7)..=now).contains(&date)
+            || ![title, desc]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&phrase))
+        {
+            continue;
+        }
+        let guid = read("guid")?;
+        let path = guid.strip_prefix("https://news.un.org/en/story/")?;
+        let segments = path.split('/').collect::<Vec<_>>();
+        if segments.len() != 3
+            || segments
+                .iter()
+                .any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let mut h = hit(NEWS, "news", title, guid.into(), desc)?;
+        h.published_at = Some(date.to_rfc3339());
+        h.meta.insert("publisher".into(), json!("UN News"));
+        hits.push(h);
+    }
+    Some(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn now() -> DateTime<Utc> {
+        "2026-02-01T00:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn explicit_public_routes_are_isolated() {
+        for source in [NEWS, PLACES, RECENT] {
+            assert!(plan(&[source.into()], "a").unwrap());
+            assert!(plan(&[source.into(), "all".into()], "a").is_err());
+            assert!(parse(source, "a", now(), b"{}").is_none());
+        }
+        assert!(plan(&[RECENT.into()], r#"x" OR *"#).is_err());
+        assert_eq!(request(NEWS, "secret", 4, now().date_naive()), FEED);
+        let url = Url::parse(&request(RECENT, "A & B", 3, now().date_naive())).unwrap();
+        assert_eq!(
+            url.query_pairs().next().unwrap().1,
+            r#"TITLE_ABS:"A & B" AND SRC:MED AND FIRST_PDATE:[2026-01-03 TO 2026-02-01] sort_date:y"#
+        );
+        assert!(
+            request(PLACES, "München", 3, now().date_naive())
+                .ends_with("name=M%C3%BCnchen&count=3")
+        );
+    }
+
+    #[test]
+    fn publication_window_ignores_index_date_and_citations() {
+        let row = |date: &str, kind: &str| {
+            json!({"source":"MED","pmid":"1234","doi":"10.1000/xyz","authorString":"B Example",
+            "firstPublicationDate":date,"firstIndexDate":"2026-01-31","title":"New evidence","abstractText":"Topic  X",
+            "journalInfo":{"journal":{"title":"Journal"}},"pubTypeList":{"pubType":["Journal Article",kind]}})
+        };
+        let mut linked = row("2026-02-01", "Trial");
+        linked["commentCorrectionList"] = json!({"commentCorrection":[{"type":"Retraction in"}]});
+        let data = json!({"hitCount":6,"resultList":{"result":[row("2026-01-02","Review"),
+            row("2026-01-03","Review"),row("2026-02-02","Trial"),
+            row("2026-02-01","Retracted Publication"),linked,row("2026-02-01","Trial")]}});
+        let hits = parse(RECENT, "topic x", now(), data.to_string().as_bytes()).unwrap();
+        assert_eq!(hits.len(), 2);
+        let h = &hits[0];
+        assert_eq!(h.published_at.as_deref(), Some("2026-02-01"));
+        assert_eq!(h.meta["journal"], "Journal");
+        assert_eq!(h.meta["publication_types"], "Journal Article, Trial");
+        assert_eq!(h.meta["first_indexed"], "2026-01-31");
+        assert_eq!(h.meta["doi"], "10.1000/xyz");
+        assert_eq!(h.url, "https://pubmed.ncbi.nlm.nih.gov/1234/");
+        assert!(
+            parse(RECENT, "else", now(), data.to_string().as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn only_recent_original_reporting() {
+        let story = |seconds| {
+            format!(
+                "<item><title>Space &amp; time</title><guid>https://news.un.org/en/story/2026/01/1</guid><pubDate>{}</pubDate></item>",
+                (now() + Duration::seconds(seconds)).to_rfc2822()
+            )
+        };
+        let items = [0, 1, -604800, -604801].map(story).join("");
+        let feed = format!("<rss><channel>{items}</channel></rss>");
+        let hits = news(&feed, "space", now()).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].meta["publisher"], "UN News");
+        assert_eq!(hits[0].title, "Space & time");
+        assert_eq!(
+            hits[1].published_at.as_deref(),
+            Some("2026-01-25T00:00:00+00:00")
+        );
+        assert!(news(&feed.replace("news.un.org", "other.org"), "space", now()).is_none());
+        assert!(news(&feed.replace("pubDate", "date"), "space", now()).is_none());
+        assert!(news(&feed[..feed.len() - 1], "space", now()).is_none());
+    }
+
+    #[test]
+    fn map_links_only_take_valid_coordinates() {
+        let mut p =
+            json!({"latitude":48.0,"longitude":11.0,"id":123,"name":"Munich","country":"Germany"});
+        let h = place(&p).unwrap();
+        assert_eq!(
+            h.url,
+            "https://www.openstreetmap.org/?mlat=48&mlon=11#map=11/48/11"
+        );
+        assert_eq!(h.meta["geonames_id"], 123);
+        p["longitude"] = json!(-181);
+        assert!(place(&p).is_none());
+        assert!(
+            parse(PLACES, "q", now(), br#"{"generationtime_ms":0.1}"#)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

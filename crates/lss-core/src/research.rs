@@ -44,9 +44,8 @@ impl Default for ResearchOptions {
 }
 
 fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<String>)> {
-    if crate::search::editions::selected(&opts.sources)
+    if crate::search::preserve_source_order(&opts.sources)
         || crate::search::frontier::selected(&opts.sources)
-        || crate::search::community::explicit(&opts.sources)
         || crate::search::youtube::selected(&opts.sources)
         || crate::search::law_lookup(&opts.sources)
         || !(opts.auto_research || opts.hidden_gems)
@@ -60,6 +59,11 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
 fn frontier_suppresses_all_generated_queries() {
     let mut opts = ResearchOptions::default();
     assert!(!automatic_pivots("test", &opts).is_empty());
+    for source in ["builtin:recent", "builtin:places", "builtin:news"] {
+        opts.sources = vec![source.into()];
+        assert!(automatic_pivots("test", &opts).is_empty());
+        assert!(!rank_research("test", vec![vec![]], &opts).1);
+    }
     opts.sources = vec!["builtin:wiki:en:ja".into()];
     assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["reddit:rust".into()];
