@@ -130,17 +130,23 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
                         .map(|s| s.trim_start_matches("www.").to_owned())
                 })
                 .unwrap_or_default();
-            Some((count, host, hit))
+            // A matching host label is a relevance hint, never proof of ownership.
+            let title = hit.title.to_lowercase();
+            let named = host.split(['.', '-']).any(|label| {
+                label.len() >= 4 && terms.contains(label) && super::contains_term(&title, label)
+            });
+            Some((count, host, hit, named))
         })
         .collect();
     rows.sort_by(|a, b| {
         b.0.cmp(&a.0)
+            .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.2.score.total_cmp(&a.2.score))
             .then_with(|| a.2.url.cmp(&b.2.url))
     });
     let mut counts = std::collections::HashMap::new();
     let mut ranked = Vec::with_capacity(rows.len());
-    for (n, host, hit) in rows {
+    for (n, host, hit, _) in rows {
         let rank = counts.entry((n, host)).or_insert(0usize);
         ranked.push((std::cmp::Reverse(n), *rank, hit));
         *rank += 1;

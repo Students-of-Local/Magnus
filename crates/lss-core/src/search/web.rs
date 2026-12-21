@@ -12,6 +12,15 @@ use crate::types::SearchHit;
 /// Zero-key web search: races DuckDuckGo HTML and Bing RSS concurrently so a DDG HTTP 202
 /// interstitial never adds serial latency. Prefers DDG results when both succeed.
 pub async fn search_ddg(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    search_web(client, query, limit, &Default::default()).await
+}
+
+pub(super) async fn search_web(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    filters: &super::operators::ParsedQuery,
+) -> Result<Vec<SearchHit>> {
     let ddg_fut = async {
         let url = format!(
             "https://html.duckduckgo.com/html/?q={}",
@@ -28,16 +37,35 @@ pub async fn search_ddg(client: &Client, query: &str, limit: usize) -> Result<Ve
             return None;
         }
         let html = resp.text().await.ok()?;
-        let parsed = parse_ddg_html(&html, limit);
-        (!parsed.is_empty()).then_some(parsed)
+        preferred_hits(&html, limit, filters)
     };
 
-    let bing_fut = search_bing_rss(client, query, limit);
-    let (ddg_res, bing_res) = tokio::join!(ddg_fut, bing_fut);
-    if let Some(hits) = ddg_res {
-        return Ok(hits);
+    prefer_web(ddg_fut, search_bing_rss(client, query, limit)).await
+}
+
+fn preferred_hits(
+    html: &str,
+    limit: usize,
+    filters: &super::operators::ParsedQuery,
+) -> Option<Vec<SearchHit>> {
+    let hits = parse_ddg_html(html, limit);
+    hits.iter().any(|h| filters.matches_hit(h)).then_some(hits)
+}
+
+// Drive both requests without spawning. Dropping a pending backup releases
+// its response as soon as the preferred provider has a usable answer.
+async fn prefer_web<T>(
+    preferred: impl Future<Output = Option<T>>,
+    backup: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(preferred, backup);
+    tokio::select! {
+        value = &mut preferred => match value {
+            Some(value) => Ok(value),
+            None => backup.await,
+        },
+        saved = &mut backup => preferred.await.map_or(saved, Ok),
     }
-    bing_res
 }
 
 /// Zero-key Bing RSS web search — fast, lightweight, structured XML.
@@ -319,11 +347,25 @@ pub async fn search_wikipedia(
 
 /// Hacker News Algolia API — extraordinary source for niche technical hidden gems.
 pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://hn.algolia.com/api/v1/search?query={}&hitsPerPage={}",
+    hn_results(client, query, limit, false).await
+}
+
+fn hn_url(query: &str, limit: usize, stories: bool) -> String {
+    format!(
+        "https://hn.algolia.com/api/v1/search?query={}&hitsPerPage={}{}",
         urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
+        limit.clamp(1, 25),
+        if stories { "&tags=story" } else { "" }
+    )
+}
+
+pub(super) async fn hn_results(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    stories: bool,
+) -> Result<Vec<SearchHit>> {
+    let url = hn_url(query, limit, stories);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -343,14 +385,18 @@ pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec
         source_name: "hn".to_string(),
         message: e.to_string(),
     })?;
+    Ok(hn_hits(&val, limit))
+}
+
+fn hn_hits(val: &Value, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(arr) = val.get("hits").and_then(|h| h.as_array()) {
         for item in arr.iter().take(limit) {
             let object_id = item.get("objectID").and_then(|v| v.as_str()).unwrap_or("");
             let title = item
                 .get("title")
-                .or_else(|| item.get("story_title"))
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
+                .or_else(|| item.get("story_title").and_then(Value::as_str))
                 .unwrap_or("");
             if title.is_empty() {
                 continue;
@@ -358,7 +404,10 @@ pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec
             let target_url = item
                 .get("url")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    Url::parse(s)
+                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+                })
                 .map(String::from)
                 .unwrap_or_else(|| format!("https://news.ycombinator.com/item?id={object_id}"));
             let mut meta = BTreeMap::new();
@@ -405,7 +454,7 @@ pub async fn search_hn(client: &Client, query: &str, limit: usize) -> Result<Vec
             });
         }
     }
-    Ok(hits)
+    hits
 }
 
 /// Official open zero-auth Bluesky AppView search (`api.bsky.app` / `public.api.bsky.app`, zero ban risk).
@@ -919,6 +968,69 @@ pub fn strip_simple_html_tags(input: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn usable_web_results_never_wait_for_a_stuck_backup() {
+        let reply = prefer_web(async { Some(7) }, std::future::pending());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), reply)
+                .await
+                .unwrap()
+                .unwrap(),
+            7
+        );
+        let slow = async {
+            tokio::task::yield_now().await;
+            Some(8)
+        };
+        assert_eq!(prefer_web(slow, async { Ok(9) }).await.unwrap(), 8);
+        assert_eq!(
+            prefer_web(async { None }, async { Ok(9) }).await.unwrap(),
+            9
+        );
+        assert!(
+            prefer_web::<usize>(async { None }, async {
+                Err(LssError::Upstream {
+                    provider: "bing".into(),
+                    message: "down".into(),
+                })
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn excluded_preferred_hit_keeps_fallback_available() {
+        let filters =
+            crate::search::operators::ParsedQuery::parse("manual site:example.org", &[], &[], None);
+        let html = r#"<div class="result"><a class="result__a" href="https://example.com/">Manual</a></div>"#;
+        assert_eq!(parse_ddg_html(html, 1).len(), 1);
+        let backup = parse_ddg_html(&html.replace("example.com", "example.org"), 1);
+        let hits = prefer_web(async { preferred_hits(html, 1, &filters) }, async {
+            Ok(backup)
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits[0].url, "https://example.org/");
+    }
+
+    #[test]
+    fn frontier_requests_stories_but_explicit_hn_keeps_comments() {
+        assert!(hn_url("sqlite", 5, true).ends_with("&tags=story"));
+        assert!(!hn_url("sqlite", 5, false).contains("tags="));
+        let hits = hn_hits(
+            &json!({"hits":[
+                {"objectID":"1","title":"Reference","url":"https://example.org/doc"},
+                {"objectID":"2","title":"Ask HN","url":null},
+                {"objectID":"3","title":null,"story_title":"Comment","comment_text":"words"}
+            ]}),
+            5,
+        );
+        assert_eq!(hits[0].url, "https://example.org/doc");
+        assert!(hits[1].url.ends_with("item?id=2"));
+        assert_eq!(hits[2].snippet, "words");
+    }
 
     #[test]
     fn parses_bluesky_appview_posts() {

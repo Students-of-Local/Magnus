@@ -414,6 +414,7 @@ pub async fn meta_search(
             || parsed_q.has_filters(),
     );
     let futures = sources.iter().map(|src| {
+        let filters = &parsed_q;
         let fallback=inferred.as_deref();
         let src_name = src.clone();
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
@@ -451,7 +452,7 @@ pub async fn meta_search(
             let mut reading_archive = false;
             let fut = async {
                 match src_name.as_str() {
-                    "ddg" => web::search_ddg(&c, &q, per_source).await,
+                    "ddg" => web::search_web(&c, &q, per_source, filters).await,
                     "bing" => web::search_bing_rss(&c, &q, per_source).await,
                     "searxng" => {
                         searxng::search_searxng(
@@ -509,7 +510,7 @@ pub async fn meta_search(
                         }).await
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
-                    "hn" => web::search_hn(&c, &q, per_source).await,
+                    "hn" => web::hn_results(&c, &q, per_source, wide).await,
                     sub if sub.starts_with("reddit:")=> community::sample(&sub[7..],&q,100,false,async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
@@ -1459,6 +1460,24 @@ mod tests {
             crate::research::deep_research("public test", &Config::default(), None, &opts).await,
             Err(crate::error::LssError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn matching_host_breaks_coverage_ties_without_promoting_partial_matches() {
+        let mut hits = vec![
+            mk_hit("Python task groups", "https://apython.org/", "ddg", "web"),
+            mk_hit("Python", "https://python.example/", "ddg", "web"),
+            mk_hit(
+                "Python task groups",
+                "https://docs.python.org/",
+                "ddg",
+                "web",
+            ),
+        ];
+        hits[0].score = 0.99;
+        frontier::order("python task groups", &mut hits);
+        assert_eq!(hits[0].url, "https://docs.python.org/");
+        assert_eq!(hits[1].url, "https://apython.org/");
     }
 
     #[test]
