@@ -39,11 +39,12 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
     // Choose main content container if available, otherwise fall back to <body>.
     let root = find_main_container(&doc);
     let mut raw_md = String::with_capacity(html.len().min(32_768) / 2);
+    let mut examples = Vec::new();
     if let Some(el) = root {
-        render_element(el, base.as_ref(), &mut raw_md, 0);
+        render_element(el, base.as_ref(), &mut raw_md, &mut examples, 0);
     }
 
-    let cleaned_ws = collapse_blank_lines(&raw_md);
+    let (cleaned_ws, markdown) = format_blocks(&raw_md, &examples, max_markdown_chars);
     let mut injection_warnings = detect_prompt_injection_signals(&cleaned_ws);
     // Also run the ultrafast SIMD Aho-Corasick prompt-injection scanner for expanded coverage.
     let simd_scan =
@@ -60,7 +61,6 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
                 .to_string(),
         );
     }
-    let markdown = sanitize_external_text(&cleaned_ws, max_markdown_chars);
 
     let challenge_detected = detect_challenge(&title, &cleaned_ws, html);
     let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
@@ -537,6 +537,10 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
         return true;
     }
     if let Some(style) = val.attr("style") {
+        static COMMENT: OnceLock<Regex> = OnceLock::new();
+        let style = COMMENT
+            .get_or_init(|| Regex::new(r"(?s)/\*.*?(?:\*/|$)").unwrap())
+            .replace_all(style, "");
         let compact: String = style
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -544,9 +548,20 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
             .to_ascii_lowercase();
         if compact.contains("display:none")
             || compact.contains("visibility:hidden")
-            || compact.contains("opacity:0;")
-            || compact.ends_with("opacity:0")
-            || compact.contains("font-size:0")
+            || compact
+                .split(';')
+                .filter_map(|d| {
+                    d.strip_prefix("font-size:")
+                        .or_else(|| d.strip_prefix("opacity:"))
+                })
+                .any(|size| {
+                    static ZERO: OnceLock<Regex> = OnceLock::new();
+                    ZERO.get_or_init(|| {
+                        Regex::new(r"^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z]+|%)?(?:!important)?$")
+                            .unwrap()
+                    })
+                    .is_match(size)
+                })
             || compact.contains("height:0px;overflow:hidden")
         {
             return true;
@@ -568,7 +583,13 @@ fn html_contains_hidden_injection_trap(doc: &Html) -> bool {
     false
 }
 
-fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, depth: usize) {
+fn render_element(
+    el: ElementRef<'_>,
+    base: Option<&Url>,
+    out: &mut String,
+    examples: &mut Vec<std::ops::Range<usize>>,
+    depth: usize,
+) {
     if depth > 48 {
         return;
     }
@@ -577,7 +598,25 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
         return;
     }
 
+    // Do not flatten a block example through an inline container shortcut.
     match tag {
+        "tr" | "li" | "blockquote" | "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            if el.descendants().filter_map(ElementRef::wrap).any(|e| {
+                e.value().name() == "pre"
+                    && !is_hidden_element(e)
+                    && !e
+                        .ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .take_while(|p| *p != el)
+                        .any(|p| {
+                            is_hidden_element(p)
+                                || should_skip_tag(p.value().name())
+                                || is_boilerplate_element(p)
+                        })
+            }) =>
+        {
+            out.push('\n');
+        }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6) as usize;
             let text = collect_inline_text(el);
@@ -591,12 +630,13 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
             return;
         }
         "pre" => {
-            let code: String = el.text().collect();
-            let trimmed = code.trim();
-            if !trimmed.is_empty() {
-                out.push_str("\n\n```\n");
-                out.push_str(trimmed);
-                out.push_str("\n```\n\n");
+            let start = out.len();
+            preformatted(el, out);
+            if out[start..].trim().is_empty() {
+                out.truncate(start);
+            } else {
+                examples.push(start..out.len());
+                out.push('\n');
             }
             return;
         }
@@ -673,7 +713,7 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
             }
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    render_element(child_el, base, out, depth + 1);
+                    render_element(child_el, base, out, examples, depth + 1);
                 }
             }
             _ => {}
@@ -723,6 +763,126 @@ fn collect_inline_text(el: ElementRef<'_>) -> String {
 
 fn normalize_inline_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn preformatted(el: ElementRef<'_>, out: &mut String) {
+    let mut stack = vec![el.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        if let Node::Text(text) = child.value() {
+            out.push_str(text);
+        } else if let Some(span) = ElementRef::wrap(child) {
+            let tag = span.value().name();
+            if should_skip_tag(tag) || is_hidden_element(span) {
+                continue;
+            }
+            if tag == "br" {
+                out.push('\n');
+            } else {
+                stack.push(span.children());
+            }
+        }
+    }
+}
+
+// Only the DOM renderer marks a span as code. Page text cannot spoof a boundary.
+// Keep scanning the complete visible text even when the output budget ends early.
+fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -> (String, String) {
+    if examples.is_empty() {
+        let prose = collapse_blank_lines(raw);
+        let markdown = sanitize_external_text(&prose, limit);
+        return (prose, markdown);
+    }
+    let mut scanned = String::with_capacity(raw.len());
+    let mut markdown = String::with_capacity(limit.min(raw.len()));
+    let mut left = limit;
+    let mut cursor = 0;
+    for span in examples
+        .iter()
+        .chain(std::iter::once(&(raw.len()..raw.len())))
+    {
+        let prose = collapse_blank_lines(&raw[cursor..span.start]);
+        if !prose.is_empty() {
+            scanned.push_str(&prose);
+            if left > 0 {
+                let text = sanitize_external_text(&prose, left);
+                for line in text.split_inclusive('\n') {
+                    if left > 0
+                        && ["```", "~~~", "<"]
+                            .iter()
+                            .any(|prefix| line.trim_start().starts_with(prefix))
+                    {
+                        markdown.push('\\');
+                        left -= 1;
+                    }
+                    for ch in line.chars().take(left) {
+                        markdown.push(ch);
+                        left -= 1;
+                    }
+                }
+            }
+        }
+        if span.is_empty() {
+            break;
+        }
+        let raw_code = &raw[span.clone()];
+        cursor = span.end;
+        scanned.push_str("\n\n");
+        scanned.push_str(raw_code);
+        scanned.push_str("\n\n");
+        if left == 0 {
+            continue;
+        }
+        let code = sanitize_external_text(raw_code, usize::MAX);
+        // Choose the shorter safe fence after stripping invisible characters.
+        let longest = |c: char| {
+            code.lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim_start_matches(' ');
+                    if line.len() - trimmed.len() > 3 {
+                        return None;
+                    }
+                    let run = trimmed.trim_end_matches([' ', '\t']);
+                    run.chars().all(|x| x == c).then_some(run.len())
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let ticks = longest('`');
+        let tildes = longest('~');
+        let fence = if ticks <= 2 || ticks <= tildes {
+            "`".repeat(3.max(ticks + 1))
+        } else {
+            "~".repeat(3.max(tildes + 1))
+        };
+        let gap = if markdown.is_empty() || markdown.ends_with("\n\n") {
+            ""
+        } else if markdown.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let end = if code.ends_with('\n') { "" } else { "\n" };
+        let size = gap.len() + 2 * fence.len() + 1 + code.chars().count() + end.len();
+        if size > left {
+            // Do not present a truncated program as a complete example.
+            left = 0;
+            continue;
+        }
+        for part in [gap, &fence, "\n", &code, end, &fence] {
+            markdown.push_str(part);
+        }
+        left -= size;
+        if cursor < raw.len() && left > 0 {
+            let space = left.min(2);
+            markdown.push_str(&"\n\n"[..space]);
+            left -= space;
+        }
+    }
+    (scanned, markdown)
 }
 
 fn collapse_blank_lines(input: &str) -> String {
@@ -871,6 +1031,113 @@ fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_code_keeps_indentation_and_uses_a_safe_fence() {
+        let html = "<p>  Before   here </p><pre><code><span>def</span> f():<br>\ttext = '''é  \n\n\n  `&#8203;``'''\n    <span hidden>junk</span><script>bad()</script>return text  \n</code></pre><p> After </p>";
+        let md = extract_html(html, "https://example.org", 500).markdown;
+        assert_eq!(
+            md.trim_end(),
+            "Before here\n\n```\ndef f():\n\ttext = '''é  \n\n\n  ```'''\n    return text  \n```\n\nAfter"
+        );
+    }
+
+    #[test]
+    fn nested_examples_and_fractional_font_sizes_preserve_visible_code() {
+        for (open, close) in [
+            ("<ul><li>", "</li></ul>"),
+            ("<blockquote>", "</blockquote>"),
+            ("<table><tr><td>", "</td></tr></table>"),
+        ] {
+            let html = format!(
+                "{open}Before<pre>def f():\n    <span style='font-size:0.9em'>return 1</span><span style='font-size:0px'>junk</span></pre>After{close}"
+            );
+            let target = "Before\n\n```\ndef f():\n    return 1\n```";
+            assert_eq!(
+                extract_html(&html, "", target.len() - 1)
+                    .markdown
+                    .trim_end(),
+                "Before"
+            );
+            assert_eq!(extract_html(&html, "", target.len()).markdown, target);
+            assert_eq!(
+                extract_html(&html, "", 256).markdown.trim_end(),
+                format!("{target}\n\nAfter")
+            );
+        }
+        let html = format!(
+            "<pre>{}code{}</pre>",
+            "<span>".repeat(60),
+            "</span>".repeat(60)
+        );
+        assert_eq!(
+            extract_html(&html, "", 64).markdown.trim_end(),
+            "```\ncode\n```"
+        );
+    }
+
+    #[test]
+    fn adjacent_examples_share_one_separator_and_prose_cannot_open_a_fence() {
+        for limit in 19..=21 {
+            let md = extract_html("<pre>a</pre><pre>b</pre>", "", limit).markdown;
+            assert_eq!(
+                md.trim_end(),
+                if limit < 20 {
+                    "```\na\n```"
+                } else {
+                    "```\na\n```\n\n```\nb\n```"
+                }
+            );
+        }
+        let md = extract_html("<p>```</p><pre>a</pre><p>~~~</p>", "", 64).markdown;
+        assert_eq!(md.trim_end(), "\\```\n\n```\na\n```\n\n\\~~~");
+    }
+
+    #[test]
+    fn hidden_styles_and_literal_tags_do_not_swallow_programs() {
+        let html = r#"<p>&lt;pre&gt;<span style="font-size:0px/* hide */">junk</span></p><pre>def f():
+    <span style="opacity:0!important">bad()</span><span style="font-size:/**/0em">bad()</span><span style="opacity:0.8">return 1</span></pre>"#;
+        let expected = "\\<pre>\n\n```\ndef f():\n    return 1\n```";
+        assert_eq!(extract_html(html, "", expected.len()).markdown, expected);
+        assert_eq!(
+            extract_html(html, "", expected.len() - 1)
+                .markdown
+                .trim_end(),
+            "\\<pre>"
+        );
+        let link = extract_html(
+            r#"<a href="https://example.org/docs">Read docs<pre hidden>junk</pre></a>"#,
+            "",
+            128,
+        );
+        assert_eq!(
+            link.markdown.trim_end(),
+            "[Read docs](https://example.org/docs)"
+        );
+        assert_eq!(
+            extract_html("<pre>x```~~~</pre>", "", 15).markdown,
+            "```\nx```~~~\n```"
+        );
+        assert_eq!(extract_html("<pre>x```~~~</pre>", "", 14).markdown, "");
+        assert_eq!(
+            extract_html("<pre>  ``` \n</pre>", "", 32)
+                .markdown
+                .trim_end(),
+            "~~~\n  ``` \n~~~"
+        );
+    }
+
+    #[test]
+    fn incomplete_code_never_leaves_a_dangling_fence() {
+        let html = "<pre>  α\n  β</pre>";
+        let expected = "```\n  α\n  β\n```";
+        let size = expected.chars().count();
+        for limit in 0..=size + 1 {
+            let md = extract_html(html, "https://example.org", limit).markdown;
+            assert!(md.chars().count() <= limit);
+            assert_eq!(md.trim_end(), if limit < size { "" } else { expected });
+        }
+    }
 
     #[test]
     fn distinguish_delayed_primary_articles_from_stable_chrome() {
