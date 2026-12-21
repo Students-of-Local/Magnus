@@ -65,7 +65,19 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         .iter()
         .filter(|w| w.contains('.') && symbols::project(&format!("Python {w}")).is_some())
         .collect();
-    if let [symbol] = dotted.as_slice() {
+    let hostname = [
+        "dns",
+        "hostname",
+        "domain",
+        "hostnames",
+        "domains",
+        "nameserver",
+    ]
+    .iter()
+    .any(|s| contains(s));
+    if let [symbol] = dotted.as_slice()
+        && !hostname
+    {
         let prefix = symbol.split('.').next()?.to_ascii_lowercase();
         let inferred =
             matches!(prefix.as_str(), "numpy" | "scipy" | "pandas").then_some(prefix.as_str());
@@ -88,25 +100,39 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         return None;
     }
     if let [id] = ids.as_slice() {
-        let adjacent = words.windows(2).any(|p| {
-            p[1] == **id
-                && [
-                    "github",
-                    "repository",
-                    "repo",
-                    "python",
-                    "rust",
-                    "typescript",
-                ]
-                .iter()
-                .any(|w| p[0].eq_ignore_ascii_case(w))
-        });
+        if [
+            "ci/cd",
+            "i/o",
+            "tcp/ip",
+            "client/server",
+            "and/or",
+            "train/test",
+            "input/output",
+            "read/write",
+        ]
+        .iter()
+        .any(|w| id.eq_ignore_ascii_case(w))
+        {
+            return None;
+        }
+        let adjacent = |hints: &[&str]| {
+            words.windows(2).any(|p| {
+                hints.iter().any(|w| {
+                    (p[1] == **id && p[0].eq_ignore_ascii_case(w))
+                        || (p[0] == **id && p[1].eq_ignore_ascii_case(w))
+                })
+            })
+        };
         if github
             && github_id(id)
-            && (adjacent || words.len() == 2)
-            && !["ci/cd", "i/o", "tcp/ip", "client/server", "and/or"]
-                .iter()
-                .any(|w| id.eq_ignore_ascii_case(w))
+            && adjacent(&[
+                "github",
+                "repository",
+                "repo",
+                "python",
+                "rust",
+                "typescript",
+            ])
         {
             add(GITHUB, id.to_string());
         }
@@ -118,6 +144,16 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
                 ("space", "builtin:hf:spaces"),
             ] {
                 if contains(kind) || contains(&format!("{kind}s")) {
+                    if !adjacent(&[
+                        kind,
+                        &format!("{kind}s"),
+                        "huggingface",
+                        "face",
+                        "repository",
+                        "repo",
+                    ]) {
+                        return None;
+                    }
                     typed = true;
                     add(source, id.to_string());
                 }
@@ -205,6 +241,36 @@ pub(in crate::search) fn is_lookup(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separates_repository_intent_from_slash_phrases_and_hosts() {
+        for q in [
+            "GitHub tokio-rs/tokio release notes",
+            "tokio-rs/tokio GitHub repository",
+            "tokio-rs/tokio repository on GitHub",
+            "find GitHub repository tokio-rs/tokio",
+        ] {
+            assert_eq!(plan(q).unwrap().source, GITHUB);
+        }
+        for q in [
+            "Hugging Face model CI/CD tutorial",
+            "Hugging Face model training train/test split",
+            "Hugging Face dataset processing before/after splits",
+            "Python DNS lookup for example.com",
+            "Python hostname example.org",
+            "Python domain docs.python.org",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+        assert_eq!(
+            plan("Python socket.gethostname").unwrap().source,
+            symbols::SOURCE
+        );
+        assert_eq!(
+            plan("Hugging Face team/repo model card").unwrap().source,
+            "builtin:hf:models"
+        );
+    }
 
     #[test]
     fn identifies_precise_lookups_only() {
