@@ -328,11 +328,13 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
   const video = "https://www.youtube.com/watch?v=abcdefghijk";
   const article = "🌍".repeat(42000) + "A+B\n   [C]. next ".repeat(7) + "z".repeat(120000) + "past limit";
   let reads = 0;
+  const budgets = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
+      budgets.push(body.source_timeout_ms);
       if (body.query === "Apollo 11") {
         assert.equal(body.limit, 12);
         const other = { title: "Podcast", source: "archive", url, snippet: "Apollo 11" };
@@ -398,6 +400,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    for (const options of [{ fast: true }, {}, { fast: false }]) {
+      const reply = await call("search", { query: "topic", ...options });
+      assert.deepEqual(reply.failed, ["ddg"]);
+      assert.equal(reply.hits[0].url, url);
+      assert.equal(reply.omitted, 1);
+    }
+    assert.deepEqual(budgets, [1200, 3000, 3000]);
+    for (const selector of [{ kind: "papers" }, { editions: "en:ja" }])
+      await call("search", { query: "topic", fast: true, ...selector }, true);
+    assert.equal(budgets.length, 3);
     for (const kind of Object.keys(kinds)) {
       const { hits: [hit] } = await call("search", { kind, query: kind });
       assert.equal(hit.author, "Author");
