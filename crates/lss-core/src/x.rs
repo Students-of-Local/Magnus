@@ -479,7 +479,12 @@ fn checked_page(val: &Value, limit: usize) -> Result<(Vec<XPost>, Option<String>
         .pointer("/meta/result_count")
         .and_then(Value::as_u64)
         .ok_or_else(invalid)?;
-    if val.get("errors").is_some() || val.get("error").is_some() {
+    if val.pointer("/meta/next_token").is_some_and(|v| {
+        !v.as_str()
+            .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }) || val.get("errors").is_some()
+        || val.get("error").is_some()
+    {
         return Err(invalid());
     }
     if count == 0 && val.get("data").is_none() {
@@ -1896,6 +1901,8 @@ mod tests {
         for bad in [
             json!({}),
             json!({"meta":{"result_count":0},"errors":[{"detail":"private query"}]}),
+            json!({"meta":{"result_count":0, "next_token":42}}),
+            json!({"meta":{"result_count":0, "next_token":"  "},"data":[]}),
             json!({"meta":{"result_count":1},"data":[]}),
             json!({"meta":{"result_count":1},"data":[{}]}),
         ] {

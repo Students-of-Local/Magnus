@@ -223,13 +223,8 @@ pub async fn deep_research(
     fused.truncate(opts.limit.max(1));
 
     // Wave 3: Parallel crawl of top N highest-signal hits into injection-sanitized Markdown.
-    let to_crawl: Vec<_> = fused
-        .iter()
-        .take(opts.crawl_top.min(10))
-        .enumerate()
-        .filter(|(_, h)| crate::http::may_read(&h.url))
-        .map(|(i, h)| (i, h.url.clone()))
-        .collect();
+    let to_crawl =
+        crate::http::read_targets(fused.iter().take(opts.crawl_top.min(10)).map(|h| &h.url));
 
     let scrape_opts = ScrapeOptions {
         use_browser: opts.use_browser,
@@ -246,7 +241,7 @@ pub async fn deep_research(
             let opts = &scrape_opts;
             async move {
                 (
-                    i + 1,
+                    i,
                     crate::http::AUTOMATIC_READ
                         .scope((), scrape_url(&u, cfg, proxy_pool, opts))
                         .await,
