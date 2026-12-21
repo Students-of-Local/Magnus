@@ -484,7 +484,7 @@ impl Capture {
             || day.len() != 10
             || raw.len() > 2048
             || !raw.is_ascii()
-            || raw.contains(['*', '\\', '%', '@', '{', '}'])
+            || raw.contains(['*', '\\', '{', '}'])
             || raw.contains(char::is_whitespace)
             || raw.contains(char::is_control)
             || !raw.starts_with("https://") && !raw.starts_with("http://")
@@ -493,6 +493,40 @@ impl Capture {
         }
         let page = crate::security::validate_url_syntax(raw, false).map_err(|_| bad())?;
         let domain = page.domain().ok_or_else(bad)?;
+        let (scheme, rest) = raw.split_once("://").ok_or_else(bad)?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        if !(authority.eq_ignore_ascii_case(domain)
+            || authority.eq_ignore_ascii_case(&format!("{domain}:{default_port}")))
+            || page.path().strip_prefix('/') != Some(path)
+        {
+            return Err(bad());
+        }
+        // Permit escaped spaces and UTF-8, never escaped separators, wildcards or controls.
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let mut hex = || char::from(bytes.next()?).to_digit(16);
+                let escaped = (hex().ok_or_else(bad)? * 16 + hex().ok_or_else(bad)?) as u8;
+                if escaped.is_ascii()
+                    && escaped != b' '
+                    && !escaped.is_ascii_alphanumeric()
+                    && !b"-._~".contains(&escaped)
+                {
+                    return Err(bad());
+                }
+                decoded.push(escaped);
+            } else {
+                decoded.push(b);
+            }
+        }
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| bad())?;
+        if decoded.contains(char::is_control)
+            || crate::security::sanitize_external_text(decoded, 2048) != decoded
+        {
+            return Err(bad());
+        }
         let suffix = domain.rsplit('.').next().unwrap_or("");
         if !domain.contains('.')
             || suffix.len() < 2
@@ -501,6 +535,10 @@ impl Capture {
                 "example"
                     | "test"
                     | "invalid"
+                    | "alt"
+                    | "corp"
+                    | "mail"
+                    | "private"
                     | "onion"
                     | "home"
                     | "arpa"
@@ -519,7 +557,6 @@ impl Capture {
             || page.query().is_some()
             || page.fragment().is_some()
             || page.port().is_some()
-            || (page.as_str() != raw && page.as_str() != format!("{raw}/"))
         {
             return Err(bad());
         }
@@ -625,11 +662,25 @@ mod dated_tests {
             "2019-07-20 https://www.nasa.gov/*",
             "2019-07-20 https://www.nasa.gov/#part",
             "2019-07-20 https://a.local/",
+            "2019-07-20 https://service.alt/private",
+            "2019-07-20 https://@www.nasa.gov/",
+            "2019-07-20 https://www.nasa.gov/%2A",
+            "2019-07-20 https://www.nasa.gov/%00",
+            "2019-07-20 https://www.nasa.gov/%E2%80%AE",
+            "2019-07-20 https://www.nasa.gov/%XX",
             "2019-07-20 https://www.nasa.gov/\n",
             "2019-07-20 https://www.nasa.gov:8080/",
             "2019-07-20 https://www.nasa.gov/path%2Ffile",
         ] {
             assert!(plan(bad).is_err());
+        }
+        for valid in [
+            "2019-07-20 https://www.nasa.gov:443/",
+            "2019-07-20 https://www.youtube.com/@NASA",
+            "2019-07-20 https://www.nasa.gov/moon%20landing",
+            "2019-07-20 https://www.nasa.gov/%E6%9C%88",
+        ] {
+            assert!(plan(valid).is_ok(), "{valid}");
         }
         let q = plan("2019-07-20 https://www.nasa.gov/").unwrap().unwrap();
         let mut v =
@@ -653,6 +704,8 @@ mod dated_tests {
             changed["archived_snapshots"]["closest"][key] = bad;
             assert!(q.parse(&changed).is_none());
         }
+        let invalid = v.to_string().replace("20190721000642", "20190230000642");
+        assert!(q.parse(&serde_json::from_str(&invalid).unwrap()).is_none());
         let result=q.lookup(async |url| {
             assert_eq!(url,"https://archive.org/wayback/available?url=https%3A%2F%2Fwww.nasa.gov%2F&timestamp=20190720");
             Ok(crate::http::FetchedBody{status:302,final_url:url,bytes:v.to_string().into_bytes(),content_type:"application/json".into()})
