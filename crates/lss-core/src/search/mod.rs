@@ -1093,34 +1093,29 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
 
     let query_lower = query.trim().to_lowercase();
-    let query_tokens: Vec<String> = query_lower
+    let query_tokens: Vec<_> = query_lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2 && !is_stopword(t))
-        .map(String::from)
         .collect();
-
+    let mut video_query = None;
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
 
-    // Apply fast lexical relevance multiplier so exact query matches always outrank tangential hits.
-    if !query_tokens.is_empty() {
-        for hit in &mut merged {
-            let lex = if hit.source == "youtube"
-                && let Some((topic, _)) = query_lower.split_once('|')
-            {
-                let tokens = topic
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| s.len() >= 2 && !is_stopword(s))
-                    .map(String::from)
-                    .collect::<Vec<_>>();
-                if tokens.is_empty() {
-                    0.
-                } else {
-                    lexical_relevance_boost(topic.trim(), &tokens, hit)
-                }
-            } else {
-                lexical_relevance_boost(&query_lower, &query_tokens, hit)
-            };
-            hit.score *= 0.45 + (1.35 * lex);
+    for hit in &mut merged {
+        let (phrase, tokens) = if hit.source == "youtube" {
+            // Filters affect eligibility only. Score the distinct terms used
+            // to admit videos, even when the user repeats a word.
+            let (topic, terms) = video_query.get_or_insert_with(|| {
+                let topic = query_lower.split('|').next().unwrap_or_default().trim();
+                let mut terms: Vec<_> = youtube::topical(topic).into_iter().collect();
+                terms.sort_unstable();
+                (topic, terms)
+            });
+            (*topic, terms.as_slice())
+        } else {
+            (query_lower.as_str(), query_tokens.as_slice())
+        };
+        if !tokens.is_empty() {
+            hit.score *= 0.45 + 1.35 * lexical_relevance_boost(phrase, tokens, hit);
         }
     }
 
@@ -1157,8 +1152,11 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
 
 // Match words rather than substrings ("rust" in "trust"). Allow scripts
 // without whitespace to match a term embedded in a longer run.
+fn unsegmented(c: char) -> bool {
+    matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛')
+}
+
 fn contains_term(text: &str, term: &str) -> bool {
-    let unsegmented = |c| matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛');
     let left = term.starts_with(unsegmented);
     let right = term.ends_with(unsegmented);
     text.match_indices(term).any(|(i, _)| {
@@ -1168,7 +1166,7 @@ fn contains_term(text: &str, term: &str) -> bool {
 }
 
 /// Fast pure-Rust lexical relevance score in [0.0, 1.25]: weighted title/URL/snippet token coverage + exact phrase bonus.
-fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
+fn lexical_relevance_boost(query_lower: &str, tokens: &[&str], hit: &SearchHit) -> f64 {
     let mut title_low = hit.title.to_lowercase();
     if hit.source == "youtube"
         && let Some(name) = &hit.author
@@ -1181,11 +1179,11 @@ fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit
 
     let mut matched = 0.0f64;
     for tok in tokens {
-        if contains_term(&title_low, tok.as_str()) {
+        if contains_term(&title_low, tok) {
             matched += 1.0;
-        } else if contains_term(&url_low, tok.as_str()) {
+        } else if contains_term(&url_low, tok) {
             matched += 0.85;
-        } else if contains_term(&snip_low, tok.as_str()) {
+        } else if contains_term(&snip_low, tok) {
             matched += 0.60;
         }
     }

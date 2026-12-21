@@ -33,7 +33,7 @@ pub(crate) fn selected(raw: &[String]) -> bool {
     })
 }
 
-fn topical(s: &str) -> HashSet<&str> {
+pub(super) fn topical(s: &str) -> HashSet<&str> {
     let words = s
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -131,6 +131,15 @@ impl<'a> Request<'a> {
         let mut valid = false;
         let topic = self.topic.to_lowercase();
         let words = topical(&topic);
+        // Keep the single pass for delimited words. Only terms with a
+        // script-specific open boundary can also match inside a longer run.
+        let embedded: Vec<_> = words
+            .iter()
+            .copied()
+            .filter(|word| {
+                word.starts_with(super::unsegmented) || word.ends_with(super::unsegmented)
+            })
+            .collect();
         for row in rows {
             if row["ie_key"] != "Youtube" {
                 continue;
@@ -157,6 +166,9 @@ impl<'a> Request<'a> {
                 if !description
                     .split(|c: char| !c.is_alphanumeric())
                     .any(|w| words.contains(w))
+                    && !embedded
+                        .iter()
+                        .any(|word| super::contains_term(&description, word))
                 {
                     continue;
                 }
@@ -444,6 +456,67 @@ mod tests {
                     .unwrap_err();
             assert!(matches!(err,LssError::InvalidArgument{ref field,..} if field=="youtube"));
         }
+    }
+
+    #[test]
+    fn video_terms_keep_unsegmented_matches_and_latin_boundaries() {
+        for (query, title, expected) in [
+            ("量子力学", "第六章量子力学基础", true),
+            ("図書館", "国立図書館の使い方", true),
+            ("หนังสือ", "วิธีค้นหาหนังสือเก่า", true),
+            ("Rust入門", "Rust入門講座", true),
+            ("Rust入門", "Trust入門講座", false),
+            ("入門Rust", "講座入門Rusty", false),
+            ("入門Rust", "講座入門Rust", true),
+            ("rust", "Trust the process", false),
+            ("how to", "How to bake bread", true),
+        ] {
+            let body = serde_json::json!({"entries":[{
+                "ie_key":"Youtube", "id":"abcdefghijk", "title":title, "channel":query
+            }]});
+            let hits = Request::parse(query)
+                .unwrap()
+                .playlist(body.to_string().as_bytes())
+                .unwrap();
+            assert_eq!(!hits.is_empty(), expected, "{query} / {title}");
+        }
+    }
+
+    #[test]
+    fn video_terms_ignore_filler_repetition_and_filter_syntax() {
+        let rows = serde_json::json!({"entries":[
+            {"ie_key":"Youtube","id":"item0000001","title":"Fourier transforms and delta functions","channel":"MIT OpenCourseWare","duration":300},
+            {"ie_key":"Youtube","id":"item0000002","title":"Dirac in conversation","channel":"MIT OpenCourseWare","duration":300},
+            {"ie_key":"Youtube","id":"item0000003","title":"Delta | min=60","channel":"Smith","duration":300}
+        ]});
+        for q in [
+            "Dirac delta function in momentum space MIT",
+            "Dirac Dirac delta MIT | min=60",
+        ] {
+            let hits = Request::parse(q)
+                .unwrap()
+                .playlist(rows.to_string().as_bytes())
+                .unwrap();
+            let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
+            assert_eq!(ranked[0].meta["video_id"], "item0000001", "{q}");
+        }
+    }
+
+    #[test]
+    fn video_terms_reward_the_named_creator_only_on_topic() {
+        let rows = serde_json::json!({"entries":[
+            {"ie_key":"Youtube","id":"item0000001","title":"Gardening tips","channel":"MIT"},
+            {"ie_key":"Youtube","id":"item0000002","title":"Delta functions","channel":"Smith"},
+            {"ie_key":"Youtube","id":"item0000003","title":"Delta functions","channel":"MIT"}
+        ]});
+        let q = "MIT delta";
+        let hits = Request::parse(q)
+            .unwrap()
+            .playlist(rows.to_string().as_bytes())
+            .unwrap();
+        let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].meta["video_id"], "item0000003");
     }
 
     #[test]
