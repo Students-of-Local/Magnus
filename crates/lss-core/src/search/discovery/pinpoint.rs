@@ -39,6 +39,49 @@ fn github_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+// A plain two-word topic is not an owner/name pair. Accept explicit attribution,
+// a GitHub handle, or a mixed-case owner with an internal capital (BurntSushi).
+fn repository_request(words: &[&str]) -> Option<String> {
+    let words = match words {
+        [verb, rest @ ..]
+            if verb.eq_ignore_ascii_case("find") || verb.eq_ignore_ascii_case("show") =>
+        {
+            rest
+        }
+        _ => words,
+    };
+    let [host, kind, rest @ ..] = words else {
+        return None;
+    };
+    if !host.eq_ignore_ascii_case("github")
+        || !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "repo" | "repository" | "project"
+        )
+    {
+        return None;
+    }
+    let rest = match rest {
+        [prep, rest @ ..] if prep.eq_ignore_ascii_case("for") => rest,
+        _ => rest,
+    };
+    let id = match rest {
+        [id] => id.to_string(),
+        [name, by, owner] if by.eq_ignore_ascii_case("by") => {
+            format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
+        }
+        [owner, name]
+            if owner.starts_with('@')
+                || (owner.bytes().any(|b| b.is_ascii_lowercase())
+                    && owner.bytes().skip(1).any(|b| b.is_ascii_uppercase())) =>
+        {
+            format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
+        }
+        _ => return None,
+    };
+    github_id(&id).then_some(id)
+}
+
 pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     if q.len() > 512 || q.contains(char::is_control) {
         return None;
@@ -99,6 +142,7 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     if github && hub {
         return None;
     }
+    let repository = github.then(|| repository_request(&words)).flatten();
     if let [id] = ids.as_slice() {
         if [
             "ci/cd",
@@ -125,14 +169,15 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         };
         if github
             && github_id(id)
-            && adjacent(&[
-                "github",
-                "repository",
-                "repo",
-                "python",
-                "rust",
-                "typescript",
-            ])
+            && (repository.as_deref() == Some(**id)
+                || adjacent(&[
+                    "github",
+                    "repository",
+                    "repo",
+                    "python",
+                    "rust",
+                    "typescript",
+                ]))
         {
             add(GITHUB, id.to_string());
         }
@@ -165,6 +210,11 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
                 add("builtin:hf:models", id.to_string());
             }
         }
+    }
+    if ids.is_empty()
+        && let Some(id) = repository
+    {
+        add(GITHUB, id);
     }
     if candidates.len() != 1 {
         return None;
@@ -241,6 +291,44 @@ pub(in crate::search) fn is_lookup(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn natural_repository_requests_use_one_confirmed_public_record() {
+        let q = "GitHub repository for BurntSushi ripgrep";
+        let sources = crate::search::frontier::plan(&["builtin:frontier".into()], q).unwrap();
+        assert_eq!(sources.len(), 6);
+        assert_eq!(sources.iter().filter(|s| s.as_str() == "hn").count(), 1);
+        let lookup = plan(q).unwrap();
+        assert_eq!(lookup.source, GITHUB);
+        let mut calls = 0;
+        let rows=lookup.search(async |url|{
+            calls+=1;
+            assert_eq!(url,"https://api.github.com/repos/BurntSushi/ripgrep");
+            Ok(body(url,serde_json::json!({"full_name":"BurntSushi/ripgrep","private":false,"visibility":"public"})))
+        }).await.unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(rows[0].url, "https://github.com/BurntSushi/ripgrep");
+        assert!(lookup.search(async |url| Ok(body(url,serde_json::json!({"full_name":"other/ripgrep","private":false,"visibility":"public"})))).await.is_err());
+        for q in [
+            "find GitHub repo for tokio-rs/tokio",
+            "GitHub project tokio by tokio-rs",
+            "Show GitHub repository for @tokio-rs tokio",
+        ] {
+            assert_eq!(plan(q).unwrap().query, "tokio-rs/tokio");
+        }
+        for q in [
+            "GitHub repository for machine learning",
+            "GitHub repo for Rust examples",
+            "GitHub repo for CI/CD",
+            "GitHub repo for @owner ..",
+            "GitHub repo for @owner @name",
+            "GitHub repository for BurntSushi ripgrep or alternatives",
+            "GitHub repo for OpenAI model Hugging Face",
+            "GitHub repo for @owner a/b",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+    }
 
     #[test]
     fn separates_repository_intent_from_slash_phrases_and_hosts() {
