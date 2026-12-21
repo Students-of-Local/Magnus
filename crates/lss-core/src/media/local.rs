@@ -223,6 +223,8 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
             }
         }
     }
+    let podcast_query: Vec<_> = words(query).map(str::to_lowercase).collect();
+    let podcast_terms: Vec<_> = podcast_query.iter().map(String::as_str).collect();
     let lower = query.to_lowercase();
     let terms: Vec<_> = words(&lower).collect();
     let mut timed = vec![];
@@ -249,7 +251,7 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
         let mut found = false;
         let transcript = path.with_added_extension("transcript.json");
         if kind != "image"
-            && let Some(matches) = podcast::search(&transcript, &terms, limit - timed.len())
+            && let Some(matches) = podcast::search(&transcript, &podcast_terms, limit - timed.len())
         {
             for (a, b, text) in matches {
                 if let Some(mut item) = hit(&transcript, &text, Some(a), Some(b)) {

@@ -4,9 +4,10 @@ use serde::Deserialize;
 use std::collections::VecDeque;
 
 #[derive(Deserialize)]
-struct Transcript {
+struct Transcript<'a> {
     version: String,
-    segments: Vec<Segment>,
+    #[serde(borrow)]
+    segments: Vec<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +31,7 @@ fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Er
 fn decimal(raw: &str) -> Option<u128> {
     let (s, exp) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
     let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let fraction = fraction.trim_end_matches('0');
     let power = 18i32
         .checked_add(exp.parse().ok()?)?
         .checked_sub(fraction.len() as i32)?;
@@ -86,7 +88,7 @@ fn matches(rows: &[Segment], terms: &[&str], limit: usize) -> Vec<(u64, u64, Str
             matched = 0;
         }
         previous = Some(end);
-        for word in words(&body.to_lowercase()) {
+        for word in words(body).map(str::to_lowercase) {
             if recent.len() == terms.len() {
                 recent.pop_front();
             }
@@ -173,11 +175,24 @@ pub(super) fn search(path: &Path, terms: &[&str], limit: usize) -> Option<Vec<(u
     if raw.len() > MAX as usize {
         return None;
     }
-    let transcript: Transcript = serde_json::from_slice(&raw).ok()?;
-    if transcript.version != "1.0.0" || !transcript.segments.iter().any(|s| s.timed().is_some()) {
+    // Serde also accepts positional arrays for structs. Only objects are transcripts.
+    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return None;
     }
-    Some(matches(&transcript.segments, terms, limit))
+    let transcript: Transcript<'_> = serde_json::from_slice(&raw).ok()?;
+    if transcript.version != "1.0.0" {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for item in transcript.segments {
+        if !item.get().starts_with('{') {
+            return None;
+        }
+        rows.push(serde_json::from_str::<Segment>(item.get()).ok()?);
+    }
+    rows.iter()
+        .any(|s| s.timed().is_some())
+        .then(|| matches(&rows, terms, limit))
 }
 
 #[cfg(test)]
@@ -195,6 +210,7 @@ mod tests {
         for (t, want) in [
             ("0.500499999999999999", 500),
             ("0.5005", 501),
+            ("0.5005000000000000000", 501),
             ("5.005e-1", 501),
             ("0.500500000000000001", 501),
         ] {
@@ -207,6 +223,37 @@ mod tests {
             ];
             assert_eq!(matches(&rows, &["blue", "moon"], 1).len(), count);
         }
+        for n in [64, 65] {
+            let rows: Vec<_> = (0..n)
+                .map(|i| seg(i as f64 / 10., Some((i + 1) as f64 / 10.), "go", None))
+                .collect();
+            assert_eq!(
+                matches(&rows, &vec!["go"; n], 1).len(),
+                usize::from(n == 64)
+            );
+        }
+        assert!(
+            matches(
+                &[
+                    seg(0., Some(16.), "go", None),
+                    seg(16., Some(31.), "on", None)
+                ],
+                &["go", "on"],
+                1
+            )
+            .is_empty()
+        );
+        assert!(
+            matches(
+                &[
+                    seg(0., Some(1.), &format!("{} go", "a".repeat(1020)), None),
+                    seg(1., Some(2.), "on", None)
+                ],
+                &["go", "on"],
+                1
+            )
+            .is_empty()
+        );
         let repeat = seg(0., Some(1.), "go go go now", None);
         assert_eq!(matches(&[repeat], &["go", "go", "now"], 1).len(), 1);
         let a = || seg(1.1126, Some(2.), "The blue", Some("Ann"));
@@ -273,6 +320,22 @@ mod tests {
             sentence.evidence,
             "Supplied segment times (ms) | The blue moon rose."
         );
+        std::fs::write(
+            &sub,
+            r#"{"version":"1.0.0","segments":[{"startTime":0,"endTime":1,"body":"İstanbul"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(seek("İstanbul").len(), 1);
+        assert!(seek("stanbul").is_empty());
+        assert!(seek("i").is_empty());
+        for bad in [
+            r#"{"version":"1.0.0","segments":[[0,1,null,"blue moon"]]}"#,
+            r#"["1.0.0",[{"startTime":0,"endTime":1,"body":"blue moon"}]]"#,
+        ] {
+            std::fs::write(&sub, bad).unwrap();
+            assert!(seek("blue moon").is_empty());
+            assert_eq!(seek("other").len(), 1);
+        }
         std::fs::write(&sub, "{").unwrap();
         assert_eq!(seek("other").len(), 1);
     }
