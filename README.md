@@ -61,6 +61,21 @@ Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`
 
 Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
 
+## Find the page that mentions a name
+
+Use compact search with `{"kind":"scans","query":"en William of Malmesbury"}` or the CLI.
+
+```sh
+lss search --sources builtin:scans --json -- "de Heinrich der Löwe"
+lss search --sources builtin:scans --json -- "fr Guillaume de Normandie"
+```
+
+Start with the Wikisource edition (`de en es fr it la nl pl pt ru sv zh`), then a public phrase of up to 120 characters. Use the spelling in the source language. Try a period spelling separately. The phrase goes to that edition in one request. Keep private notes and family trees offline.
+
+LSS checks up to ten matching pages, most recently edited first. Edit time says nothing about the date of the original. Matching ignores case and differences in spacing. LSS skips headers, footers and bracketed markup when locating a phrase. Surrounding text can still contain markup. Spelling, transcription errors and formatting can hide a match. A miss only describes this sample.
+
+Each link pins a specific revision. Compare the passage to the image on the [scan page](https://en.wikisource.org/wiki/Help:Page_scans) before citing it. A suffix such as `/43` identifies a scan in a file. The printed page number may differ.
+
 ## Find a dated archival record
 
 Use compact search with `{"kind":"uk_records","query":"1200-1299 Waleton Botle"}` or the CLI.

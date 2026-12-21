@@ -327,6 +327,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
     archives: ["archive", "loc", "documentcloud"],
     uk_records: ["builtin:uk-records"],
+    scans: ["builtin:scans"],
   };
   const video = "https://www.youtube.com/watch?v=abcdefghijk";
   const article = "🌍".repeat(42000) + "A+B\n   [C]. next ".repeat(7) + "z".repeat(120000) + "past limit";
@@ -345,6 +346,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
           hits: [link, { ...link, meta: { record_url } }, { ...link, meta: { partial: false, record_url: "invalid" } },
             { ...link, meta: { record_url, partial: false } }, { ...link, meta: { record_url, partial: true } }] }));
+        return;
+      }
+      if (body.query === "en William of Malmesbury") {
+        assert.deepEqual(body.sources, ["builtin:scans"]);
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [{ title: "Page:" + "X".repeat(180) + ".djvu/43", source: body.sources[0],
+            url: "https://en.wikisource.org/w/index.php?oldid=8275417", meta: { language: "en" },
+            snippet: "William of Malmesbury" }] }));
         return;
       }
       if (body.query === "1200-1299 Waleton Botle") {
@@ -470,6 +479,11 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    const scan = (await call("search", { query: "en William of Malmesbury", kind: "scans" })).hits[0];
+    assert.ok(scan.title.endsWith(".djvu/43"));
+    assert.equal(scan.language, "en");
+    assert.equal(scan.url, "https://en.wikisource.org/w/index.php?oldid=8275417");
+    assert.equal(scan.snippet, "William of Malmesbury");
     const charter = (await call("search", { query: "1200-1299 Waleton Botle", kind: "uk_records" })).hits[0];
     assert.equal(charter.reference, "DDBL 36/1");
     assert.equal(charter.repository, "Lancashire Archives");

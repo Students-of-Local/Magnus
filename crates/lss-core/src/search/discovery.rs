@@ -1,6 +1,7 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 mod hub;
 mod records;
+pub(super) mod scans;
 mod sites;
 mod symbols;
 use crate::error::{LssError, Result};
@@ -20,6 +21,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || source.starts_with(scans::SOURCE)
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
@@ -32,6 +34,12 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if source.starts_with(scans::SOURCE)
+        && (source != scans::SOURCE || scans::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument { field:"query".into(),
+            message:"Use builtin:scans with an edition code and a short public phrase, e.g. en William of Malmesbury.".into() });
+    }
     if source.starts_with(symbols::SOURCE)
         && (source != symbols::SOURCE || symbols::project(query).is_none())
     {
@@ -109,7 +117,9 @@ pub(super) async fn search(
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
-    let url = if source == symbols::SOURCE {
+    let url = if source == scans::SOURCE {
+        scans::request(query).ok_or_else(invalid)?
+    } else if source == symbols::SOURCE {
         format!(
             "{}objects.inv",
             symbols::project(query).ok_or_else(invalid)?.1
@@ -145,6 +155,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if source == records::SOURCE {
         return records::parse(query, &data);
+    }
+    if source == scans::SOURCE {
+        return scans::parse(query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {
