@@ -459,10 +459,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const empty = await call("read", { url, manual: "absent" });
     assert.ok(empty.atLimit && empty.title === "Manual" && !empty.passages.length && !empty.leads.length);
     await call("read", { url, manual: "oversize" }, true);
-    const manual = await call("read", { url, manual: "gas flap" });
-    assert.equal(manual.leads[0].url, url + "#door");
-    assert.equal(manual.passages[0].heading, "Fuel");
-    assert.ok(manual.atLimit && manual.checkEdition);
+    const topics = await call("read", { url, manual: "gas flap" });
+    assert.equal(topics.leads[0].url, url + "#door");
+    assert.equal(topics.passages[0].heading, "Fuel");
+    assert.ok(topics.atLimit && topics.checkEdition);
     assert.deepEqual((await call("read", { url, find: "manual: gas flap" })).matches, []);
     for (const options of [{ find: "gas" }, { cursor: "" }, { captions: "en" }, { url: "https://name@example.org/" }])
       await call("read", { url, manual: "gas flap", ...options }, true);

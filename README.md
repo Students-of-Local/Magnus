@@ -309,6 +309,8 @@ Inspect `metadata.manual.leads` (compact `leads`). Open a selected section with 
 
 The HTML search inspects up to 4,096 anchors and offers up to five HTTPS links in the same directory or below. It skips encoded targets and query values. It never opens those links automatically. The directory may include other editions. Check the source, trim and equipment before relying on a passage. `at_limit` (compact `atLimit`) flags capped results. A miss can also mean the content needs rendering or OCR.
 
+Some manuals load individual sections only when you expand them. A partial page can look complete. For example, in the US 2024 Mazda CX-5 manual, search [the Transmitter section](https://www.mazdausa.com/static/manuals/2024/cx-5/contents/04010201.html) for “turn off chirp when I lock with fob”. The parent page alone omits the setting. If you have a searchable PDF for the same edition, you can also search it locally.
+
 ### 4. Liquid AI `d1-Omni-2B` multimodal decision engine
 
 `lss decide` and `--rerank` speak Liquid AI's `/v1/systemone` endpoint directly over local `llama-server` (`llama.cpp` b11960 / v0.8.0+) to evaluate `noul`, `choice`, and `score` questions over text, JSON, images, audio clips, and video files in a single forward pass.
