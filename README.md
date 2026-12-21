@@ -191,6 +191,10 @@ lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 lss media find "ocean spray" surf.jpg take.mov sound.wav --json
 ```
 
+For a podcast, place a [Podcasting 2.0 JSON transcript](https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/examples/transcripts/transcripts.md) at `episode.mp3.transcript.json` and run `lss media find "time and tide wait here" episode.mp3 --json`. The same search works with MCP `media_find`. A valid version 1.0.0 transcript with timed text takes priority over subtitles, even on a miss. Use a regular, unlinked file up to 8 MiB.
+
+LSS returns the enclosing segments’ supplied times rounded to milliseconds. Word-level timestamps allow word-level cuts. Sentence-level timestamps return the sentence. Check against the recording, especially if the publisher inserts ads. This search does not transcribe audio or estimate missing endpoints. It matches contiguous words across up to 64 segments, 30 seconds and 1,024 characters. Overlaps, gaps over one second, missing times and changes between named speakers break the match.
+
 Pass the same terms as `queryOrUrl` and files as `paths` to MCP `media_find` (local mode), or call
 `client.mediaFind(query, paths, limit)`. Paths always stay local. Supply 1 to 64 regular files,
 up to 512 query bytes and a limit of 1 to 25 (default 8). All words must match in one filename

@@ -1,4 +1,5 @@
 mod omni;
+mod podcast;
 pub use omni::rank;
 mod sound;
 mod visual;
@@ -246,7 +247,17 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
         let mut found = false;
-        if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
+        let transcript = path.with_added_extension("transcript.json");
+        if kind != "image"
+            && let Some(matches) = podcast::search(&transcript, &terms, limit - timed.len())
+        {
+            for (a, b, text) in matches {
+                if let Some(item) = hit(&transcript, &text, Some(a), Some(b)) {
+                    timed.push(item);
+                    found = true;
+                }
+            }
+        } else if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
             if kind == "image" {
                 if let Some(item) = hit(&source, &raw, None, None) {
                     assets.push(item);
