@@ -152,6 +152,61 @@ pub async fn resolve_transport(
     })
 }
 
+// Scope only automatic page reads. Capture the policy when building a client
+// so that redirects observe it even if the transport changes tasks.
+tokio::task_local! { pub(crate) static AUTOMATIC_READ: (); }
+
+fn platform_page(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|s| {
+        let host = s.trim_end_matches('.');
+        ["x.com", "twitter.com", "goodreads.com"]
+            .iter()
+            .any(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    })
+}
+
+fn may_read(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| !platform_page(&url))
+}
+
+pub(crate) fn read_targets<'a>(urls: impl Iterator<Item = &'a String>) -> Vec<(usize, String)> {
+    urls.enumerate()
+        .filter(|(_, url)| may_read(url))
+        .map(|(i, u)| (i + 1, u.clone()))
+        .collect()
+}
+
+// Preserve result positions for highlight joins and answer snippet fallback.
+pub(crate) async fn read_results(
+    urls: &[String],
+    concurrency: usize,
+    cfg: &Config,
+    pool: Option<&ProxyPool>,
+    opts: &crate::crawl::ScrapeOptions,
+) -> Vec<std::result::Result<crate::types::ScrapeResult, String>> {
+    let (ranks, targets): (Vec<_>, Vec<_>) = read_targets(urls.iter()).into_iter().unzip();
+    let fetched = AUTOMATIC_READ
+        .scope(
+            (),
+            crate::crawl::scrape_batch(&targets, concurrency, cfg, pool, opts),
+        )
+        .await;
+    let mut results = vec![Err("No automatic page read".into()); urls.len()];
+    for (rank, result) in ranks.into_iter().zip(fetched) {
+        results[rank - 1] = result;
+    }
+    results
+}
+
+fn blocked_redirect(previous: &[reqwest::Url], next: &reqwest::Url, automatic: bool) -> bool {
+    previous.iter().any(|u| u.host_str() == Some("api.x.com")) || (automatic && platform_page(next))
+}
+
 fn client_pool() -> &'static Mutex<HashMap<String, Client>> {
     static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
@@ -169,8 +224,9 @@ pub fn build_client_with_privacy(
     private_mode: bool,
 ) -> Result<Client> {
     let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
+    let automatic = AUTOMATIC_READ.try_with(|_| ()).is_ok();
     let pool_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{automatic}|{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
         net.allow_private_urls,
@@ -204,6 +260,9 @@ pub fn build_client_with_privacy(
     let max_redirects = net.max_redirects;
     let allow_private = net.allow_private_urls;
     let redirect_policy = redirect::Policy::custom(move |attempt| {
+        if blocked_redirect(attempt.previous(), attempt.url(), automatic) {
+            return attempt.error("redirect not permitted for this request");
+        }
         if attempt.previous().len() >= max_redirects {
             return attempt.error("too many redirects");
         }
@@ -514,6 +573,102 @@ pub async fn fetch_bounded_with_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_reads_and_redirects_respect_platform_boundaries() {
+        let api = reqwest::Url::parse("https://api.x.com/2/tweets/search/recent").unwrap();
+        let other = reqwest::Url::parse("https://example.org/page").unwrap();
+        assert!(blocked_redirect(&[api], &other, false));
+        for raw in [
+            "https://x.com/post",
+            "https://MOBILE.Twitter.Com./a",
+            "https://www.goodreads.com/book/show/1",
+        ] {
+            let dest = reqwest::Url::parse(raw).unwrap();
+            assert!(!may_read(raw));
+            assert!(blocked_redirect(std::slice::from_ref(&other), &dest, true));
+            assert!(!blocked_redirect(
+                std::slice::from_ref(&other),
+                &dest,
+                false
+            ));
+        }
+        assert!(may_read("https://notx.com/"));
+        assert!(may_read("https://goodreads.com.example.org/"));
+    }
+
+    #[tokio::test]
+    async fn automatic_and_explicit_clients_never_share_redirect_policy() {
+        // All requests end at the loopback proxy, including the redirect target.
+        use axum::{Router, response::Redirect, routing::get};
+        for automatic_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new()
+                .route(
+                    "/start",
+                    get(|| async { Redirect::temporary("http://www.goodreads.com/end") }),
+                )
+                .route("/end", get(|| async { "followed" }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            for automatic in [automatic_first, !automatic_first] {
+                let request = async {
+                    build_client(&NetworkConfig::default(), Some(&proxy))
+                        .unwrap()
+                        .get("http://example.org/start")
+                        .send()
+                        .await
+                };
+                if automatic {
+                    assert!(
+                        AUTOMATIC_READ
+                            .scope((), request)
+                            .await
+                            .unwrap_err()
+                            .is_redirect()
+                    );
+                } else {
+                    assert_eq!(request.await.unwrap().text().await.unwrap(), "followed");
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_page_reads_keep_original_ranks_and_positions() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/page",
+            get(|| async { "A locally served test paragraph for a search result." }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let urls = [
+            "https://x.com/a".into(),
+            format!("{local}/page"),
+            "https://goodreads.com/x".into(),
+            "http://127.0.0.1:0/failed".into(),
+        ];
+        assert_eq!(
+            read_targets(urls.iter()),
+            vec![(2, urls[1].clone()), (4, urls[3].clone())]
+        );
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        let opts = crate::crawl::ScrapeOptions {
+            fallback_archive: false,
+            ..Default::default()
+        };
+        let results = read_results(&urls, 2, &cfg, None, &opts).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[1].as_ref().unwrap().final_url, urls[1]);
+        assert_eq!(results[0].as_ref().unwrap_err(), "No automatic page read");
+        assert_eq!(results[2].as_ref().unwrap_err(), "No automatic page read");
+        assert_ne!(results[3].as_ref().unwrap_err(), "No automatic page read");
+        server.abort();
+    }
 
     #[test]
     fn parses_retry_after_seconds_and_http_date() {

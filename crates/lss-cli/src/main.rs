@@ -204,13 +204,13 @@ enum Commands {
         limit: usize,
     },
 
-    /// Public zero-ban X / Twitter lookup (official API v2 BYOK, FxTwitter/Syndication/oEmbed, Nitter RSS, Wayback, host-filtered index)
+    /// X recent search via official API. Individual post lookups can use third parties
     X {
         #[command(subcommand)]
         action: XAction,
     },
 
-    /// Ban-free Reddit search, subreddit listing, and thread reader (OAuth BYOK, old.reddit.com RSS, Arctic Shift, host-filtered web)
+    /// Reddit search, subreddit listing, and thread reader (OAuth BYOK, old.reddit.com RSS, Arctic Shift, host-filtered web)
     Reddit {
         #[command(subcommand)]
         action: RedditAction,
@@ -467,7 +467,7 @@ enum CacheAction {
 
 #[derive(Subcommand)]
 enum XAction {
-    /// Search X posts (official API v2 BYOK -> public Nitter RSS -> host-filtered web index)
+    /// Search the last seven days with official API access (X_BEARER_TOKEN, usage may be billed)
     Search {
         query: String,
         #[arg(long, short, default_value_t = 12)]

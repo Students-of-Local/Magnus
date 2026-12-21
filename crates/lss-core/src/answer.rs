@@ -4,7 +4,7 @@ use std::time::Instant;
 use url::Url;
 
 use crate::config::Config;
-use crate::crawl::{ScrapeOptions, scrape_batch, scrape_url};
+use crate::crawl::{ScrapeOptions, scrape_url};
 use crate::error::Result;
 use crate::proxy::ProxyPool;
 use crate::scanner::scan_bytes_with_options;
@@ -165,7 +165,7 @@ pub async fn answer_query(
         max_markdown_chars: 20_000,
         ..Default::default()
     };
-    let fetched = scrape_batch(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
+    let fetched = crate::http::read_results(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
 
     struct CandidatePassage {
         title: String,
