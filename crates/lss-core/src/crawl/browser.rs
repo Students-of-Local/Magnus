@@ -441,9 +441,17 @@ async fn fetch_via_local_studio_use(
         // The extractor expects the rendered DOM, including links, structure and metadata.
         // Keep the URL out of the script even when it contains quotes or newlines.
         let budget = timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
-        command.env("LSS_RENDER_TARGET", target_url)
-            .args(["repl", "--timeout", &budget.to_string(), "-e",
-                r#"return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval("document.documentElement.outerHTML"))"#]);
+        let script = format!(
+            "return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval({}))",
+            serde_json::to_string(include_str!("settle.js")).unwrap()
+        );
+        command.env("LSS_RENDER_TARGET", target_url).args([
+            "repl",
+            "--timeout",
+            &budget.to_string(),
+            "-e",
+            &script,
+        ]);
     } else if base == "ardia" || base == "ardia.exe" {
         command.args(["browse", target_url]);
     } else {

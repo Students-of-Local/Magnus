@@ -63,7 +63,7 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
     let markdown = sanitize_external_text(&cleaned_ws, max_markdown_chars);
 
     let challenge_detected = detect_challenge(&title, &markdown, html);
-    let js_heavy_detected = detect_js_shell(&markdown, html);
+    let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
 
     ExtractedPage {
         title: sanitize_external_text(&title, 300),
@@ -780,23 +780,70 @@ fn detect_challenge(title: &str, markdown: &str, raw_html: &str) -> Option<Strin
     None
 }
 
-fn detect_js_shell(markdown: &str, raw_html: &str) -> bool {
-    let md_len = markdown.trim().len();
-    if md_len >= 400 {
-        return false;
+fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
+    static ROOT: OnceLock<Selector> = OnceLock::new();
+    let roots = ROOT.get_or_init(|| Selector::parse(
+        "#__next, #__nuxt, #root, #app, app-root, main[aria-busy], article[aria-busy], [role=main][aria-busy]"
+    ).unwrap());
+    let short = markdown.trim().chars().take(300).count() < 300;
+    if short && markdown.to_ascii_lowercase().contains("enable javascript") {
+        return true;
     }
-    let low = raw_html.to_ascii_lowercase();
-    let has_spa_root = low.contains("id=\"__next\"")
-        || low.contains("id=\"root\"")
-        || low.contains("id=\"app\"")
-        || low.contains("enable javascript")
-        || low.contains("you need to enable javascript");
-    has_spa_root && md_len < 300
+    doc.select(roots).take(12).any(|el| {
+        if el
+            .value()
+            .attr("aria-busy")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+        if !short {
+            return false;
+        }
+        let content = collect_inline_text(el);
+        let label = content.trim_matches(|c: char| c.is_whitespace() || ".!…".contains(c));
+        matches!(
+            label.to_ascii_lowercase().as_str(),
+            "" | "loading"
+                | "please wait"
+                | "initializing"
+                | "chargement"
+                | "cargando"
+                | "読み込み中"
+                | "加载中"
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_detection_uses_parsed_roots_before_output_truncation() {
+        let shell = |s: &str| extract_html(s, "https://example.org", 1).js_heavy_detected;
+        for html in [
+            "<div ID='root'>Loading…</div>",
+            "<div id=__nuxt></div>",
+            "<app-root>読み込み中</app-root>",
+            "<main aria-busy=TRUE>Upcoming events</main>",
+            "<div id=app>Please wait...</div>",
+            "<p>Please enable JavaScript</p>",
+        ] {
+            assert!(shell(html), "{html}");
+        }
+        for html in [
+            "<script>let template = '<div id=app>Loading</div>';</script>",
+            "<main id='app'>Short but useful.</main>",
+            "<article aria-busy=false>Here</article>",
+        ] {
+            assert!(!shell(html), "{html}");
+        }
+        assert!(!shell(&format!(
+            "<div id=app></div><main>{}</main>",
+            "article ".repeat(100)
+        )));
+    }
 
     #[test]
     fn strips_hidden_prompt_injection_and_unicode_smuggling() {

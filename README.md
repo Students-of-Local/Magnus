@@ -287,6 +287,8 @@ lss search "open weights" --sources bluesky --json
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
 - **Browser rendering and archive recovery.** When public pages need JavaScript, automatic discovery tries `lsc` before headless Chromium. Search reads the rendered HTML in a temporary session, including headings and links. Explicit Browserless, CLI and Chromium settings take priority. Private mode skips local CLI rendering. Use the Ardia CLI separately for signed-in tabs. A configured HTTP renderer and Wayback recovery remain available. Pass `--no-archive` to disable archive lookup. Challenge pages return `challenge_blocked`.
 
+For delayed pages, the LSC renderer samples visible text until it settles or 2.5 seconds elapse. It performs no clicks, sign-in or scrolling. Compact `read` reports a recognized loading shell instead of searching placeholder text. A slow page, virtual list or content that requires interaction can still be incomplete. Prefer a public text export or publisher API in those cases.
+
 ```bash
 lss scrape "https://example.com/article" --raw-html --json
 lss extract "https://arxiv.org/abs/1706.03762" --fields "title,author,date,summary" --json
