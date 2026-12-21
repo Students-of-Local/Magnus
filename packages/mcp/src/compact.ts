@@ -24,16 +24,18 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads across six indexes. Check failed sources. Use read to verify.",
-    { query: z.string().trim().min(1).max(512).regex(/^[^-]/) },
-    async ({ query }) => {
+  server.tool("search", "Find public leads across six indexes or linked Wikipedia editions. Check failed sources. Use read to verify.",
+    { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
+    async ({ query, editions }) => {
       try {
-        const res = await client.search({ query, sources: ["builtin:frontier"], limit: 5 });
+        const res = await client.search({ query, sources: [editions ? `builtin:wiki:${editions}` : "builtin:frontier"], limit: 5 });
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
         for (const h of res.hits.slice(0, 5)) {
           if (!readUrl.safeParse(h.url).success) continue;
-          const lead = { title: short(h.title, 120), url: h.url, source: h.source,
+          const lead = { title: editions ? h.title : short(h.title, 120),
+            origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }

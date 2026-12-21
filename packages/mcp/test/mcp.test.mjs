@@ -325,6 +325,13 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
+      if (body.query === "Tokyo") {
+        assert.deepEqual(body.sources, ["builtin:wiki:en:ja"]);
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [{ title: "東京都", source: body.sources[0], url: "https://ja.wikipedia.org/wiki/東京都",
+            snippet: "Tokyo", meta: { origin_url: "https://en.wikipedia.org/wiki/Tokyo" } }] }));
+        return;
+      }
       assert.deepEqual(body.sources, ["builtin:frontier"]);
       const hit = { title: "東京", url, snippet: markdown, source: "archive" };
       res.end(JSON.stringify({
@@ -356,6 +363,9 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    const linked = await call("search", { query: "Tokyo", editions: "en:ja" });
+    assert.equal(linked.hits[0].title, "東京都");
+    assert.equal(linked.hits[0].origin, "https://en.wikipedia.org/wiki/Tokyo");
     const leads = await call("search", { query: "topic" });
     assert.deepEqual(leads.failed, ["ddg"]);
     assert.equal(leads.omitted, 1);
