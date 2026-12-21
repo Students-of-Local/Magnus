@@ -485,7 +485,7 @@ fn default_arctic_shift_base() -> String {
 }
 fn default_reddit_user_agent() -> String {
     format!(
-        "local-studio-search/{} (https://github.com/Students-of-Local/local-studio-search)",
+        "Magnus/{} (https://github.com/Students-of-Local/magnus)",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -750,7 +750,7 @@ impl Config {
     }
 
     pub fn sample_toml() -> &'static str {
-        r#"# Local Studio Search configuration (~/.config/local-studio-search/config.toml)
+        r#"# Magnus configuration (~/.config/local-studio-search/config.toml)
 # Works out of the box with zero keys. Uncomment any section to unlock extra backends.
 
 [network]
