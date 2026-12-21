@@ -37,8 +37,7 @@ pub(super) fn request(query: &str) -> Option<String> {
 
 fn record_id(id: &str) -> bool {
     if let Some(digits) = id.strip_prefix('C')
-        && (1..=19).contains(&digits.len())
-        && !digits.starts_with('0')
+        && (1..=128).contains(&digits.len())
         && digits.bytes().all(|b| b.is_ascii_digit())
     {
         return true;
@@ -54,11 +53,11 @@ fn record_id(id: &str) -> bool {
 }
 
 fn date(value: &Value) -> Option<NaiveDate> {
-    let digits = value.as_u64()?.to_string();
-    if digits.len() != 8 {
+    let number = value.as_u64()?;
+    if !(10101..=99991231).contains(&number) {
         return None;
     }
-    NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()
+    NaiveDate::parse_from_str(&format!("{number:08}"), "%Y%m%d").ok()
 }
 
 fn label(field: &Value, max: usize) -> Option<String> {
@@ -75,6 +74,11 @@ fn record(row: &Value, from: NaiveDate, to: NaiveDate) -> Option<((bool, i64), S
     if !record_id(id) || !matches!(row["catalogueLevel"].as_u64()?, 6 | 7 | 9) {
         return None;
     }
+    let id = if id.len() == 36 && id.contains('-') {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    };
     let start = date(&row["numStartDate"])?;
     let end = date(&row["numEndDate"])?;
     if start > end || end < from || start > to {
@@ -83,7 +87,10 @@ fn record(row: &Value, from: NaiveDate, to: NaiveDate) -> Option<((bool, i64), S
     let overlap = start < from || end > to;
     let status = if overlap { "overlap" } else { "within" };
     let reference = label(&row["reference"], 110)?;
-    let repository = label(row["heldBy"].as_array()?.first()?, 120)?;
+    let repository = row["heldBy"]
+        .as_array()?
+        .iter()
+        .find_map(|field| label(field, 120))?;
     let dates = label(&row["coveringDates"], 120)?;
     let excerpt = ["description", "title"].iter().find_map(|key| {
         let text = clean(row[*key].as_str()?.trim(), 600);
@@ -164,10 +171,21 @@ mod tests {
         let mut single = item(uuid, 12760328, 12760328);
         single["catalogueLevel"] = json!(9);
         single["description"] = json!("Grant of land".repeat(100));
-        let data = json!({"count":4,"records":[item("C21",12991231,13000101), item("C22",12000101,12991231),single,item("C23",12760328,12760328)]});
-        let hits=search(SOURCE,Q,2,async |url|{
-            assert_eq!(url,format!("{ROOT}/search/v1/records?SearchQuery=St+John%27s&DateFrom=1200-01-01&DateTo=1299-12-31&ResultsPageSize=30"));
-            Ok(FetchedBody{final_url:url,status:200,content_type:"application/json".into(),bytes:serde_json::to_vec(&data).unwrap()})
+        single["heldBy"] = json!(["", "County Archives"]);
+        let data = json!({"count":5,"records":[
+            item("C21",12991231,13000101), item("C22",12000101,12991231),
+            single, item(&uuid.to_ascii_uppercase(),12760328,12760328),
+            item("C23",12760328,12760328)
+        ]});
+        let hits = search(SOURCE, Q, 2, async |url| {
+            let expected = format!("{ROOT}/search/v1/records?SearchQuery=St+John%27s&DateFrom=1200-01-01&DateTo=1299-12-31&ResultsPageSize=30");
+            assert_eq!(url, expected);
+            Ok(FetchedBody {
+                final_url: url,
+                status: 200,
+                content_type: "application/json".into(),
+                bytes: serde_json::to_vec(&data).unwrap(),
+            })
         }).await.unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits[0].url.ends_with(uuid));
@@ -185,9 +203,17 @@ mod tests {
     }
 
     #[test]
+    fn include_a_record_crossing_the_earliest_search_year() {
+        let data = json!({"count":1,"records":[item("C0123",9991231,10000101)]});
+        let hits = parse("1000-1000 land", &data).unwrap();
+        assert_eq!(hits[0].meta["date_match"], "overlap");
+        assert!(hits[0].url.ends_with("/C0123"));
+    }
+
+    #[test]
     fn skip_collection_headings_bad_ids_and_impossible_dates() {
         let good = item("C1", 12760328, 12760328);
-        let mut collection = good.clone();
+        let mut collection = item("C2", 12760328, 12760328);
         collection["catalogueLevel"] = json!(3);
         let rows = json!([
             collection,
@@ -197,10 +223,9 @@ mod tests {
             item("C5", 12760328, 12760327),
             good
         ]);
-        assert_eq!(
-            parse(Q, &json!({"count":6,"records":rows})).unwrap().len(),
-            1
-        );
+        let kept = parse(Q, &json!({"count":6,"records":rows})).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].url.ends_with("/C1"));
         for bad in [
             json!({}),
             json!({"count":1,"records":[]}),
