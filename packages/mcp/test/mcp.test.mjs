@@ -312,6 +312,20 @@ test("local media stays off the daemon and hands off only supported edits", asyn
   }
 });
 
+test("link labels retain multilingual punctuation and match only the titled destination", async () => {
+  const { navigation } = await import("../dist/navigation.js");
+  const url = "https://example.org/1040.pdf";
+  const markdown = [
+    '\x60[Obsolete](' + url + ')\x60', "\x60\x60\x60", "[Sample](" + url + ")", "\x60\x60\x60",
+    '[Tax form](' + url + ' "Download")', '[Wrong](' + url + 'x "Title")',
+    "[安装_指南](" + url + " 'Guide')", "[Broken](" + url + ' "oops"'
+  ].join("\n");
+  const search = query => navigation({links: [url], markdown},query).rows;
+  assert.deepEqual(search("tax form"), [{url, label:"Tax form"}]);
+  assert.deepEqual(search("安装_指南"), [{url, label:"安装_指南"}]);
+  for (const miss of ["Obsolete","Sample","Wrong","Broken"]) assert.deepEqual(search(miss), []);
+});
+
 test("compact config launches two bounded tools and reads one stable snapshot", async () => {
   const { execFileSync } = await import("node:child_process");
   const config = JSON.parse(execFileSync(process.execPath, [cliEntry, "--compact", "--print-config"]));

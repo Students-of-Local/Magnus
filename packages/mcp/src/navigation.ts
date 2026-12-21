@@ -70,16 +70,23 @@ export function navigation(page: ScrapeResult, query: string) {
   for (const item of media.slice(0, 100)) add(item.url, item.alt);
   // Markdown supplies labels only. It never expands the target list.
   const markdown = Array.from((page.markdown ?? "").slice(0, 64000)).slice(0, 32000).join("");
-  for (const m of markdown.matchAll(/\[([^[\]\n]{1,512})\]\((?=https?:\/\/)/gi)) {
+  const prose = markdown.replace(/^(?: {0,3})(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))/gm, "\n")
+    .replace(/(\x60+)([^\n]*?)\1/g, (_span, _marks, code: string) => code.replace(/\[/g, " "));
+  for (const m of prose.matchAll(/\[([^[\]\n]{1,512})\]\((?=https?:\/\/)/gi)) {
     const start = m.index! + m[0].length;
     let depth = 1;
-    for (let pos = start; pos < Math.min(start + 1537, markdown.length); pos++) {
-      const c = markdown[pos]!;
-      if (/\s/.test(c)) break;
-      if (c === "(") depth++;
-      if (c !== ")" || --depth) continue;
-      const label = m[1]!.replace(/[*\x60~]|(?<!\w)_|_(?!\w)/g, "").replace(/\\([^\w\s])/g, "$1");
-      byUrl.get(markdown.slice(start, pos))?.labels.add(labelText(label));
+    for (let pos = start; pos < Math.min(start + 1537, prose.length); pos++) {
+      const c = prose[pos]!;
+      if (/\s/.test(c)) {
+        if (depth !== 1 || !/^[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\))[ \t]*\)/.test(prose.slice(pos, pos + 520))) break;
+      } else {
+        if (c === "(") depth++;
+        if (c !== ")" || --depth) continue;
+      }
+      const label = m[1]!.replace(/(\*{1,2}|\x60{1,2}|~~)(\S(?:.*?\S)?)\1/g, "$2")
+        .replace(/(?<![\p{L}\p{N}])(_{1,2})(\S(?:.*?\S)?)\1(?![\p{L}\p{N}])/gu, "$2")
+        .replace(/\\([^\w\s])/g, "$1");
+      byUrl.get(prose.slice(start, pos))?.labels.add(labelText(label));
       break;
     }
   }
