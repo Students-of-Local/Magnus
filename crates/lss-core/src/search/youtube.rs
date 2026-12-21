@@ -33,10 +33,17 @@ pub(crate) fn selected(raw: &[String]) -> bool {
     })
 }
 
+// A Thai tone mark belongs to its word. Splitting ข่าว at ่ would
+// let the single consonant ข admit an unrelated video about ขนม.
+fn separator(c: char) -> bool {
+    !c.is_alphanumeric()
+        && !matches!(c, '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}' | '\u{3099}'..='\u{309a}')
+}
+
 pub(super) fn topical(s: &str) -> HashSet<&str> {
     let words = s
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
+        .split(separator)
+        .filter(|s| s.chars().any(char::is_alphanumeric))
         .collect::<HashSet<_>>();
     let content = words
         .iter()
@@ -163,9 +170,7 @@ impl<'a> Request<'a> {
             let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 8000);
             if !words.is_empty() {
                 let description = format!("{title} {snippet}").to_lowercase();
-                if !description
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|w| words.contains(w))
+                if !description.split(separator).any(|w| words.contains(w))
                     && !embedded
                         .iter()
                         .any(|word| super::contains_term(&description, word))
@@ -464,6 +469,8 @@ mod tests {
             ("量子力学", "第六章量子力学基础", true),
             ("図書館", "国立図書館の使い方", true),
             ("หนังสือ", "วิธีค้นหาหนังสือเก่า", true),
+            ("ข่าว", "สำนักข่าวไทย", true),
+            ("ข่าว", "ขนม", false),
             ("Rust入門", "Rust入門講座", true),
             ("Rust入門", "Trust入門講座", false),
             ("入門Rust", "講座入門Rusty", false),
@@ -505,18 +512,31 @@ mod tests {
     #[test]
     fn video_terms_reward_the_named_creator_only_on_topic() {
         let rows = serde_json::json!({"entries":[
-            {"ie_key":"Youtube","id":"item0000001","title":"Gardening tips","channel":"MIT"},
-            {"ie_key":"Youtube","id":"item0000002","title":"Delta functions","channel":"Smith"},
-            {"ie_key":"Youtube","id":"item0000003","title":"Delta functions","channel":"MIT"}
+            {"ie_key":"Youtube","id":"item0000001","title":"Gardening tips","duration":200,"channel":"MIT"},
+            {"ie_key":"Youtube","id":"item0000002","title":"Delta functions","duration":200,"channel":"Smith"},
+            {"ie_key":"Youtube","id":"item0000003","title":"Delta functions","duration":200,"channel":"MIT"}
         ]});
-        let q = "MIT delta";
+        let q = "MIT MIT delta | min=0";
         let hits = Request::parse(q)
             .unwrap()
             .playlist(rows.to_string().as_bytes())
             .unwrap();
-        let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
-        assert_eq!(ranked.len(), 2);
-        assert_eq!(ranked[0].meta["video_id"], "item0000003");
+        assert_eq!(hits.len(), 2);
+        let mut web = hits.clone();
+        for hit in &mut web {
+            hit.source = "web".into();
+            hit.author = None;
+            hit.meta.clear();
+        }
+        for lists in [
+            vec![hits.clone()],
+            vec![hits.clone(), web.clone()],
+            vec![web, hits],
+        ] {
+            let ranked = super::super::fuse_rrf_for_query(q, lists, false);
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(ranked[0].author.as_deref(), Some("MIT"));
+        }
     }
 
     #[test]

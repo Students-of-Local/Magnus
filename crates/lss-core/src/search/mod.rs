@@ -1073,7 +1073,11 @@ fn add_source_hits(
             if existing.source.split('+').any(|name| name == hit.source) {
                 continue;
             }
-            if jurisdiction(&hit.source) {
+            if jurisdiction(&hit.source)
+                || (hit.source == "youtube"
+                    && hit.meta.contains_key("video_id")
+                    && !jurisdiction(&existing.source))
+            {
                 hit.score = existing.score + rrf_delta;
                 hit.source = format!("{}+{}", hit.source, existing.source);
                 *existing = hit;
@@ -1089,6 +1093,11 @@ fn add_source_hits(
     }
 }
 
+fn is_video_hit(hit: &SearchHit) -> bool {
+    hit.source == "youtube"
+        || (hit.meta.contains_key("video_id") && hit.source.split('+').any(|s| s == "youtube"))
+}
+
 fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool) -> Vec<SearchHit> {
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
 
@@ -1101,7 +1110,7 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
 
     for hit in &mut merged {
-        let (phrase, tokens) = if hit.source == "youtube" {
+        let (phrase, tokens) = if is_video_hit(hit) {
             // Filters affect eligibility only. Score the distinct terms used
             // to admit videos, even when the user repeats a word.
             let (topic, terms) = video_query.get_or_insert_with(|| {
@@ -1168,7 +1177,7 @@ fn contains_term(text: &str, term: &str) -> bool {
 /// Fast pure-Rust lexical relevance score in [0.0, 1.25]: weighted title/URL/snippet token coverage + exact phrase bonus.
 fn lexical_relevance_boost(query_lower: &str, tokens: &[&str], hit: &SearchHit) -> f64 {
     let mut title_low = hit.title.to_lowercase();
-    if hit.source == "youtube"
+    if is_video_hit(hit)
         && let Some(name) = &hit.author
     {
         title_low.push(' ');
