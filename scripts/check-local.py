@@ -37,10 +37,23 @@ def test_identifier_fields(folder):
     path = folder / "incident.txt"
     path.write_text("email=a@example.org src:192.0.2.1 +44 20 7946 0958\n"
                     "name=a@example.org workemail=a@example.org foo%a@example.org\n"
-                    "MAIL=a@example.org 7946 0958\n", encoding="utf-8")
+                    "MAIL=a@example.org 7946 0958\n"
+                    "foo+email=a@example.org alias.mail=a@example.org\n", encoding="utf-8")
     call("build", path)
     for value, expected in [("a@example.org", [1, 3]), ("192.0.2.1", [1]),
                             ("7946 0958", [3]), ("20 7946 0958", []), ("+44 20 7946 0958", [1])]:
+        assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
+
+
+def test_phone_spans(folder):
+    path = folder / "calls.txt"
+    path.write_text("tel:+44 20 7946 0958\nphone=+44-20 7946 0958\n"
+                    "field=(020) 7946 0958\nphone=+44 20 7946 0958; other=7946 0958\n"
+                    "src:192.0.2.1 7946 0958\n7946 0958 1234\n", encoding="utf-8")
+    call("build", path)
+    for value, expected in [("20 7946 0958", []), ("7946 0958", [4, 5]),
+                            ("+44-20 7946 0958", [2]), ("(020) 7946 0958", [3]),
+                            ("+44 20 7946 0958", [1, 4]), ("020", []), ("7946", [])]:
         assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
 
 
@@ -125,6 +138,7 @@ with tempfile.TemporaryDirectory() as root:
     assert call("search", "lunar")["hits"]
 
     test_identifier_fields(folder)
+    test_phone_spans(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()
     second.write_bytes(notes.read_bytes())

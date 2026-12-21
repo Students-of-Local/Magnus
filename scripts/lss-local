@@ -149,10 +149,10 @@ def boundary(text):
     except ValueError:
         if "@" in text:
             # A labeled email field can follow '=' even though '=' is valid in a local part.
-            left = r"(?:(?<![\w@.!#$%&'*+/=?^~`{|}-])|(?i:(?<=\bemail=)|(?<=\bmail=)))"
+            return re.compile(re.escape(text) + right), "mail"
         elif re.fullmatch(r"[+()0-9. -]+", text):
             # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
-            return re.compile(left + re.escape(text) + right), "phone"
+            return re.compile(left + r"(?<![()])" + re.escape(text) + right + r"(?![()])"), "phone"
     else:
         if address.version == 6:
             right += r"(?![:%])"
@@ -160,17 +160,38 @@ def boundary(text):
     return re.compile(left + re.escape(text) + right), "plain"
 
 
+def phone_group(token):
+    if not re.fullmatch(r"[+()0-9.-]+", token) or not any(c.isdigit() for c in token):
+        return False
+    if token.count(".") == 3:
+        try:
+            ipaddress.IPv4Address(token)
+            return False
+        except ValueError:
+            pass
+    return True
+
+
 def exact(pattern, body):
     regex, kind = pattern
     for match in regex.finditer(body):
         start, end = match.span()
+        if kind == "mail":
+            # '=' is legal in an address. Recognize only complete field labels.
+            prefix = body[max(0, start - 7):start]
+            if prefix and re.search(r"[\w@.!#$%&'*+/=?^~`{|}-]$", prefix):
+                if not re.search(r"(?i)(?:^|[\s,;])e?mail=$", prefix):
+                    continue
         if kind == "phone":
             if start and body[start - 1] == " ":
                 before = body[body.rfind(" ", 0, start - 1) + 1:start - 1]
-                if re.fullmatch(r"[+(]?\d+[)-]?", before):
+                if phone_group(re.split(r"[:=,;]", before)[-1]):
                     continue
-            if re.compile(r" \(?\d+(?![\d.])").match(body, end):
-                continue
+            if body.startswith(" ", end):
+                pos = body.find(" ", end + 1)
+                after = body[end + 1:pos if pos != -1 else len(body)]
+                if phone_group(re.split(r"[,;]", after, maxsplit=1)[0]):
+                    continue
         if kind == "ip" and start and body[start - 1] == ":":
             # Accept field:value but never match the tail of an IPv6 address.
             if re.search(r"(?:[:%]|(?<!\w)[a-fA-F0-9]{1,4})$", body[max(0, start - 6):start - 1]):
