@@ -290,6 +290,7 @@ Each successful build replaces the entire index. Pass every file you want to kee
 - Use UTF-8 `.md` or `.txt` for line search. Use a ChatGPT `conversations.json` export for plain text from visible user and assistant messages on the active branch. Mixed content, tool recipients and hidden branches are skipped.
 - For another export, provide one object per `.jsonl` line with exactly these fields, for example `{"thread":"t1","id":"m1","role":"user","text":"Project milestones","visible":true}`. Only visible user and assistant records are indexed. A malformed file cancels the rebuild.
 - Pass up to 128 regular files, 64 MiB each and 128 MiB total. Links, hidden paths and common credential filenames are rejected. The build reports indexed records and skipped conversation entries.
+- `source_no` is the file position in the build command, starting at 1. Thread and message IDs over 1,024 UTF-8 bytes abort the build.
 - All search words must occur in one message or line. Use `--phrase` for adjacent words or `--literal` to check a complete identifier with the same case and punctuation after whitespace normalization. This checks your records for a mention. It cannot establish who used an address or placed a call.
 - Check the file and line or thread and message before relying on an excerpt. Results fit in 8 KiB and include at most 10 hits. Run `python3 -B scripts/check-local.py --bench` to time 10,000 synthetic messages.
 

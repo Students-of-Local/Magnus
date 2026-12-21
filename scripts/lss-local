@@ -57,6 +57,8 @@ def messages(path, text):
                 if (msg["author"]["role"] in ("user", "assistant")
                         and msg.get("recipient") == "all" and msg.get("channel") in (None, "final")
                         and isinstance(meta, dict)
+                        and not any(container.get(k) for container in (msg, meta, body)
+                                    for k in ("tool_calls", "tool_call_id", "function_call", "tool_call"))
                         and not any("hidden" in k and v is not False for k, v in meta.items())
                         and body["content_type"] == "text"):
                     parts = body["parts"]
@@ -118,8 +120,8 @@ def build(path, files):
     try:
         with connect(tmp, True) as db:
             db.execute(f"PRAGMA application_id={APP}")
-            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body,file UNINDEXED,thread UNINDEXED,locator UNINDEXED)")
-            for source in files:
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body,file UNINDEXED,source_no UNINDEXED,thread UNINDEXED,locator UNINDEXED)")
+            for number, source in enumerate(files, 1):
                 text, size = read_export(source, remaining)
                 remaining -= size
                 for row in messages(source, text):
@@ -129,7 +131,8 @@ def build(path, files):
                     thread, key, body = map(clean, row)
                     require(key and (thread or source.suffix in (".txt", ".md")))
                     if body:
-                        db.execute("INSERT INTO docs VALUES(?,?,?,?)", (body, clean(source.name), thread[:128], key[:128]))
+                        require(len(thread.encode()) <= 1024 and len(key.encode()) <= 1024)
+                        db.execute("INSERT INTO docs VALUES(?,?,?,?,?)", (body, clean(source.name), number, thread, key))
                         count += 1
             require(count)
             db.commit()
@@ -147,13 +150,32 @@ def boundary(text):
         if "@" in text:
             left = r"(?<![\w@.!#$%&'*+/=?^~`{|}-])"
         elif re.fullmatch(r"[+()0-9. -]+", text):
-            left += r"(?<!\+\d )(?<!\d{3} )(?<!\) )"
-            right += r"(?! \d{3})"
+            # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
+            return re.compile(left + re.escape(text) + right), "phone"
     else:
-        left += r"(?<!:)"
         if address.version == 6:
             right += r"(?![:%])"
-    return re.compile(left + re.escape(text) + right)
+        return re.compile(left + re.escape(text) + right), "ip"
+    return re.compile(left + re.escape(text) + right), "plain"
+
+
+def exact(pattern, body):
+    regex, kind = pattern
+    for match in regex.finditer(body):
+        start, end = match.span()
+        if kind == "phone":
+            if start and body[start - 1] == " ":
+                before = body[body.rfind(" ", 0, start - 1) + 1:start - 1]
+                if re.fullmatch(r"[+(]?\d+[)-]?", before):
+                    continue
+            if re.compile(r" \(?\d+(?![\d.])").match(body, end):
+                continue
+        if kind == "ip" and start and body[start - 1] == ":":
+            # Accept field:value but never match the tail of an IPv6 address.
+            if re.search(r"(?:[:%]|(?<!\w)[a-fA-F0-9]{1,4})$", body[max(0, start - 6):start - 1]):
+                continue
+        return match
+    return None
 
 
 def search(db, args, text):
@@ -169,17 +191,17 @@ def search(db, args, text):
     query = " AND ".join(quoted) if not (args.phrase or args.literal) else '"' + " ".join(words) + '"'
     literal = boundary(text) if args.literal else None
     result = {"safety_notice": evidence["NOTICE"], "hits": [], "more": False}
-    sql = """SELECT file,thread,locator,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
+    sql = """SELECT file,source_no,thread,locator,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
              FROM docs WHERE docs MATCH ? ORDER BY rank"""
-    for file, thread, key, body in db.execute(sql, (args.literal, query)):
+    for file, number, thread, key, body in db.execute(sql, (args.literal, query)):
         if literal:
-            match = literal.search(body)
+            match = exact(literal, body)
             if not match:
                 continue
             start = max(0, match.start() - 80)
         else:
             start = max(0, body.find(chr(1)) - 100)
-        hit = {"file": file, "excerpt": body[start:start + 560].replace(chr(1), "")}
+        hit = {"file": file, "source_no": number, "excerpt": body[start:start + 560].replace(chr(1), "")}
         hit.update({"thread": thread, "message": key} if thread else {"line": int(key)})
         result["hits"].append(hit)
         if len(result["hits"]) > args.limit or len(encode(result)) > 8192:

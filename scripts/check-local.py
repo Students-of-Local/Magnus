@@ -48,10 +48,11 @@ with tempfile.TemporaryDirectory() as root:
     chain = {"root": node(None, "moon rise"), "side": node("root"), "tool": node("root", recipient="private"),
              "hidden": node("tool", metadata={"is_visually_hidden_from_conversation": True}),
              "mixed": node("hidden", content={"content_type": "text", "parts": ["SENTINEL", {}]}),
-             "internal": node("mixed", channel="analysis"), "last": node("internal", "setting sun", channel="final")}
+             "internal": node("mixed", channel="analysis"), "call": node("internal", channel="final", tool_calls=[{"name": "find"}]),
+             "last": node("call", "setting sun", channel="final")}
     export = [{"id": "sky", "current_node": "last", "mapping": chain}]
     history.write_text(json.dumps(export), encoding="utf-8")
-    assert call("build", notes, chats, history) == {"indexed": 12, "skipped": 7}
+    assert call("build", notes, chats, history) == {"indexed": 12, "skipped": 8}
     assert db.stat().st_mode & 0o777 == 0o600 and db.parent.stat().st_mode & 0o777 == 0o700
     snapshot = db.read_bytes()
     assert b"SENTINEL" not in snapshot
@@ -112,6 +113,19 @@ with tempfile.TemporaryDirectory() as root:
     assert db.read_bytes() == snapshot
     assert call("search", "lunar")["hits"]
 
+    second = folder / "sub" / notes.name
+    second.parent.mkdir()
+    second.write_bytes(notes.read_bytes())
+    prefix = "x" * 129
+    chats.write_text("\n".join(json.dumps(row(i, text, id=prefix + str(i), thread=prefix + str(i)))
+                               for i, text in enumerate(["+44 20 7946 0958", "src:192.0.2.1 client:2001:db8::1",
+                                                         "ip:2001:db8::192.0.2.1", "7946 0958"])))
+    call("build", notes, second, chats)
+    assert {h["source_no"] for h in call("search", "lunar")["hits"]} == {1, 2}
+    assert {h["thread"] for h in call("search", "7946")["hits"]} == {prefix + "0", prefix + "3"}
+    for identifier, want in [("7946 0958", [3]), ("+44 20 7946 0958", [0]), ("20 7946 0958", []),
+                             ("+44 20 7946", []), ("192.0.2.1", [1]), ("2001:db8::1", [1])]:
+        assert [h["message"] for h in call("search", "--literal", identifier)["hits"]] == [prefix + str(i) for i in want]
     notes = folder / "authors.txt"
     notes.write_text(("match " + "🌍" * 600 + " x\n") * 20, encoding="utf-8")
     call("build", notes)
@@ -120,6 +134,13 @@ with tempfile.TemporaryDirectory() as root:
     # Use small limits for exact byte boundaries and combined-budget rollback.
     build = runpy.run_path(str(tool))["build"]
     build.__globals__["LIMIT"] = notes.stat().st_size
+    build.__globals__["LIMIT"] -= 1
+    try:
+        build(db, [notes])
+        raise AssertionError("per-file budget")
+    except ValueError:
+        pass
+    build.__globals__["LIMIT"] += 1
     build(db, [notes, notes])
     snapshot = db.read_bytes()
     try:
