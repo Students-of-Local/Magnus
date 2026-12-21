@@ -452,3 +452,288 @@ fn value_to_string(v: Option<&Value>) -> Option<String> {
         _ => None,
     }
 }
+
+pub(crate) fn dated(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("builtin:wayback"))
+}
+
+pub(super) struct Capture {
+    original: String,
+    date: chrono::NaiveDate,
+}
+
+impl Capture {
+    pub(super) fn plan(sources: &[String], query: &str) -> Result<Option<Self>> {
+        if !dated(sources) {
+            return Ok(None);
+        }
+        let bad = || LssError::InvalidArgument {
+            field: "wayback".into(),
+            message: "Use builtin:wayback alone with YYYY-MM-DD and a public HTTP(S) page URL."
+                .into(),
+        };
+        if query.contains(char::is_control) {
+            return Err(bad());
+        }
+        let (day, raw) = query.trim().split_once(' ').ok_or_else(bad)?;
+        let date: chrono::NaiveDate = day.parse().map_err(|_| bad())?;
+        if sources.len() != 1
+            || date.to_string() != day
+            || day.len() != 10
+            || raw.len() > 2048
+            || !raw.is_ascii()
+            || raw.contains(['*', '\\', '{', '}'])
+            || raw.contains(char::is_whitespace)
+            || raw.contains(char::is_control)
+        {
+            return Err(bad());
+        }
+        let page = crate::security::validate_url_syntax(raw, false).map_err(|_| bad())?;
+        let domain = page.domain().ok_or_else(bad)?;
+        let (_, rest) = raw.split_once("://").ok_or_else(bad)?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let default_port = if page.scheme() == "https" { 443 } else { 80 };
+        if !(authority.eq_ignore_ascii_case(domain)
+            || authority.eq_ignore_ascii_case(&format!("{domain}:{default_port}")))
+            || page.path().strip_prefix('/') != Some(path)
+        {
+            return Err(bad());
+        }
+        // Permit escaped spaces and UTF-8, never escaped separators, wildcards or controls.
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let mut hex = || char::from(bytes.next()?).to_digit(16);
+                let escaped = (hex().ok_or_else(bad)? * 16 + hex().ok_or_else(bad)?) as u8;
+                if escaped.is_ascii()
+                    && escaped != b' '
+                    && !escaped.is_ascii_alphanumeric()
+                    && !b"-._~!$&'()+,;=:@".contains(&escaped)
+                {
+                    return Err(bad());
+                }
+                decoded.push(escaped);
+            } else {
+                decoded.push(b);
+            }
+        }
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| bad())?;
+        if decoded.contains(char::is_control)
+            || crate::security::sanitize_external_text(decoded, 2048) != decoded
+        {
+            return Err(bad());
+        }
+        let suffix = domain.rsplit('.').next().unwrap_or("");
+        if !domain.contains('.')
+            || suffix.len() < 2
+            || matches!(
+                suffix,
+                "example"
+                    | "test"
+                    | "invalid"
+                    | "alt"
+                    | "corp"
+                    | "mail"
+                    | "private"
+                    | "onion"
+                    | "home"
+                    | "arpa"
+                    | "lan"
+                    | "localhost"
+                    | "local"
+                    | "internal"
+            )
+            || domain.split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || s.starts_with('-')
+                    || s.ends_with('-')
+                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || page.query().is_some()
+            || page.fragment().is_some()
+            || page.port().is_some()
+        {
+            return Err(bad());
+        }
+        Ok(Some(Self {
+            original: page.to_string(),
+            date,
+        }))
+    }
+
+    fn stamp(&self) -> String {
+        self.date.format("%Y%m%d").to_string()
+    }
+    fn endpoint(&self) -> String {
+        let mut url = url::Url::parse("https://archive.org/wayback/available").unwrap();
+        url.query_pairs_mut()
+            .append_pair("url", &self.original)
+            .append_pair("timestamp", &self.stamp());
+        url.into()
+    }
+
+    pub(super) async fn lookup(
+        &self,
+        fetch: impl AsyncFnOnce(String) -> Result<crate::http::FetchedBody>,
+    ) -> Result<Vec<SearchHit>> {
+        let failed = || LssError::Upstream {
+            provider: "wayback".into(),
+            message: "Unavailable or inconsistent archive response.".into(),
+        };
+        let url = self.endpoint();
+        let body = fetch(url.clone()).await.map_err(|_| failed())?;
+        if body.status != 200 || body.final_url != url {
+            return Err(failed());
+        }
+        let root: Value = serde_json::from_slice(&body.bytes).map_err(|_| failed())?;
+        self.parse(&root).ok_or_else(failed)
+    }
+
+    fn parse(&self, root: &Value) -> Option<Vec<SearchHit>> {
+        if root["url"] != self.original
+            || root["timestamp"] != self.stamp()
+            || root.get("error").is_some()
+        {
+            return None;
+        }
+        let snapshots = root["archived_snapshots"].as_object()?;
+        if snapshots.is_empty() {
+            return Some(vec![]);
+        }
+        let row = snapshots.get("closest")?;
+        let ts = row["timestamp"].as_str()?;
+        if ts.len() != 14
+            || !ts.bytes().all(|b| b.is_ascii_digit())
+            || ts.ends_with("60")
+            || row["available"] != true
+            || row["status"] != "200"
+        {
+            return None;
+        }
+        let capture = chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").ok()?;
+        let path = format!("web.archive.org/web/{ts}/{}", self.original);
+        let replay = row["url"].as_str()?;
+        if !["http://", "https://"]
+            .iter()
+            .any(|s| replay.strip_prefix(s) == Some(path.as_str()))
+        {
+            return None;
+        }
+        let when = capture.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Some(vec![SearchHit {
+            title: format!("Wayback capture at {when}"),
+            url: format!("https://{path}"),
+            snippet: format!(
+                "Requested {}. Archived {} at {when}.",
+                self.date, self.original
+            ),
+            source: "builtin:wayback".into(),
+            category: "archive_web".into(),
+            published_at: None,
+            author: None,
+            score: 0.,
+            decisions: Default::default(),
+            meta: BTreeMap::from([
+                ("original_url".into(), self.original.clone().into()),
+                ("requested_date".into(), self.date.to_string().into()),
+                ("captured_at".into(), when.into()),
+            ]),
+        }])
+    }
+}
+
+#[cfg(test)]
+mod dated_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn encoded_path_data_keeps_its_spelling() {
+        let sources = vec!["builtin:wayback".to_string()];
+        let plan = |s: &str| Capture::plan(&sources, s);
+        let query = plan("2019-07-20 HTTPS://en.wikipedia.org:443/wiki/C%2B%2B")
+            .unwrap()
+            .unwrap();
+        assert_eq!(query.original, "https://en.wikipedia.org/wiki/C%2B%2B");
+        assert!(query.endpoint().contains("C%252B%252B"));
+        for bad in ["%2A", "%2F", "%0A", "%3F", "%23", "%252A"] {
+            assert!(plan(&format!("2019-07-20 https://en.wikipedia.org/wiki/{bad}")).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn dated_lookup_checks_target_and_actual_capture() {
+        let sources = vec!["builtin:wayback".to_string()];
+        let plan = |s: &str| Capture::plan(&sources, s);
+        for bad in [
+            "2019-02-29 https://www.nasa.gov/",
+            "2019-07-20 http://127.0.0.1",
+            "2019-07-20 https://www.nasa.gov/?q=test",
+            "2019-07-20 https://user@www.nasa.gov/",
+            "2019-07-20 https://www.nasa.gov/*",
+            "2019-07-20 https://www.nasa.gov/#part",
+            "2019-07-20 https://a.local/",
+            "2019-07-20 https://service.alt/private",
+            "2019-07-20 https://@www.nasa.gov/",
+            "2019-07-20 https://www.nasa.gov/%2A",
+            "2019-07-20 https://www.nasa.gov/%00",
+            "2019-07-20 https://www.nasa.gov/%E2%80%AE",
+            "2019-07-20 https://www.nasa.gov/%XX",
+            "2019-07-20 https://www.nasa.gov/\n",
+            "2019-07-20 https://www.nasa.gov:8080/",
+            "2019-07-20 https://www.nasa.gov/path%2Ffile",
+        ] {
+            assert!(plan(bad).is_err());
+        }
+        for valid in [
+            "2019-07-20 https://www.nasa.gov:443/",
+            "2019-07-20 https://www.youtube.com/@NASA",
+            "2019-07-20 https://www.nasa.gov/moon%20landing",
+            "2019-07-20 https://www.nasa.gov/%E6%9C%88",
+        ] {
+            assert!(plan(valid).is_ok(), "{valid}");
+        }
+        let q = plan("2019-07-20 https://www.nasa.gov/").unwrap().unwrap();
+        let mut v =
+            json!({"url":"https://www.nasa.gov/", "timestamp":"20190720","archived_snapshots":{}});
+        assert!(q.parse(&v).unwrap().is_empty());
+        v["archived_snapshots"]["closest"] = json!({"timestamp":"20190721000642","available":true,"status":"200","url":"http://web.archive.org/web/20190721000642/https://www.nasa.gov/"});
+        let h = &q.parse(&v).unwrap()[0];
+        assert_eq!(h.meta["captured_at"], "2019-07-21T00:06:42Z");
+        assert_eq!(h.meta["requested_date"], "2019-07-20");
+        assert!(h.url.starts_with("https://web.archive.org/"));
+        for (key, bad) in [
+            ("timestamp", json!("20191321000642")),
+            ("status", json!("404")),
+            ("available", json!(false)),
+            (
+                "url",
+                json!("https://web.archive.org/web/20190721000642/https://other.com/"),
+            ),
+        ] {
+            let mut changed = v.clone();
+            changed["archived_snapshots"]["closest"][key] = bad;
+            assert!(q.parse(&changed).is_none());
+        }
+        for (old, new) in [
+            ("20190721000642", "20190721123460"),
+            ("web.archive.org", "other.org"),
+            ("20190720", "20190719"),
+        ] {
+            let changed = v.to_string().replace(old, new);
+            assert!(q.parse(&serde_json::from_str(&changed).unwrap()).is_none());
+        }
+        let mut wrong = v.clone();
+        wrong["url"] = json!("https://other.org/");
+        assert!(q.parse(&wrong).is_none());
+        let invalid = v.to_string().replace("20190721000642", "20190230000642");
+        assert!(q.parse(&serde_json::from_str(&invalid).unwrap()).is_none());
+        let result=q.lookup(async |url| {
+            assert_eq!(url,"https://archive.org/wayback/available?url=https%3A%2F%2Fwww.nasa.gov%2F&timestamp=20190720");
+            Ok(crate::http::FetchedBody{status:302,final_url:url,bytes:v.to_string().into_bytes(),content_type:"application/json".into()})
+        }).await;
+        assert!(result.is_err());
+    }
+}

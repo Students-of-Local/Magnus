@@ -47,6 +47,7 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
     if crate::search::preserve_source_order(&opts.sources)
         || crate::search::frontier::selected(&opts.sources)
         || crate::search::youtube::selected(&opts.sources)
+        || crate::search::archives::dated(&opts.sources)
         || crate::search::law_lookup(&opts.sources)
         || !(opts.auto_research || opts.hidden_gems)
     {
@@ -68,6 +69,9 @@ fn frontier_suppresses_all_generated_queries() {
     assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["reddit:rust".into()];
     assert!(automatic_pivots("test", &opts).is_empty());
+    opts.sources = vec!["builtin:wayback".into()];
+    assert!(automatic_pivots("test", &opts).is_empty());
+    assert!(!rank_research("test", vec![vec![]], &opts).1);
     opts.sources = vec!["builtin:youtube".into()];
     assert!(automatic_pivots("test", &opts).is_empty());
     opts.sources = vec!["builtin:frontier".into()];
@@ -81,7 +85,8 @@ fn rank_research(
     mut lists: Vec<Vec<SearchHit>>,
     opts: &ResearchOptions,
 ) -> (Vec<SearchHit>, bool) {
-    let fixed = crate::search::preserve_source_order(&opts.sources);
+    let fixed = crate::search::preserve_source_order(&opts.sources)
+        || crate::search::archives::dated(&opts.sources);
     let hits = if fixed || crate::search::frontier::selected(&opts.sources) {
         lists.remove(0)
     } else {
