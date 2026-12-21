@@ -134,7 +134,19 @@ pub(super) async fn search(
     if source == symbols::SOURCE {
         return symbols::parse(query, &body.bytes, limit).ok_or_else(invalid);
     }
-    let mut hits = parse(source, query, now, &body.bytes).ok_or_else(invalid)?;
+    let mut hits = if source == scans::SOURCE {
+        let malformed = || LssError::Parse {
+            source_name: source.into(),
+            message: "Invalid scan search response.".into(),
+        };
+        let data: Value = serde_json::from_slice(&body.bytes).map_err(|_| malformed())?;
+        if !data["error"].is_null() {
+            return Err(invalid());
+        }
+        scans::parse(query, &data).ok_or_else(malformed)?
+    } else {
+        parse(source, query, now, &body.bytes).ok_or_else(invalid)?
+    };
     hits.truncate(limit);
     Ok(hits)
 }
@@ -155,9 +167,6 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if source == records::SOURCE {
         return records::parse(query, &data);
-    }
-    if source == scans::SOURCE {
-        return scans::parse(query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {

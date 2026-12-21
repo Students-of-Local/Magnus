@@ -70,7 +70,7 @@ lss search --sources builtin:scans --json -- "de Heinrich der Löwe"
 lss search --sources builtin:scans --json -- "fr Guillaume de Normandie"
 ```
 
-Start with the Wikisource edition (`de en es fr it la nl pl pt ru sv zh`), then a public phrase of up to 120 characters. Use the spelling in the source language. Try a period spelling separately. The phrase goes to that edition in one request. Keep private notes and family trees offline.
+Start with the Wikisource edition (`de en es fr it la nl pl pt ru sv zh`), then a public phrase of up to 120 characters. Include a letter or digit. Spaces, periods, hyphens and apostrophes are allowed. Use the spelling in the source language. Try a period spelling separately. The phrase goes to that edition in one request. Keep private notes and family trees offline.
 
 LSS checks up to ten matching pages, most recently edited first. Edit time says nothing about the date of the original. Matching ignores case and differences in spacing. LSS skips headers, footers and bracketed markup when locating a phrase. Surrounding text can still contain markup. Spelling, transcription errors and formatting can hide a match. A miss only describes this sample.
 

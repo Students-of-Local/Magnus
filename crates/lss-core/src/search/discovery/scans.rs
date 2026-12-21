@@ -53,10 +53,15 @@ fn excerpt(raw: &str, pattern: &regex::Regex) -> Option<String> {
     if raw.len() > 256 * 1024 {
         return None;
     }
-    let (_, text) = raw
-        .strip_prefix("<noinclude>")?
-        .split_once("</noinclude>")?;
-    let body = text.split("<noinclude>").next()?;
+    static BOUNDARY: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</?noinclude\s*>").unwrap());
+    let mut tags = BOUNDARY.find_iter(raw);
+    let header = tags.next()?;
+    let end = tags.next()?;
+    if header.start() != 0 || header.as_str().starts_with("</") || !end.as_str().starts_with("</") {
+        return None;
+    }
+    let body = &raw[end.end()..tags.next().map_or(raw.len(), |t| t.start())];
     let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
     // A template argument or link target can name someone the printed
     // text never mentions. Ignore bracketed spans, including nested ones.
@@ -69,6 +74,12 @@ fn excerpt(raw: &str, pattern: &regex::Regex) -> Option<String> {
                 && rest[0] == end
             {
                 closing.pop();
+            } else if closing.last() == Some(&b'>') {
+                if matches!(rest[0], b'\'' | b'"') {
+                    closing.push(rest[0]);
+                }
+            } else if matches!(closing.last(), Some(b'\'' | b'"')) {
+                // Quoted attribute values may include angle brackets.
             } else if rest.starts_with(b"<!--") {
                 let Some(n) = rest.windows(3).position(|w| w == b"-->") else {
                     cursor = text.len();
@@ -202,11 +213,25 @@ mod tests {
         ]);
         let hits = search(SOURCE, q, 2, async |url| {
             let u = Url::parse(&url).unwrap();
+            assert_eq!(u.scheme(), "https");
             assert_eq!(u.host_str(), Some("en.wikisource.org"));
             assert_eq!(u.path(), "/w/api.php");
             let args: std::collections::HashMap<_, _> = u.query_pairs().collect();
             assert_eq!(args["gsrsearch"], "insource:\"St. John's\"");
             assert_eq!(args["gsrnamespace"], "104");
+            assert_eq!(args.len(), 12);
+            for (key, value) in [
+                ("action", "query"),
+                ("format", "json"),
+                ("formatversion", "2"),
+                ("generator", "search"),
+                ("gsrinfo", "totalhits"),
+                ("prop", "revisions"),
+                ("rvprop", "ids|content"),
+                ("rvslots", "main"),
+            ] {
+                assert_eq!(args[key], value);
+            }
             assert_eq!(args["gsrlimit"], "10");
             assert_eq!(args["gsrsort"], "last_edit_desc");
             Ok(FetchedBody {
@@ -225,6 +250,43 @@ mod tests {
         );
         assert!(hits[0].snippet.contains("ST. JOHN'S 1276"));
         assert!(hits[1].url.ends_with("oldid=12"));
+    }
+
+    #[test]
+    fn exclude_mixed_case_footers_and_quoted_attributes() {
+        let pattern = regex::Regex::new("Dante").unwrap();
+        let raw = r#"<NoInclude >Dante</NOINCLUDE ><span title="A > Dante">Other text</span>"#;
+        assert!(excerpt(&format!("{raw}<NOINCLUDE >Dante</NOINCLUDE>"), &pattern).is_none());
+        assert!(
+            excerpt(&format!("{raw} {} by Dante", "x".repeat(300)), &pattern)
+                .unwrap()
+                .ends_with("by Dante")
+        );
+    }
+
+    #[tokio::test]
+    async fn distinguish_empty_provider_error_and_broken_response() {
+        async fn result(body: Value) -> super::super::Result<Vec<SearchHit>> {
+            search(SOURCE, "en example", 1, async |url| {
+                Ok(FetchedBody {
+                    final_url: url,
+                    status: 200,
+                    content_type: "application/json".into(),
+                    bytes: serde_json::to_vec(&body).unwrap(),
+                })
+            })
+            .await
+        }
+        let error = result(json!({"error":{"code":"ignored sentinel"}}))
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("sentinel"));
+        assert!(matches!(error, super::super::LssError::Upstream { .. }));
+        assert!(matches!(
+            result(json!({})).await,
+            Err(super::super::LssError::Parse { .. })
+        ));
+        assert!(result(answer(vec![])).await.unwrap().is_empty());
     }
 
     #[test]
