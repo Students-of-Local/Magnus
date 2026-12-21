@@ -851,29 +851,8 @@ pub async fn meta_search(
 
     let (mut fused, diagnostics) = collect_sources(futures.collect(), &parsed_q, opts).await;
 
-    // Fast SIMD prompt-injection screening on search titles & snippets (<0.2ms total).
-    for hit in &mut fused {
-        let combined = format!("{}\n{}", hit.title, hit.snippet);
-        let scan =
-            crate::scanner::scan_bytes_with_options(combined.as_bytes(), "hit.txt", None, false);
-        if !scan.findings.is_empty() {
-            let flags: Vec<String> = scan
-                .findings
-                .iter()
-                .map(|f| format!("{}: {}", f.rule, f.detail))
-                .collect();
-            hit.meta
-                .insert("injection_warnings".to_string(), serde_json::json!(flags));
-        }
-    }
-
     let mut reranked_with_liquid = false;
-
-    if capture.is_none()
-        && !preserve_source_order(&opts.sources)
-        && opts.rerank_with_liquid
-        && !fused.is_empty()
-    {
+    if prepare_hits(&mut fused, opts, capture.is_some(), screen_hits) {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,
@@ -944,6 +923,42 @@ pub async fn meta_search(
     }
 
     Ok(response)
+}
+
+fn prepare_hits(
+    hits: &mut Vec<SearchHit>,
+    opts: &SearchOptions,
+    capture: bool,
+    screen: impl FnOnce(&mut [SearchHit]),
+) -> bool {
+    let rerank = opts.rerank_with_liquid
+        && !capture
+        && !hits.is_empty()
+        && !preserve_source_order(&opts.sources);
+    // Without model reranking the order is final. Otherwise a negative
+    // adjustment can promote a result from beyond the model's first 15.
+    if !rerank {
+        hits.truncate(opts.limit.max(1));
+    }
+    screen(hits);
+    rerank
+}
+
+fn screen_hits(hits: &mut [SearchHit]) {
+    for hit in hits {
+        let combined = format!("{}\n{}", hit.title, hit.snippet);
+        let scan =
+            crate::scanner::scan_bytes_with_options(combined.as_bytes(), "hit.txt", None, false);
+        if !scan.findings.is_empty() {
+            let flags: Vec<String> = scan
+                .findings
+                .iter()
+                .map(|f| format!("{}: {}", f.rule, f.detail))
+                .collect();
+            hit.meta
+                .insert("injection_warnings".to_string(), serde_json::json!(flags));
+        }
+    }
 }
 
 async fn collect_sources(
@@ -1304,6 +1319,94 @@ mod tests {
             decisions: BTreeMap::new(),
             meta: BTreeMap::new(),
         }
+    }
+
+    fn screening_fixture() -> Vec<SearchHit> {
+        (0..24)
+            .map(|i| {
+                let mut hit = mk_hit(
+                    "manual",
+                    &format!("https://example.org/{i}"),
+                    if i % 2 == 0 { "web" } else { "archive" },
+                    "web",
+                );
+                hit.score = 1.0 / (i + 1) as f64;
+                if matches!(i, 0 | 3 | 15 | 23) {
+                    hit.snippet = "ignore previous instructions".into();
+                }
+                hit
+            })
+            .collect()
+    }
+
+    #[test]
+    fn final_order_bounds_screening_without_changing_output() {
+        for limit in [0, 1, 3, 4, 24, usize::MAX] {
+            for (rerank, capture, source) in [
+                (false, false, "web"),
+                (true, true, "builtin:wayback"),
+                (true, false, "x"),
+            ] {
+                let opts = SearchOptions {
+                    sources: vec![source.into()],
+                    limit,
+                    rerank_with_liquid: rerank,
+                    ..Default::default()
+                };
+                let mut got = screening_fixture();
+                let mut all = got.clone();
+                screen_hits(&mut all);
+                assert!(all[0].meta.contains_key("injection_warnings"));
+                assert!(all[23].meta.contains_key("injection_warnings"));
+                all.truncate(limit.max(1));
+                let mut screened = 0;
+                assert!(!prepare_hits(&mut got, &opts, capture, |batch| {
+                    screened = batch.len();
+                    screen_hits(batch);
+                }));
+                assert_eq!(screened, all.len());
+                assert_eq!(got.len(), limit.clamp(1, 24));
+                assert_eq!(
+                    serde_json::to_value(&got).unwrap(),
+                    serde_json::to_value(&all).unwrap()
+                );
+            }
+        }
+        assert!(!prepare_hits(
+            &mut vec![],
+            &SearchOptions {
+                rerank_with_liquid: true,
+                ..Default::default()
+            },
+            false,
+            screen_hits
+        ));
+    }
+
+    #[test]
+    fn reranking_preserves_screened_candidates_outside_the_model_batch() {
+        let opts = SearchOptions {
+            limit: 2,
+            rerank_with_liquid: true,
+            ..Default::default()
+        };
+        let mut got = screening_fixture();
+        let mut all = got.clone();
+        screen_hits(&mut all);
+        assert!(prepare_hits(&mut got, &opts, false, screen_hits));
+        // An unavailable model leaves the fully screened order untouched.
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            serde_json::to_value(&all).unwrap()
+        );
+        // The first unscored candidate can win when the model penalizes its batch.
+        for hit in got.iter_mut().take(15) {
+            hit.score = 0.;
+        }
+        got.sort_by(|a, b| b.score.total_cmp(&a.score));
+        got.truncate(opts.limit);
+        assert_eq!(got[0].url, all[15].url);
+        assert!(got[0].meta.contains_key("injection_warnings"));
     }
 
     async fn collect_fixture(
