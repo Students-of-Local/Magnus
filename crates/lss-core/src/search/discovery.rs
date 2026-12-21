@@ -210,8 +210,13 @@ fn article(row: &Value, query: &str, today: NaiveDate) -> Option<Option<SearchHi
         "publication_types".into(),
         json!(clean(&types.join(", "), 240)),
     );
-    if let Some(doi) = row["doi"].as_str() {
-        h.meta.insert("doi".into(), json!(clean(doi, 200)));
+    if let Some(doi) = row["doi"].as_str()
+        && doi.starts_with("10.")
+        && doi.contains('/')
+        && !doi.contains(char::is_whitespace)
+        && clean(doi, 200) == doi
+    {
+        h.meta.insert("doi".into(), json!(doi));
     }
     Some(Some(h))
 }
@@ -255,7 +260,11 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
     }
     let channel = rss.children().find(|n| n.has_tag_name("channel"))?;
     let mut hits = Vec::new();
-    let phrase = query.to_lowercase();
+    let phrase = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     let mut items = channel
         .children()
         .filter(|n| n.has_tag_name("item"))
@@ -269,9 +278,15 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
         let title = read("title")?;
         let desc = read("description").unwrap_or("");
         if !(now - Duration::days(7)..=now).contains(&date)
-            || ![title, desc]
-                .iter()
-                .any(|s| s.to_lowercase().contains(&phrase))
+            || ![title, desc].iter().any(|s| {
+                super::contains_term(
+                    &s.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase(),
+                    &phrase,
+                )
+            })
         {
             continue;
         }
@@ -353,6 +368,21 @@ mod tests {
             example["commentCorrectionList"] = json!({"commentCorrection": invalid});
             assert!(article(&example, "pain", now().date_naive()).is_none());
         }
+        let mut flagged = row("2026-02-01", "Trial");
+        flagged["doi"] = json!(format!("10.1234/{}", "x".repeat(210)));
+        assert!(
+            !article(&flagged, "topic x", now().date_naive())
+                .unwrap()
+                .unwrap()
+                .meta
+                .contains_key("doi")
+        );
+        flagged["isRetracted"] = json!("Y");
+        assert!(
+            article(&flagged, "topic x", now().date_naive())
+                .unwrap()
+                .is_none()
+        );
         let mut linked = row("2026-02-01", "Trial");
         linked["commentCorrectionList"] = json!({"commentCorrection":[{"type":"Retraction in"}]});
         let data = json!({"hitCount":6,"resultList":{"result":[row("2026-01-02","Review"),
@@ -385,6 +415,21 @@ mod tests {
         let items = [0, 1, -604800, -604801].map(story).join("");
         let feed = format!("<rss><channel>{items}</channel></rss>");
         let hits = news(&feed, "space", now()).unwrap();
+        assert!(
+            news(
+                &feed.replace("Space", "UN awards science prize"),
+                "war",
+                now()
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            news(&feed.replace("Space", "War, peace"), "war", now())
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].meta["publisher"], "UN News");
         assert_eq!(hits[0].title, "Space & time");
