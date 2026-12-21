@@ -39,6 +39,13 @@ fn github_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+fn slash_idiom(id: &str) -> bool {
+    const IDIOMS: &str = "before/after on/off true/false yes/no up/down import/export request/response push/pull build/test dev/prod http/https ui/ux ci/cd i/o tcp/ip client/server and/or train/test input/output read/write";
+    IDIOMS
+        .split_ascii_whitespace()
+        .any(|term| id.eq_ignore_ascii_case(term))
+}
+
 // A plain two-word topic is not an owner/name pair. Accept explicit attribution,
 // a GitHub handle, or a mixed-case owner with an internal capital (BurntSushi).
 fn repository_request(words: &[&str]) -> Option<String> {
@@ -65,21 +72,37 @@ fn repository_request(words: &[&str]) -> Option<String> {
         [prep, rest @ ..] if prep.eq_ignore_ascii_case("for") => rest,
         _ => rest,
     };
+    // Keep the explicit @ spelling available for accounts named like topics.
+    let keyword = |word: &str, terms: &str| {
+        terms
+            .split_ascii_whitespace()
+            .any(|t| word.eq_ignore_ascii_case(t))
+    };
+    const OPERATIONS: &str =
+        "sort filter group order rank search find list browse sorted grouped ranked filtered";
+    const TOPICS: &str = "example examples sample samples guide guides docs tutorial tutorials migration projects repositories alternatives libraries tools template templates integration support issues stars language";
+    const HOSTS_AND_LANGUAGES: &str = "github gitlab bitbucket codeberg sourceforge huggingface javascript typescript powershell html css python webassembly";
     let id = match rest {
         [id] => id.to_string(),
-        [name, by, owner] if by.eq_ignore_ascii_case("by") => {
+        [name, by, owner]
+            if by.eq_ignore_ascii_case("by")
+                && !keyword(name, OPERATIONS)
+                && !keyword(owner, TOPICS) =>
+        {
             format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
         }
         [owner, name]
             if owner.starts_with('@')
                 || (owner.bytes().any(|b| b.is_ascii_lowercase())
-                    && owner.bytes().skip(1).any(|b| b.is_ascii_uppercase())) =>
+                    && owner.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                    && !keyword(owner, HOSTS_AND_LANGUAGES)
+                    && !keyword(name, TOPICS)) =>
         {
             format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
         }
         _ => return None,
     };
-    github_id(&id).then_some(id)
+    (github_id(&id) && !slash_idiom(&id)).then_some(id)
 }
 
 pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
@@ -144,19 +167,7 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     }
     let repository = github.then(|| repository_request(&words)).flatten();
     if let [id] = ids.as_slice() {
-        if [
-            "ci/cd",
-            "i/o",
-            "tcp/ip",
-            "client/server",
-            "and/or",
-            "train/test",
-            "input/output",
-            "read/write",
-        ]
-        .iter()
-        .any(|w| id.eq_ignore_ascii_case(w))
-        {
+        if slash_idiom(id) {
             return None;
         }
         let adjacent = |hints: &[&str]| {
@@ -317,6 +328,13 @@ mod tests {
             assert_eq!(plan(q).unwrap().query, "tokio-rs/tokio");
         }
         for q in [
+            "GitHub repo for JavaScript examples",
+            "GitHub repo for GitLab migration",
+            "GitHub repo for before/after",
+            "GitHub project for on/off",
+            "GitHub repo for CD by CI",
+            "GitHub repo for sort by stars",
+            "GitHub project for filter by language",
             "GitHub repository for machine learning",
             "GitHub repo for Rust examples",
             "GitHub repo for CI/CD",
