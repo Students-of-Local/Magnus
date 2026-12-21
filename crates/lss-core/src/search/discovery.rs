@@ -1,6 +1,7 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 mod hub;
 mod sites;
+mod symbols;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
 use crate::security::sanitize_external_text as clean;
@@ -20,6 +21,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
         matches!(source.as_str(), RECENT | NEWS | PLACES)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
+            || source.starts_with(symbols::SOURCE)
     })
 }
 
@@ -28,6 +30,16 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if source.starts_with(symbols::SOURCE)
+        && (source != symbols::SOURCE || symbols::project(query).is_none())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message:
+                "Use builtin:docs with Python, NumPy, SciPy or pandas followed by an API name."
+                    .into(),
+        });
+    }
     if raw.len() != 1
         || source
             .strip_prefix(hub::PREFIX)
@@ -85,14 +97,25 @@ pub(super) async fn search(
     fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
 ) -> Result<Vec<SearchHit>> {
     let now = Utc::now();
-    let url = request(source, query, limit, now.date_naive());
+
     let invalid = || LssError::Upstream {
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
+    let url = if source == symbols::SOURCE {
+        format!(
+            "{}objects.inv",
+            symbols::project(query).ok_or_else(invalid)?.1
+        )
+    } else {
+        request(source, query, limit, now.date_naive())
+    };
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
+    }
+    if source == symbols::SOURCE {
+        return symbols::parse(query, &body.bytes, limit).ok_or_else(invalid);
     }
     let mut hits = parse(source, query, now, &body.bytes).ok_or_else(invalid)?;
     hits.truncate(limit);
