@@ -678,6 +678,8 @@ enum ArchiveAction {
 
 #[derive(Subcommand)]
 enum ProxyAction {
+    /// Offline route counts and provider capabilities, without endpoint addresses
+    Routes,
     List,
     Refresh {
         #[arg(long, default_value_t = 120)]
@@ -828,7 +830,14 @@ async fn run(cli: Cli) -> Result<()> {
     let global_private = cli.private_mode || cfg.network.private_mode;
     let global_tor = cli.use_tor;
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
-    let _ = proxies.load_cache().await;
+    if !matches!(
+        cli.command,
+        Commands::Proxy {
+            action: ProxyAction::Routes
+        }
+    ) {
+        let _ = proxies.load_cache().await;
+    }
 
     match cli.command {
         Commands::Search {
@@ -1826,6 +1835,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Proxy { action } => match action {
+            ProxyAction::Routes => {
+                println!("{}", ProxyPool::routes(cfg.proxy, cfg.network).await);
+            }
             ProxyAction::List => {
                 let list = proxies.list().await;
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());

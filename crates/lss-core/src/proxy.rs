@@ -99,10 +99,42 @@ pub struct ProxyRefreshReport {
     pub proxies: Vec<ProxySummary>,
 }
 
+// Keep eligibility and rows under one lock. Rebuild only when membership
+// changes, never on the per-request read path.
+struct Entries {
+    rows: Vec<ProxyEntry>,
+    usable: Vec<usize>,
+}
+
+fn eligible(entry: &ProxyEntry) -> bool {
+    matches!(entry.state, ProxyState::Healthy | ProxyState::Degraded)
+}
+
+impl Entries {
+    fn new(rows: Vec<ProxyEntry>) -> Self {
+        let mut entries = Self {
+            rows,
+            usable: Vec::new(),
+        };
+        entries.reindex();
+        entries
+    }
+
+    fn reindex(&mut self) {
+        self.usable.clear();
+        self.usable.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| eligible(row).then_some(i)),
+        );
+    }
+}
+
 /// Thread-safe proxy pool supporting round-robin and sticky-key selection.
 #[derive(Clone)]
 pub struct ProxyPool {
-    entries: Arc<RwLock<Vec<ProxyEntry>>>,
+    entries: Arc<RwLock<Entries>>,
     cursor: Arc<AtomicUsize>,
     cfg: ProxyConfig,
     net: NetworkConfig,
@@ -122,7 +154,7 @@ impl ProxyPool {
             }
         }
         Self {
-            entries: Arc::new(RwLock::new(entries)),
+            entries: Arc::new(RwLock::new(Entries::new(entries))),
             cursor: Arc::new(AtomicUsize::new(0)),
             cfg,
             net,
@@ -154,14 +186,15 @@ impl ProxyPool {
         })?;
 
         let mut guard = self.entries.write().await;
-        let mut seen: HashSet<String> = guard.iter().map(|p| p.url.clone()).collect();
+        let mut seen: HashSet<String> = guard.rows.iter().map(|p| p.url.clone()).collect();
         let mut added = 0usize;
         for entry in cached {
             if entry.state != ProxyState::Quarantined && seen.insert(entry.url.clone()) {
-                guard.push(entry);
+                guard.rows.push(entry);
                 added += 1;
             }
         }
+        guard.reindex();
         Ok(added)
     }
 
@@ -176,7 +209,7 @@ impl ProxyPool {
                 })?;
         }
         let guard = self.entries.read().await;
-        let json = serde_json::to_string_pretty(&*guard).map_err(|e| LssError::Parse {
+        let json = serde_json::to_string_pretty(&guard.rows).map_err(|e| LssError::Parse {
             source_name: "proxy_cache".to_string(),
             message: e.to_string(),
         })?;
@@ -274,7 +307,7 @@ impl ProxyPool {
 
         {
             let mut guard = self.entries.write().await;
-            *guard = healthy_entries.clone();
+            *guard = Entries::new(healthy_entries.clone());
         }
         let _ = self.save_cache().await;
 
@@ -294,10 +327,7 @@ impl ProxyPool {
     /// Pick next healthy proxy (round-robin), or sticky proxy for a given key (e.g. X account label).
     pub async fn pick(&self, sticky_key: Option<&str>) -> Option<String> {
         let guard = self.entries.read().await;
-        let usable: Vec<&ProxyEntry> = guard
-            .iter()
-            .filter(|e| matches!(e.state, ProxyState::Healthy | ProxyState::Degraded))
-            .collect();
+        let usable = &guard.usable;
         if usable.is_empty() {
             return None;
         }
@@ -308,19 +338,64 @@ impl ProxyPool {
         } else {
             self.cursor.fetch_add(1, Ordering::Relaxed) % usable.len()
         };
-        Some(usable[idx].url.clone())
+        Some(guard.rows[usable[idx]].url.clone())
     }
 
     pub async fn report(&self, proxy_url: &str, ok: bool, latency_ms: Option<u64>) {
         let mut guard = self.entries.write().await;
-        if let Some(entry) = guard.iter_mut().find(|e| e.url == proxy_url) {
+        if let Some(entry) = guard.rows.iter_mut().find(|e| e.url == proxy_url) {
+            let was = eligible(entry);
             entry.record_outcome(ok, latency_ms);
+            if was != eligible(entry) {
+                guard.reindex();
+            }
         }
+    }
+
+    /// Offline counts for a fresh pool. Never expose provider-controlled labels
+    /// or endpoint strings, even on a malformed cache.
+    pub async fn routes(cfg: ProxyConfig, net: NetworkConfig) -> serde_json::Value {
+        let private = net.private_mode;
+        let pool = Self::new(cfg, net);
+        let configured = pool.entries.read().await.rows.len();
+        let status = match pool.cache_file().try_exists() {
+            Ok(false) => "missing",
+            Ok(true) if pool.load_cache().await.is_ok() => "loaded",
+            _ => "unavailable",
+        };
+        let entries = pool.entries.read().await;
+        let mut timings: Vec<_> = entries
+            .usable
+            .iter()
+            .filter_map(|&i| entries.rows[i].latency_ms.filter(|&v| v > 0))
+            .collect();
+        timings.sort_unstable();
+        let n = timings.len();
+        let median = (n > 0).then(|| (timings[(n - 1) / 2] as f64 + timings[n / 2] as f64) / 2.);
+        let degraded = entries
+            .rows
+            .iter()
+            .filter(|e| e.state == ProxyState::Degraded)
+            .count();
+        serde_json::json!({
+            "offline":true, "private_requested":private, "cache":status,
+            "configured":configured, "cached_eligible":entries.usable.len()-configured,
+            "healthy":entries.usable.len()-degraded, "degraded":degraded,
+            "historical_latency_ms":{"samples":n,"min":timings.first(),"median":median},
+            "verified_now":false, "system_vpn_or_tunnel":"unknown", "tor":"unprobed",
+            "web":{"proxy":"optional","private":"required_route_or_error","proxy_only_may_fall_back_direct":true},
+            "x_keyword":{"access":"official_authorization_required","private":"required_route_or_error"},
+            "youtube_metadata":{"direct_only":true,"proxy_or_private":"unsupported"}
+        })
     }
 
     pub async fn list(&self) -> Vec<ProxySummary> {
         let guard = self.entries.read().await;
-        guard.iter().map(ProxyEntry::redacted_summary).collect()
+        guard
+            .rows
+            .iter()
+            .map(ProxyEntry::redacted_summary)
+            .collect()
     }
 }
 
@@ -364,6 +439,100 @@ pub fn parse_proxy_list(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inventory_counts_by_origin_without_returning_cache_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("private-path");
+        let mut cfg = ProxyConfig {
+            cache_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let blank = ProxyPool::routes(cfg.clone(), NetworkConfig::default()).await;
+        assert_eq!(blank["cache"], "missing");
+        assert!(blank["historical_latency_ms"]["median"].is_null());
+        cfg.static_proxies = vec![
+            "private-host:8001".into(),
+            "private-host:8001".into(),
+            "invalid".into(),
+        ];
+        std::fs::write(&path, b"private-fragment").unwrap();
+        let bad = ProxyPool::routes(cfg.clone(), NetworkConfig::default()).await;
+        assert_eq!(bad["cache"], "unavailable");
+        assert!(!bad.to_string().contains("private-"));
+        let mut rows = Vec::new();
+        for (i, (state, latency)) in [
+            (ProxyState::Healthy, Some(7)),
+            (ProxyState::Degraded, Some(10)),
+            (ProxyState::Unverified, Some(9)),
+            (ProxyState::Quarantined, Some(50)),
+            (ProxyState::Healthy, Some(0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = ProxyEntry::new(format!("http://private-{i}:8001"), "static");
+            e.state = state;
+            e.latency_ms = latency;
+            rows.push(e);
+        }
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let r = ProxyPool::routes(cfg, NetworkConfig::default()).await;
+        assert_eq!(r["configured"], 1);
+        assert_eq!(r["cached_eligible"], 3);
+        assert_eq!(r["degraded"], 1);
+        assert_eq!(r["healthy"], 3);
+        assert_eq!(
+            r["historical_latency_ms"],
+            serde_json::json!({"samples":2,"min":7,"median":8.5})
+        );
+        assert_eq!(r["web"]["proxy_only_may_fall_back_direct"], true);
+        assert_eq!(r["web"]["private"], "required_route_or_error");
+        assert_eq!(r["youtube_metadata"]["direct_only"], true);
+        assert_eq!(r["x_keyword"]["access"], "official_authorization_required");
+        assert!(r.to_string().len() < 1024 && !r.to_string().contains("private-"));
+    }
+
+    #[tokio::test]
+    async fn indexed_choices_match_filtered_order_after_state_changes() {
+        let cfg = ProxyConfig {
+            static_proxies: (1..=10).map(|n| format!("http://route-{n}:8001")).collect(),
+            ..Default::default()
+        };
+        let pool = ProxyPool::new(cfg, NetworkConfig::default());
+        let mut cursor = 0;
+        for ok in [false, false, true] {
+            for i in 1..=10 {
+                pool.report(&format!("http://route-{i}:8001"), ok, None)
+                    .await;
+                let choices: Vec<_> = pool
+                    .entries
+                    .read()
+                    .await
+                    .rows
+                    .iter()
+                    .filter(|e| eligible(e))
+                    .map(|e| e.url.clone())
+                    .collect();
+                for key in [None, Some("first"), Some("second"), None] {
+                    let expected = if choices.is_empty() {
+                        None
+                    } else {
+                        let index = if let Some(k) = key {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            k.hash(&mut h);
+                            h.finish() as usize
+                        } else {
+                            cursor += 1;
+                            cursor - 1
+                        };
+                        Some(choices[index % choices.len()].clone())
+                    };
+                    assert_eq!(pool.pick(key).await, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn proxy_state_machine_transitions() {
