@@ -28,16 +28,22 @@ pub(super) fn endpoint(spec: &CustomSourceSpec) -> Result<Url> {
     Ok(url)
 }
 
+fn field(node: Node<'_, '_>, name: &str) -> bool {
+    let ns = if name == "creator" {
+        Some("http://purl.org/dc/elements/1.1/")
+    } else {
+        node.parent_element().and_then(|n| n.tag_name().namespace())
+    };
+    node.is_element() && node.tag_name().name() == name && node.tag_name().namespace() == ns
+}
+
 fn content(node: Node<'_, '_>, name: &str) -> Option<String> {
-    let child = node
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == name)?;
+    let child = node.children().find(|n| field(*n, name))?;
     let raw = child
         .descendants()
         .filter(Node::is_text)
         .filter_map(|n| n.text())
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect::<String>();
     let text = strip_simple_html_tags(&raw)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -47,7 +53,7 @@ fn content(node: Node<'_, '_>, name: &str) -> Option<String> {
 
 fn article_link(item: Node<'_, '_>, atom: bool, base: &Url) -> Option<String> {
     item.children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "link")
+        .filter(|n| field(*n, "link"))
         .find_map(|link| {
             let raw = if atom {
                 if link.attribute("rel").unwrap_or("alternate") != "alternate" {
@@ -61,8 +67,17 @@ fn article_link(item: Node<'_, '_>, atom: bool, base: &Url) -> Option<String> {
             if raw.is_empty() || raw.contains(char::is_control) || raw.contains('\\') {
                 return None;
             }
-            let url = base.join(raw).ok()?;
-            (url.origin() == base.origin()
+            let mut context = base.clone();
+            for part in link.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                if let Some(value) =
+                    part.attribute(("http://www.w3.org/XML/1998/namespace", "base"))
+                {
+                    context = context.join(value).ok()?;
+                }
+            }
+            let url = context.join(raw).ok()?;
+            (url.scheme() == "https"
+                && url.origin() == base.origin()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.as_str().len() <= 2048
@@ -87,8 +102,8 @@ pub(super) fn parse(
     let atom = root.has_tag_name(("http://www.w3.org/2005/Atom", "feed"));
     let (parent, tag) = if atom {
         (root, "entry")
-    } else if root.has_tag_name("rss") {
-        (root.children().find(|n| n.has_tag_name("channel"))?, "item")
+    } else if root.has_tag_name("rss") && root.tag_name().namespace().is_none() {
+        (root.children().find(|n| field(*n, "channel"))?, "item")
     } else {
         return None;
     };
@@ -100,24 +115,32 @@ pub(super) fn parse(
     if terms.is_empty() || terms.len() > 32 {
         return None;
     }
+    if limit == 0 {
+        return Some(vec![]);
+    }
+    let author_name = |node: Node<'_, '_>| {
+        node.children()
+            .find(|n| field(*n, "author"))
+            .and_then(|n| content(n, "name"))
+    };
+    let feed_author = atom.then(|| author_name(root)).flatten();
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for item in parent
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == tag)
-    {
-        let Some(title) = content(item, "title") else {
-            continue;
-        };
+    for item in parent.children().filter(|n| field(*n, tag)) {
         let Some(url) = article_link(item, atom, base) else {
             continue;
         };
         let summary = if atom {
-            content(item, "summary").or_else(|| content(item, "content"))
+            content(item, "summary")
         } else {
             content(item, "description")
         }
         .unwrap_or_default();
+        let title = match content(item, "title") {
+            Some(title) => title,
+            None if !atom && !summary.is_empty() => sanitize_external_text(&summary, 120),
+            None => continue,
+        };
         let hay = format!("{title} {summary}").to_lowercase();
         if !terms.iter().all(|t| contains_term(&hay, t)) || !seen.insert(url.clone()) {
             continue;
@@ -128,9 +151,7 @@ pub(super) fn parse(
             content(item, "pubDate")
         };
         let author = if atom {
-            item.children()
-                .find(|n| n.tag_name().name() == "author")
-                .and_then(|n| content(n, "name"))
+            author_name(item).or_else(|| feed_author.clone())
         } else {
             content(item, "creator").or_else(|| content(item, "author"))
         };
@@ -204,6 +225,7 @@ mod tests {
         for bad in [
             "//foreign.example/story",
             "javascript:alert(1)",
+            "blob:https://example.org/id",
             "https://user@example.org/bad",
             "http://example.org/story",
         ] {
@@ -215,6 +237,35 @@ mod tests {
         }
         assert!(parse(&s, &url, "<rss><channel>", "pain", 1).is_none());
         assert!(parse(&s, &url, "<html/>", "pain", 1).is_none());
+    }
+
+    #[test]
+    fn article_text_namespace_and_base() {
+        let s = spec();
+        let url = endpoint(&s).unwrap();
+        let rss = r#"<rss xmlns:media="urn:media"><channel><item><media:title>wrong</media:title><description>Rare lunar report</description><link>/news</link></item></channel></rss>"#;
+        assert_eq!(
+            parse(&s, &url, rss, "lunar", 1).unwrap()[0].title,
+            "Rare lunar report"
+        );
+        assert!(parse(&s, &url, rss, "wrong", 1).unwrap().is_empty());
+        assert!(parse(&s, &url, rss, "lunar", 0).unwrap().is_empty());
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.org/news/"><author><name>Desk</name></author><entry xml:base="today/"><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">Micro<em>soft</em> update</div></title><content>lunar</content><link href="story"/></entry></feed>"#;
+        let hits = parse(&s, &url, atom, "Microsoft", 1).unwrap();
+        assert_eq!(hits[0].url, "https://example.org/news/today/story");
+        assert_eq!(hits[0].author.as_deref(), Some("Desk"));
+        assert!(parse(&s, &url, atom, "lunar", 1).unwrap().is_empty());
+        assert!(
+            parse(
+                &s,
+                &url,
+                &atom.replace("today/", "https://other.org/"),
+                "Microsoft",
+                1
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
