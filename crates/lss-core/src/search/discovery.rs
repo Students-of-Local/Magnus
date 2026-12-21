@@ -141,6 +141,17 @@ fn article(row: &Value, query: &str, today: NaiveDate) -> Option<Option<SearchHi
         .iter()
         .map(Value::as_str)
         .collect::<Option<Vec<_>>>()?;
+    if let Some(list) = row.get("commentCorrectionList") {
+        for link in list.get("commentCorrection")?.as_array()? {
+            let kind = link.get("type")?.as_str()?.trim();
+            if kind.is_empty() {
+                return None;
+            }
+            if kind.to_lowercase().contains("retract") {
+                return Some(None);
+            }
+        }
+    }
     if !(today - Duration::days(29)..=today).contains(&date)
         || !types
             .iter()
@@ -148,15 +159,6 @@ fn article(row: &Value, query: &str, today: NaiveDate) -> Option<Option<SearchHi
         || types
             .iter()
             .any(|t| t.to_ascii_lowercase().contains("retract"))
-        || row["commentCorrectionList"]["commentCorrection"]
-            .as_array()
-            .is_some_and(|links| {
-                links.iter().any(|link| {
-                    link["type"]
-                        .as_str()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("retract"))
-                })
-            })
         || row
             .get("isRetracted")
             .is_some_and(|v| v != "N" && v != false)
@@ -173,14 +175,17 @@ fn article(row: &Value, query: &str, today: NaiveDate) -> Option<Option<SearchHi
     }
     let title = row["title"].as_str()?;
     let abstract_text = row["abstractText"].as_str().unwrap_or("");
-    let phrase = query.to_lowercase();
-    if ![title, abstract_text].iter().any(|s| {
+    let normalize = |s: &str| {
         s.split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()
-            .contains(&phrase)
-    }) {
+    };
+    let phrase = normalize(query);
+    if ![title, abstract_text]
+        .iter()
+        .any(|s| super::contains_term(&normalize(s), &phrase))
+    {
         return Some(None);
     }
     let journal = clean(row["journalInfo"]["journal"]["title"].as_str()?, 220);
@@ -322,6 +327,32 @@ mod tests {
             "firstPublicationDate":date,"firstIndexDate":"2026-01-31","title":"New evidence","abstractText":"Topic  X",
             "journalInfo":{"journal":{"title":"Journal"}},"pubTypeList":{"pubType":["Journal Article",kind]}})
         };
+        let mut example = row("2026-02-01", "Trial");
+        example["title"] = json!("Health outcomes in Spain");
+        assert!(
+            article(&example, "pain", now().date_naive())
+                .unwrap()
+                .is_none()
+        );
+        example["title"] = json!("Symptoms (pain), effects of PD-1");
+        for term in ["pain", "PD-1", " Topic    X "] {
+            assert!(
+                article(&example, term, now().date_naive())
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"type":"Retraction in"}),
+            json!([{}]),
+            json!([{"type":4}]),
+            json!([{"type":" "}]),
+        ] {
+            example["commentCorrectionList"] = json!({"commentCorrection": invalid});
+            assert!(article(&example, "pain", now().date_naive()).is_none());
+        }
         let mut linked = row("2026-02-01", "Trial");
         linked["commentCorrectionList"] = json!({"commentCorrection":[{"type":"Retraction in"}]});
         let data = json!({"hitCount":6,"resultList":{"result":[row("2026-01-02","Review"),
