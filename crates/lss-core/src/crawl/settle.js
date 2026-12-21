@@ -4,12 +4,16 @@
   const deadline = performance.now() + 2500;
   let previous, repeats = 0;
   for (let i = 0; i <= 25; i++) {
-    const root = document.querySelector("article") || document.querySelector("main, [role=main]") ||
-      document.querySelector("#__next, #__nuxt, #root, #app, app-root") || document.body;
+    const visible = node => !node.closest('[hidden],[aria-hidden="true" i]') &&
+      (!node.checkVisibility || node.checkVisibility({opacityProperty: true, visibilityProperty: true}));
+    const first = (selector, parent = document) => Array.from(parent.querySelectorAll(selector)).find(visible);
+    const main = first("main, [role=main]");
+    const root = (main && first("article", main)) || main || first("article") ||
+      first("#__next, #__nuxt, #root, #app, app-root") || document.body;
     const text = (root?.innerText || "").trim();
-    const pending = !text || (text.length <= 256 && /enable javascript/i.test(text)) ||
+    const pending = !text || (text.length <= 256 && /^(?:(?:please |you (?:need to |must ))?enable javascript|this site requires javascript)(?:[ .!]|$)/i.test(text)) ||
       /^(loading(?: article| content| page| data)?|please wait|initializing|chargement|cargando|読み込み中|加载中)[\s.!…]*$/i.test(text) ||
-      root.closest('[aria-busy="true" i]') || root.querySelector('[aria-busy="true" i]');
+      root.closest('[aria-busy="true" i]') || first('[aria-busy="true" i]', root);
     repeats = !pending && text === previous ? repeats + 1 : 0;
     if (repeats >= 2 || performance.now() >= deadline || i === 25) break;
     previous = pending ? undefined : text;

@@ -781,25 +781,29 @@ fn detect_challenge(title: &str, markdown: &str, raw_html: &str) -> Option<Strin
 }
 
 fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
+    static PRIMARY: OnceLock<Selector> = OnceLock::new();
+    static BUSY: OnceLock<Selector> = OnceLock::new();
     static ARTICLE: OnceLock<Selector> = OnceLock::new();
     static MAIN: OnceLock<Selector> = OnceLock::new();
     static ROOT: OnceLock<Selector> = OnceLock::new();
     static NOSCRIPT: OnceLock<Selector> = OnceLock::new();
-    let prompt = |s: &str| s.len() <= 256 && s.to_ascii_lowercase().contains("enable javascript");
-    let pending = |el: ElementRef<'_>| {
-        if el
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .chain([el])
-            .any(|a| {
-                a.value()
-                    .attr("aria-busy")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    let prompt = |s: &str| {
+        let text = s.trim().to_ascii_lowercase();
+        text.len() <= 256
+            && [
+                "enable javascript",
+                "please enable javascript",
+                "you need to enable javascript",
+                "you must enable javascript",
+                "this site requires javascript",
+            ]
+            .iter()
+            .any(|p| {
+                text.strip_prefix(p)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '.', '!']))
             })
-        {
-            return true;
-        }
-        let text = collect_inline_text(el);
+    };
+    let pending = |text: &str| {
         let label = text.trim_matches(|c: char| c.is_whitespace() || ".!…".contains(c));
         prompt(label)
             || matches!(
@@ -817,21 +821,46 @@ fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
                     | "加载中"
             )
     };
+    let visible = |el: &ElementRef<'_>| {
+        !el.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([*el])
+            .any(is_hidden_element)
+    };
+    let busy = |el: ElementRef<'_>| {
+        el.ancestors()
+            .filter_map(ElementRef::wrap)
+            .chain([el])
+            .any(|a| {
+                a.value()
+                    .attr("aria-busy")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            })
+            || el
+                .select(BUSY.get_or_init(|| Selector::parse("[aria-busy=true i]").unwrap()))
+                .any(|child| visible(&child))
+    };
     for selector in [
-        ARTICLE.get_or_init(|| Selector::parse("article").unwrap()),
+        PRIMARY.get_or_init(|| Selector::parse("main article, [role=main] article").unwrap()),
         MAIN.get_or_init(|| Selector::parse("main, [role=main]").unwrap()),
-        ROOT.get_or_init(|| Selector::parse("#__next, #__nuxt, #root, #app, app-root").unwrap()),
+        ARTICLE.get_or_init(|| Selector::parse("article").unwrap()),
     ] {
-        let mut nodes = doc
-            .select(selector)
-            .filter(|el| !is_hidden_element(*el))
-            .take(12)
-            .peekable();
-        if nodes.peek().is_some() {
-            return nodes.all(pending);
+        if let Some(el) = doc.select(selector).find(visible) {
+            return busy(el) || pending(&collect_inline_text(el));
         }
     }
-    prompt(markdown)
+    if let Some(mount) = doc
+        .select(
+            ROOT.get_or_init(|| {
+                Selector::parse("#__next, #__nuxt, #root, #app, app-root").unwrap()
+            }),
+        )
+        .find(visible)
+    {
+        let text = collect_inline_text(mount);
+        return busy(mount) || (pending(&text) && (!text.trim().is_empty() || pending(markdown)));
+    }
+    (!markdown.trim().is_empty() && pending(markdown))
         || (markdown.trim().is_empty()
             && doc
                 .select(NOSCRIPT.get_or_init(|| Selector::parse("noscript").unwrap()))
@@ -842,6 +871,28 @@ fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguish_delayed_primary_articles_from_stable_chrome() {
+        let shell = |s: &str| extract_html(s, "https://example.org", 300).js_heavy_detected;
+        for html in [
+            "<body>Loading...</body>",
+            "<body>Please wait</body>",
+            "<main>Welcome <div aria-busy=true>Record</div></main>",
+            "<article>Teaser</article><main><article>Loading…</article></main>",
+            "<div hidden><article>Hidden</article></div><main>Loading article</main>",
+        ] {
+            assert!(shell(html), "{html}");
+        }
+        for html in [
+            "<article>Do not enable JavaScript on an untrusted site.</article>",
+            "<main>Done <div hidden aria-busy=true></div></main>",
+            "<div id=root></div><p>Short useful paragraph</p>",
+            &format!("<div id=root></div><p>{}</p>", "Long paragraph ".repeat(50)),
+        ] {
+            assert!(!shell(html), "{html}");
+        }
+    }
 
     #[test]
     fn shell_detection_uses_parsed_roots_before_output_truncation() {

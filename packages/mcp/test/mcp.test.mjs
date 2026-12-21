@@ -561,15 +561,19 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
 test("renderer samples the article with a bounded clock", async () => {
   const { runInNewContext } = await import("node:vm");
   const source = readFileSync(new URL("../../../crates/lss-core/src/crawl/settle.js", import.meta.url), "utf8");
-  async function capture(content, busy = () => false) {
+  async function capture(content, busy = () => false, kind = "nested") {
     let now = 0;
     const article = { get innerText() { return content(now); },
-      closest: () => busy(now), querySelector: () => null };
+      closest: () => null, querySelectorAll: () => busy(now) ? [{closest: () => null}] : [] };
+    const heading = { innerText: "Permanent heading", closest: () => null,
+      querySelectorAll: s => s === "article" ? [article] : [] };
+    const hidden = { ...heading, checkVisibility: () => false };
     const document = {
-      body: { innerText: "Permanent navigation ".repeat(60) },
-      querySelector(s) {
-        if (s.includes("main")) return { ...article, innerText: "Permanent heading" };
-        return s === "article" ? article : null;
+      body: article,
+      querySelectorAll(s) {
+        if (kind === "body") return [];
+        if (s.includes("main")) return kind === "hidden" ? [hidden, article] : [heading];
+        return s === "article" ? [heading, article] : [];
       },
       documentElement: { get outerHTML() { return "<main>" + article.innerText + "</main>"; } }
     };
@@ -578,6 +582,14 @@ test("renderer samples the article with a bounded clock", async () => {
       setTimeout(resolve, ms) { now += ms; assert.ok(now <= 2500); resolve(); } });
     return { initial, html, now };
   }
+  for (const kind of ["body","hidden","nested"]) {
+    const saved = await capture(t => t < 900 ? "Loading..." : "Folio Seven", () => false, kind);
+    assert.equal(saved.now, 1100);
+    assert.match(saved.html, /Folio Seven/);
+  }
+  assert.equal((await capture(() => "Loading...", () => false, "body")).now, 2500);
+  assert.equal((await capture(() => "Heading", () => true)).now, 2500);
+  assert.equal((await capture(() => "Do not enable JavaScript on an untrusted site.")).now, 200);
   const late = await capture(t => t < 900 ? "Loading…" : "Folio Seven");
   assert.doesNotMatch(late.initial, /Folio Seven/);
   assert.match(late.html, /Folio Seven/);
