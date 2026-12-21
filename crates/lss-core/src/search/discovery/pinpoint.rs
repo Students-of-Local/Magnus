@@ -8,7 +8,7 @@ pub(in crate::search) struct Lookup {
     query: String,
 }
 
-fn repo_id(id: &str) -> bool {
+fn hub_id(id: &str) -> bool {
     id.split('/').count() == 2
         && id.split('/').all(|s| {
             !s.is_empty()
@@ -19,6 +19,24 @@ fn repo_id(id: &str) -> bool {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
+}
+
+fn github_id(id: &str) -> bool {
+    let Some((owner, name)) = id.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !matches!(name, "" | "." | "..")
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
@@ -43,7 +61,10 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         .into_iter()
         .filter(|p| contains(p))
         .collect();
-    let dotted: Vec<_> = words.iter().filter(|w| w.contains('.')).collect();
+    let dotted: Vec<_> = words
+        .iter()
+        .filter(|w| w.contains('.') && symbols::project(&format!("Python {w}")).is_some())
+        .collect();
     if let [symbol] = dotted.as_slice() {
         let prefix = symbol.split('.').next()?.to_ascii_lowercase();
         let inferred =
@@ -58,17 +79,38 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         }
     }
     let ids: Vec<_> = words.iter().filter(|s| s.contains('/')).collect();
-    if let [id] = ids.as_slice()
-        && repo_id(id)
-    {
-        if contains("github") {
+    let github = contains("github");
+    let hub = contains("huggingface")
+        || words
+            .windows(2)
+            .any(|p| p[0].eq_ignore_ascii_case("hugging") && p[1].eq_ignore_ascii_case("face"));
+    if github && hub {
+        return None;
+    }
+    if let [id] = ids.as_slice() {
+        let adjacent = words.windows(2).any(|p| {
+            p[1] == **id
+                && [
+                    "github",
+                    "repository",
+                    "repo",
+                    "python",
+                    "rust",
+                    "typescript",
+                ]
+                .iter()
+                .any(|w| p[0].eq_ignore_ascii_case(w))
+        });
+        if github
+            && github_id(id)
+            && (adjacent || words.len() == 2)
+            && !["ci/cd", "i/o", "tcp/ip", "client/server", "and/or"]
+                .iter()
+                .any(|w| id.eq_ignore_ascii_case(w))
+        {
             add(GITHUB, id.to_string());
         }
-        if contains("huggingface")
-            || words
-                .windows(2)
-                .any(|p| p[0].eq_ignore_ascii_case("hugging") && p[1].eq_ignore_ascii_case("face"))
-        {
+        if hub && hub_id(id) {
             let mut typed = false;
             for (kind, source) in [
                 ("dataset", "builtin:hf:datasets"),
@@ -193,6 +235,9 @@ mod tests {
                 "org/name",
             ),
             ("Hugging Face org/acme-4", "builtin:hf:models", "org/acme-4"),
+            ("GitHub github/.github", GITHUB, "github/.github"),
+            ("GitHub Python org/lib.py", GITHUB, "org/lib.py"),
+            ("Python 3.12 os.remove", symbols::SOURCE, "Python os.remove"),
             ("GitHub repo rust-lang/rust", GITHUB, "rust-lang/rust"),
             (
                 "World Bank official website",
@@ -209,6 +254,17 @@ mod tests {
             assert_eq!((lookup.source, lookup.query.as_str()), (source, term));
         }
         for q in [
+            "GitHub Actions CI/CD tutorial",
+            "GitHub CI/CD",
+            "GitHub and/or",
+            "GitHub Hugging Face org/name",
+            "Hugging Face GitHub org/name",
+            "HuggingFace org/name GitHub",
+            "github huggingface a/b",
+            "github a/.",
+            "github a/..",
+            "github .a/b",
+            "github a/a/b",
             "python things",
             "how to zip a file",
             "two scipy.foo scipy.bar",
@@ -234,6 +290,57 @@ mod tests {
             status: 200,
             content_type: "application/json".into(),
             bytes: serde_json::to_vec(&data).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_exact_listing_required() {
+        let site = serde_json::json!({"success":1,"entities":{"Q1":{"id":"Q1","type":"item","sitelinks":{"enwiki":{"site":"enwiki","title":"World Bank"}},
+            "claims":{"P856":[{"rank":"normal","mainsnak":{"snaktype":"value","datatype":"url","property":"P856","datavalue":{"type":"string","value":"https://www.worldbank.org/"}}}]}}}});
+        for (q, n) in [
+            ("World Bank official site", 1),
+            ("World Bank Group official site", 0),
+        ] {
+            let rows = plan(q)
+                .unwrap()
+                .search(async |url| Ok(body(url, site.clone())))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), n);
+        }
+        let repo = serde_json::json!({"id":"a/m","private":false,"tags":[]});
+        for n in 0..=2 {
+            let rows = plan("Hugging Face model a/m")
+                .unwrap()
+                .search(async |url| Ok(body(url, Value::Array(vec![repo.clone(); n]))))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), usize::from(n == 1));
+        }
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        for ambiguous in [false, true] {
+            let mut bytes=b"# Sphinx inventory version 2\n# Project: Python\n# Version: 3.15\n# The remainder of this file is compressed using zlib.\n".to_vec();
+            let mut z = ZlibEncoder::new(&mut bytes, Compression::fast());
+            writeln!(z, "os.remove py:function 1 library/os.html#$ -").unwrap();
+            if ambiguous {
+                writeln!(z, "os.remove py:function 1 library/other.html#$ -").unwrap();
+            }
+            z.finish().unwrap();
+            let rows = plan("Python os.remove")
+                .unwrap()
+                .search(async |url| {
+                    Ok(FetchedBody {
+                        bytes,
+                        ..body(url, Value::Null)
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), usize::from(!ambiguous));
+            if !ambiguous {
+                assert_eq!(rows[0].source, symbols::SOURCE);
+            }
         }
     }
 
