@@ -75,8 +75,10 @@ pub(super) fn request(q: &str) -> Option<String> {
             .then(|| record(&id));
     }
     // Numeric locants are part of names. Reserve temperature selectors for CAS lookups.
-    static NAME: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"^(?:[0-9]{1,2}(?:,[0-9]{1,2})*-)?[A-Za-z]").unwrap());
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\((?:[0-9]*[RSEZ],?)+\)-)?(?:[0-9]{1,2}(?:,[0-9]{1,2})*-)?[A-Za-z]")
+            .unwrap()
+    });
     if q.len() > 80
         || !NAME.is_match(q)
         || q.to_ascii_lowercase()
@@ -107,6 +109,41 @@ fn text(el: ElementRef<'_>) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn visible(el: ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .chain(std::iter::once(el))
+        .all(|e| {
+            ["hidden", "aria-hidden", "style", "inert"]
+                .iter()
+                .all(|a| e.attr(a).is_none())
+        })
+}
+
+fn identity(el: ElementRef<'_>) -> Option<()> {
+    if !visible(el) {
+        return None;
+    }
+    for e in el.select(&Selector::parse("*").unwrap()) {
+        match e.value().name() {
+            "img" if el.parent().and_then(ElementRef::wrap)?.value().name() == "ol" => continue,
+            "a" | "strong" | "br" | "sub" | "i" if visible(e) => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+pub(super) fn accepts(body: &super::FetchedBody, url: &str) -> bool {
+    body.status == 200
+        && body.final_url == url
+        && body
+            .content_type
+            .split(';')
+            .next()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/html"))
+}
+
 fn candidate(name: &str, cas: &str) -> Option<SearchHit> {
     let id = cas.replace('-', "");
     if registry(&id)? != cas || name.is_empty() || name.len() > 220 {
@@ -127,7 +164,8 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
     if body.len() > 1_000_000 {
         return None;
     }
-    let doc = Html::parse_document(std::str::from_utf8(body).ok()?);
+    let raw = std::str::from_utf8(body).ok()?;
+    let doc = Html::parse_document(raw);
     let sel = |s| Selector::parse(s).unwrap();
     let mut parts = query.split_whitespace();
     let first = parts.next()?;
@@ -144,6 +182,7 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
             return None;
         }
         for item in doc.select(&sel("ol > li")) {
+            identity(item)?;
             let link = item.select(&sel("a")).next()?;
             let label = text(item);
             let name = text(link);
@@ -171,18 +210,21 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
     if headings.next().is_some() {
         return None;
     }
+    identity(top)?;
     let name = text(top);
     let mut ids = Vec::new();
     let mut formula = None;
     for item in doc.select(&sel("h1#Top + ul > li")) {
         let value = text(item);
         if let Some(id) = value.strip_prefix("CAS Registry Number: ") {
+            identity(item)?;
             ids.push(id.to_owned());
         }
-        if let Some(f) = value.strip_prefix("Formula: ")
-            && formula.replace(f.to_owned()).is_some()
-        {
-            return None;
+        if let Some(f) = value.strip_prefix("Formula: ") {
+            identity(item)?;
+            if formula.replace(f.to_owned()).is_some() {
+                return None;
+            }
         }
     }
     let [cas] = ids.as_slice() else { return None };
@@ -198,6 +240,17 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
     if first != cas {
         return None;
     }
+    // The HTML parser repairs broken markup. Never accept an unterminated table.
+    let markup = raw.to_ascii_lowercase();
+    if markup.matches("<table").count() != markup.matches("</table>").count()
+        || doc
+            .select(&sel("h1"))
+            .skip_while(|h| *h != top)
+            .nth(1)
+            .is_some()
+    {
+        return None;
+    }
     let term = quantity(parts.next()?)?;
     let filters = parts.collect::<Vec<_>>();
     let selector = sel("table.data[aria-label='One dimensional data']");
@@ -205,7 +258,12 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
         t.prev_siblings()
             .filter_map(ElementRef::wrap)
             .find(|e| e.value().name() == "h2")
-            .is_some_and(|e| e.attr("id") == Some("Thermo-Phase") && text(e) == "Phase change data")
+            .is_some_and(|e| {
+                e.attr("id") == Some("Thermo-Phase")
+                    && text(e) == "Phase change data"
+                    && e.parent() == top.parent()
+                    && visible(e)
+            })
     });
     let table = tables.next()?;
     if tables.next().is_some() {
@@ -215,16 +273,7 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
         regex::Regex::new(r"^[0-9]+(?:\.[0-9]*)?(?: ± [0-9]+(?:\.[0-9]*)?)?$").unwrap()
     });
     // Only accept the WebBook's simple cells. Never join hidden digits into a value.
-    if table
-        .ancestors()
-        .filter_map(ElementRef::wrap)
-        .chain(std::iter::once(table))
-        .any(|e| {
-            e.attr("hidden").is_some()
-                || e.attr("aria-hidden").is_some()
-                || e.attr("style").is_some()
-        })
-    {
+    if !visible(table) {
         return None;
     }
     for e in table.select(&sel("*")) {
@@ -274,7 +323,9 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
         if symbol != term {
             continue;
         }
-        if cells[1].children().any(|n| !n.value().is_text())
+        // Superscripts in unrelated pressure rows do not affect a temperature.
+        if row.select(&sel("sup")).next().is_some()
+            || cells[1].children().any(|n| !n.value().is_text())
             || !VALUE.is_match(value)
             || unit != "K"
             || reference.is_empty()
@@ -404,11 +455,9 @@ mod tests {
         let started = Instant::now();
         let first = search(SOURCE, EQ, 1, async |url| {
             assert_eq!(url, record("7782390"));
-            Ok(FetchedBody {
-                final_url: "https://other.org/".into(),
-                status: 200,
-                content_type: "text/html".into(),
-                bytes: PAGE.as_bytes().into(),
+            Err(super::super::LssError::Upstream {
+                provider: SOURCE.into(),
+                message: "offline".into(),
             })
         });
         let second = search(SOURCE, EQ, 1, async |url| {
@@ -478,5 +527,74 @@ mod tests {
         assert_eq!(parse(EQ, &valid, 1).unwrap().len(), 1);
         valid.push(b' ');
         assert!(parse(EQ, &valid, 1).is_none());
+    }
+    #[test]
+    fn identity_must_be_visible_and_own_the_phase_table() {
+        let fake = PAGE.replace("7782-39-0", "<span hidden>16</span>7782-39-0");
+        assert!(parse("167782-39-0 triple", fake.as_bytes(), 1).is_none());
+        for page in [
+            PAGE.replace("<li>CAS","<li hidden>CAS"),
+            PAGE.replace("<ul>","<ul style='display:none'>"),
+            PAGE.replace("Formula: D","Formula: <span hidden>O</span>D"),
+            PAGE.replace("<h1 ","<h1 aria-hidden='true' "),
+            PAGE.replace("<h2", "<h1>Water</h1><ul><li>Formula: H2O</li><li>CAS Registry Number: 7732-18-5</li></ul><h2"),
+        ]{
+            assert!(parse(EQ,page.as_bytes(),1).is_none(),"{page}");
+        }
+        let names = r#"<h1>Search Results</h1><ol hidden><li><a href="/cgi/cbook.cgi?ID=C7782390&amp;Units=SI&amp;Mask=4">Example</a> (D2)</li></ol>"#;
+        assert!(parse("Example", names.as_bytes(), 1).is_none());
+    }
+
+    #[test]
+    fn no_inferred_ends_or_lost_exponents() {
+        for cut in [" D2\n", "<tr><td>P"] {
+            assert!(
+                parse(
+                    "7782-39-0 triple",
+                    PAGE.split_once(cut).unwrap().0.as_bytes(),
+                    3
+                )
+                .is_none()
+            );
+        }
+        let other = PAGE.replace("Other<td>equilibrium", "Other<td>10<sup>-7</sup> bar");
+        assert_eq!(parse(EQ, other.as_bytes(), 1).unwrap().len(), 1);
+        let pressure = PAGE.replace("equilibrium", "equilibrium at 10<sup>5</sup> Pa");
+        for q in [EQ, "7782-39-0 triple 105"] {
+            assert!(parse(q, pressure.as_bytes(), 1).is_none());
+        }
+    }
+
+    #[test]
+    fn stereochemical_names_keep_their_prefix() {
+        for q in ["(R)-2-butanol", "(S)-2-butanol", "(2R,3S)-2,3-butanediol"] {
+            assert_eq!(
+                Url::parse(&request(q).unwrap())
+                    .unwrap()
+                    .query_pairs()
+                    .next()
+                    .unwrap()
+                    .1,
+                q
+            );
+        }
+    }
+
+    #[test]
+    fn require_a_complete_successful_html_response() {
+        let url = record("7782390");
+        let mut b = FetchedBody {
+            final_url: url.clone(),
+            status: 200,
+            content_type: "text/html".into(),
+            bytes: vec![],
+        };
+        assert!(accepts(&b, &url));
+        assert!(!accepts(&b, "https://other.org/"));
+        b.status = 206;
+        assert!(!accepts(&b, &url));
+        b.status = 200;
+        b.content_type = "text/plain".into();
+        assert!(!accepts(&b, &url));
     }
 }

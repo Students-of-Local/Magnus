@@ -135,14 +135,7 @@ pub(super) async fn search(
             let _slot = phase::reserve().await;
             fetch(url.clone()).await.map_err(|_| invalid())?
         };
-        if body.status != 200
-            || body.final_url != url
-            || !body
-                .content_type
-                .split(';')
-                .next()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/html"))
-        {
+        if !phase::accepts(&body, &url) {
             return Err(invalid());
         }
         return phase::parse(query, &body.bytes, limit).ok_or_else(invalid);
