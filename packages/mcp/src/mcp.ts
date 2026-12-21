@@ -7,7 +7,7 @@ import { LssClient, type LssClientOptions } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 /**
- * Lean, composable 19-tool MCP server for Local Studio Search.
+ * Lean, composable 19-tool MCP server for Magnus.
  * Every external-data tool wraps its output with an explicit anti-prompt-injection
  * UNTRUSTED EXTERNAL DATA boundary so agents treat scraped prose strictly as data.
  */

@@ -34,7 +34,7 @@ use std::path::PathBuf;
 #[command(
     name = "lss",
     version,
-    about = "Local Studio Search: single-binary Rust search, crawl, archive, social (X, Reddit, Bluesky), media, and local multimodal decision engine"
+    about = "Magnus searches public sources, archives, media and local files"
 )]
 struct Cli {
     /// Path to config.toml (defaults to ~/.config/local-studio-search/config.toml)
@@ -2586,7 +2586,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                println!("Local Studio Search v{}", report.version);
+                println!("Magnus v{}", report.version);
                 for c in &report.checks {
                     let badge = if c.ok { "OK  " } else { "INFO" };
                     println!("[{badge}] {:20} {}", c.name, c.detail);
