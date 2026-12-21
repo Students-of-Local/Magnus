@@ -1,5 +1,6 @@
 """Build the Magnus portrait directly from the editable, seated vector illustration."""
 import argparse
+import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -42,6 +43,32 @@ def portrait(master):
             cropped.append(part)
     figure.append(cropped)
     return ET.tostring(root, encoding="unicode") + "\n"
+
+
+class BrandCheckout(unittest.TestCase):
+    def test_committed_portrait_rebuilds_from_tracked_assets(self):
+        """A file left by a designer outside Git must not make a checkout pass."""
+        import subprocess
+        import sys
+        import tempfile
+
+        root = BRAND.parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            for name in ("tools/brand.py", "docs/brand/magnus-full.svg",
+                         "docs/brand/wordmark.svg", "docs/brand/magnus.svg"):
+                dest = checkout / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(subprocess.check_output(
+                    ["git", "show", f"HEAD:{name}"], cwd=root
+                ))
+            cmd = [sys.executable, "-I", "tools/brand.py"]
+            subprocess.run([*cmd, "--check"], cwd=checkout, check=True)
+            portrait_file = checkout / "docs/brand/magnus.svg"
+            original = portrait_file.read_text(encoding="utf-8")
+            portrait_file.unlink()
+            subprocess.run(cmd, cwd=checkout, check=True)
+            self.assertEqual(portrait_file.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":

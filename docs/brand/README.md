@@ -8,7 +8,7 @@ Use the [portrait](magnus.svg) at 48 px or larger, the [seated figure](magnus-fu
 
 ## Edit the artwork
 
-Start with the [seated master](magnus-full.svg) in this directory. A fresh checkout includes it. On Linux and macOS, `./check.sh` rebuilds the portrait in memory and checks it against the committed SVG.
+Start with the [seated master](magnus-full.svg) in this directory. Run `python3 -m unittest tools.brand` from the repository root to check the committed files. The test copies the assets from Git into an empty directory, removes the portrait there and rebuilds it from the master.
 
 The illustration began with a generated reference based on photographs of Magnus. Its shapes were traced into color layers. The eyes, muzzle, brass lens and details were redrawn as paths. The SVGs contain no photos or external assets.
 
