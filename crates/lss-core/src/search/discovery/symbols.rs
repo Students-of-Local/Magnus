@@ -121,31 +121,31 @@ pub(super) fn parse(query: &str, bytes: &[u8], limit: usize) -> Option<Vec<Searc
     let mut key = String::new();
     let mut words = query.split_whitespace().skip(1).peekable();
     let explicit = words.peek()?.contains('.');
-    for word in words {
-        if let Some(method) = word.strip_suffix("()") {
-            // A separately qualified call in trailing prose starts a new reference.
-            // Only a single component can complete the preceding spaced name.
-            if !key.is_empty() && method.contains('.') {
-                break;
+    while let Some(word) = words.next() {
+        let call = word.strip_suffix("()");
+        let name = call.unwrap_or(word);
+        if !identifier(name) {
+            if call.is_some() {
+                prefixes.clear();
             }
-            if !key.is_empty() {
-                key.push('.');
-            }
-            key.push_str(method);
-            prefixes.clear();
-            if identifier(&key) {
-                prefixes.push(key);
-            }
-            break;
-        }
-        if !identifier(word) {
             break;
         }
         if !key.is_empty() {
             key.push('.');
         }
-        key.push_str(word);
+        key.push_str(name);
         if key.len() > 240 {
+            if call.is_some() || words.any(|w| w.ends_with("()")) {
+                prefixes.clear();
+            }
+            break;
+        }
+        if call.is_some() {
+            // Try the full reference first, even with mixed spaces and dots.
+            // Its immediate parent is not a match for a missing method. Earlier
+            // complete references can still precede prose such as "versus f()".
+            prefixes.pop();
+            prefixes.push(key);
             break;
         }
         prefixes.push(key.clone());
@@ -276,6 +276,7 @@ mod tests {
             "Python asyncio wait_for() timeout",
             "Python asyncio.wait_for() timeout",
             "Python asyncio.wait_for versus asyncio.timeout()",
+            "Python asyncio.wait_for versus timeout()",
         ] {
             let hits = parse(query, &data, 5).unwrap();
             assert_eq!(hits.len(), 1);
@@ -284,6 +285,8 @@ mod tests {
                 "https://docs.python.org/3/library/task.html#asyncio.wait_for"
             );
         }
+        let mixed = parse("Python pathlib Path.glob()", &data, 1).unwrap();
+        assert_eq!(mixed[0].title, "pathlib.Path.glob");
         let spaced = parse("Python Path glob() patterns", &data, 1).unwrap();
         assert_eq!(spaced[0].title, "pathlib.Path.glob");
         assert!(parse("Python Path.glob()", &data, 1).unwrap().is_empty());
@@ -304,6 +307,9 @@ mod tests {
             format!("{parent} py:class 1 a.html#$ -\n{parent}.{suffix} py:method 1 b.html#$ -\n");
         let valid = fixture(&rows);
         let malformed = fixture(&format!("{rows}bad row\n"));
+        let overflow = format!("Python {parent} {suffix}a missing()");
+        assert!(parse(&overflow, &valid, 5).unwrap().is_empty());
+        assert!(parse(&overflow, &malformed, 5).is_none());
         for tail in [suffix.clone(), format!("{suffix}a"), "a".repeat(241)] {
             let query = format!("Python {parent} {tail}()");
             assert!(parse(&query, &malformed, 5).is_none());
