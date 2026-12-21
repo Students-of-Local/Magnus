@@ -89,6 +89,20 @@ LSS sends the public title and up to five shorter names from its ends to Wikidat
 
 Check `partial` and the [website statement](https://www.wikidata.org/wiki/Property:P856) linked by `record` (CLI `meta.record_url`). Listings can be stale. LSS skips deprecated statements and any with an end date. Plain search returns a link without visiting it. Open the site and verify the specific document before citing it.
 
+## Trace a Hugging Face repository to a paper and back
+
+Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.
+
+```sh
+lss search --sources builtin:hf:models --json -- "LiquidAI/LFM3-1.7B"
+lss search --sources builtin:hf:datasets --json -- "arxiv:2406.17557"
+lss search --sources builtin:hf:spaces --json -- "openai/whisper"
+```
+
+Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a lowercase `arxiv:` prefix and a modern ID without a version suffix. A tag can refer to prior work. Check authorship, results and license separately.
+
+The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
+
 ## Find a passage for an agent
 
 On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
