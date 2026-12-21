@@ -112,8 +112,11 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     let mut rows: Vec<_> = hits
         .drain(..)
         .filter_map(|hit| {
-            let hay = words(&format!("{} {}", hit.title, hit.snippet));
-            let count = terms.intersection(&hay).count();
+            let hay = format!("{} {}", hit.title, hit.snippet).to_lowercase();
+            let count = terms
+                .iter()
+                .filter(|term| super::contains_term(&hay, term))
+                .count();
             // Word boundaries and Unicode composition differ between indexes.
             // Keep multilingual leads at the end if both sides need segmentation.
             if count == 0 && (query.is_ascii() || (hit.title.is_ascii() && hit.snippet.is_ascii()))

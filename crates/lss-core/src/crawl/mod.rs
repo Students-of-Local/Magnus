@@ -534,9 +534,10 @@ pub async fn crawl_site(
     let mut pages = Vec::new();
     let mut errors = Vec::new();
 
-    while !queue.is_empty() && pages.len() < max_pages {
-        let remaining = max_pages.saturating_sub(pages.len());
-        let batch_size = queue.len().min(concurrency).min(remaining);
+    // Reserve one slot per distinct scheduled target, including failures.
+    // Thus visited and the pending queue never exceed max_pages.
+    while !queue.is_empty() {
+        let batch_size = queue.len().min(concurrency);
         let mut batch = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
             if let Some(item) = queue.pop_front() {
@@ -565,6 +566,9 @@ pub async fn crawl_site(
                 Ok(page) => {
                     if depth < opts.max_depth {
                         for link in &page.links {
+                            if visited.len() >= max_pages {
+                                break;
+                            }
                             if let Ok(parsed) = Url::parse(link) {
                                 if opts.same_host_only
                                     && parsed.host_str().unwrap_or_default().to_ascii_lowercase()
@@ -787,4 +791,48 @@ fn normalize_crawl_url(u: &Url) -> String {
 
 pub fn urlencoding_component(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        response::{Html, Redirect},
+        routing::get,
+    };
+
+    #[tokio::test]
+    async fn failed_targets_consume_the_crawl_budget() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    Html(
+                        (0..12)
+                            .map(|n| format!(r#"<a href="/bad/{n}">link</a>"#))
+                            .collect::<String>(),
+                    )
+                }),
+            )
+            .route(
+                "/bad/{id}",
+                get(|| async { Redirect::temporary("/bad/loop") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        cfg.network.max_redirects = 0;
+        let mut opts = CrawlOptions {
+            max_pages: 3,
+            ..Default::default()
+        };
+        opts.scrape.fallback_archive = false;
+        let result = crawl_site(&root, &cfg, None, &opts).await.unwrap();
+        task.abort();
+        assert_eq!(result.pages_crawled, 1);
+        assert_eq!(result.pages_failed, 2);
+    }
 }

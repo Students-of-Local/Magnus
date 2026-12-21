@@ -970,6 +970,16 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
+            if !jurisdiction(&hit.source)
+                && !jurisdiction(&existing.source)
+                && existing.snippet.len() < hit.snippet.len()
+            {
+                existing.snippet = hit.snippet.clone();
+            }
+            // A repeated listing from one index is not independent evidence.
+            if existing.source.split('+').any(|name| name == hit.source) {
+                continue;
+            }
             if jurisdiction(&hit.source) {
                 hit.score = existing.score + rrf_delta;
                 hit.source = format!("{}+{}", hit.source, existing.source);
@@ -977,12 +987,8 @@ fn add_source_hits(
                 continue;
             }
             existing.score += rrf_delta;
-            if !jurisdiction(&existing.source) && existing.snippet.len() < hit.snippet.len() {
-                existing.snippet = hit.snippet;
-            }
-            if !existing.source.contains(&hit.source) {
-                existing.source = format!("{}+{}", existing.source, hit.source);
-            }
+            existing.source.push('+');
+            existing.source.push_str(&hit.source);
         } else {
             hit.score = rrf_delta;
             by_key.insert(key, hit);
@@ -993,9 +999,9 @@ fn add_source_hits(
 fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool) -> Vec<SearchHit> {
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
 
-    let query_lower = query.trim().to_ascii_lowercase();
+    let query_lower = query.trim().to_lowercase();
     let query_tokens: Vec<String> = query_lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2 && !is_stopword(t))
         .map(String::from)
         .collect();
@@ -1009,7 +1015,7 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
                 && let Some((topic, _)) = query_lower.split_once('|')
             {
                 let tokens = topic
-                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .split(|c: char| !c.is_alphanumeric())
                     .filter(|s| s.len() >= 2 && !is_stopword(s))
                     .map(String::from)
                     .collect::<Vec<_>>();
@@ -1029,6 +1035,7 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.url.cmp(&b.url))
     });
 
     // Apply mild domain-diversity dampening when hidden_gems is active so one SEO domain cannot dominate.
@@ -1037,7 +1044,7 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
             if let Ok(u) = Url::parse(&hit.url)
                 && let Some(host) = u.host_str()
             {
-                let count = domain_counts.entry(host.to_ascii_lowercase()).or_insert(0);
+                let count = domain_counts.entry(host.to_lowercase()).or_insert(0);
                 *count += 1;
                 if *count > 2 {
                     hit.score *= 0.72;
@@ -1048,37 +1055,50 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.url.cmp(&b.url))
         });
     }
 
     merged
 }
 
-/// Fast pure-Rust lexical relevance score in [0.0, 1.0]: weighted title/URL/snippet token coverage + exact phrase bonus.
+// Match words rather than substrings ("rust" in "trust"). Allow scripts
+// without whitespace to match a term embedded in a longer run.
+fn contains_term(text: &str, term: &str) -> bool {
+    let unsegmented = |c| matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛');
+    let left = term.starts_with(unsegmented);
+    let right = term.ends_with(unsegmented);
+    text.match_indices(term).any(|(i, _)| {
+        (left || !text[..i].ends_with(char::is_alphanumeric))
+            && (right || !text[i + term.len()..].starts_with(char::is_alphanumeric))
+    })
+}
+
+/// Fast pure-Rust lexical relevance score in [0.0, 1.25]: weighted title/URL/snippet token coverage + exact phrase bonus.
 fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
-    let mut title_low = hit.title.to_ascii_lowercase();
+    let mut title_low = hit.title.to_lowercase();
     if hit.source == "youtube"
         && let Some(name) = &hit.author
     {
         title_low.push(' ');
-        title_low.push_str(&name.to_ascii_lowercase());
+        title_low.push_str(&name.to_lowercase());
     }
-    let url_low = hit.url.to_ascii_lowercase();
-    let snip_low = hit.snippet.to_ascii_lowercase();
+    let url_low = hit.url.to_lowercase();
+    let snip_low = hit.snippet.to_lowercase();
 
     let mut matched = 0.0f64;
     for tok in tokens {
-        if title_low.contains(tok.as_str()) {
+        if contains_term(&title_low, tok.as_str()) {
             matched += 1.0;
-        } else if url_low.contains(tok.as_str()) {
+        } else if contains_term(&url_low, tok.as_str()) {
             matched += 0.85;
-        } else if snip_low.contains(tok.as_str()) {
+        } else if contains_term(&snip_low, tok.as_str()) {
             matched += 0.60;
         }
     }
     let coverage = (matched / tokens.len() as f64).clamp(0.0, 1.0);
     let exact_phrase = if query_lower.len() >= 4
-        && (title_low.contains(query_lower) || snip_low.contains(query_lower))
+        && (contains_term(&title_low, query_lower) || contains_term(&snip_low, query_lower))
     {
         0.25
     } else {
@@ -1287,6 +1307,53 @@ mod tests {
             ("  Invalid URL/  ", "invalid url/"),
         ] {
             assert_eq!(canonical_url_key(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn one_vote_per_source_and_stable_ties() {
+        let a = mk_hit("A", "https://example.org/a", "hn", "web");
+        let b = mk_hit("B", "https://example.org/b", "ddg", "web");
+        let mut alias = b.clone();
+        alias.snippet = "additional evidence".into();
+        alias.url.push_str("?utm_source=dup");
+        let hits = fuse_rrf(vec![vec![b, alias], vec![a]], false);
+        assert_eq!(hits[0].title, "A");
+        assert_eq!(hits[0].score, hits[1].score);
+        assert_eq!(hits[1].snippet, "additional evidence");
+    }
+
+    #[test]
+    fn frontier_matches_joined_museum_name() {
+        let mut partial = mk_hit("Netsuke", "https://a.org", "wikipedia", "web");
+        partial.snippet = "東京".into();
+        let mut hits = vec![
+            partial,
+            mk_hit("東京国立博物館本館", "https://b.org", "openalex", "web"),
+        ];
+        frontier::order("東京 国立博物館", &mut hits);
+        assert_eq!(hits[0].title, "東京国立博物館本館");
+        assert!(!contains_term("trust 東京", "rust 東京"));
+        assert!(!contains_term("東京 artist", "東京 art"));
+    }
+
+    #[test]
+    fn rank_whole_words_and_unicode_over_substrings() {
+        for (query, noise, target) in [
+            ("rust", "Trust funds", "Rust"),
+            ("café", "cafeteria", "CAFÉ"),
+            ("東京", "Paris", "東京"),
+            ("art", "Cartography", "Modern art"),
+        ] {
+            let hits = fuse_rrf_for_query(
+                query,
+                vec![vec![
+                    mk_hit(noise, "https://example.org/a", "ddg", "web"),
+                    mk_hit(target, "https://example.org/b", "ddg", "web"),
+                ]],
+                false,
+            );
+            assert_eq!(hits[0].title, target);
         }
     }
 
