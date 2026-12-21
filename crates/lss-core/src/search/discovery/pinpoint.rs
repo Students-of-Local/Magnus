@@ -40,7 +40,7 @@ fn github_id(id: &str) -> bool {
 }
 
 fn slash_idiom(id: &str) -> bool {
-    const IDIOMS: &str = "before/after on/off true/false yes/no up/down import/export request/response push/pull build/test dev/prod http/https ui/ux ci/cd i/o tcp/ip client/server and/or train/test input/output read/write";
+    const IDIOMS: &str = "search/replace find/replace encode/decode encrypt/decrypt upload/download login/logout open/close start/stop before/after on/off true/false yes/no up/down import/export request/response push/pull build/test dev/prod http/https ui/ux ci/cd i/o tcp/ip client/server and/or train/test input/output read/write";
     IDIOMS
         .split_ascii_whitespace()
         .any(|term| id.eq_ignore_ascii_case(term))
@@ -80,21 +80,29 @@ fn repository_request(words: &[&str]) -> Option<String> {
     };
     const OPERATIONS: &str =
         "sort filter group order rank search find list browse sorted grouped ranked filtered";
-    const TOPICS: &str = "example examples sample samples guide guides docs tutorial tutorials migration projects repositories alternatives libraries tools template templates integration support issues stars language";
+    const TOPICS: &str = "api apis extension extensions plugins plugin code snippets label license labels licenses example examples sample samples guide guides docs tutorial tutorials migration projects repositories alternatives libraries tools template templates integration support issues stars language";
     const HOSTS_AND_LANGUAGES: &str = "github gitlab bitbucket codeberg sourceforge huggingface javascript typescript powershell html css python webassembly";
+    // An internal lower-to-upper-to-lower transition distinguishes a compound
+    // handle from an initialism or a product ending in one (VSCode, OpenAI).
+    let compound = |owner: &str| {
+        owner.as_bytes().windows(3).any(|w| {
+            w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+        })
+    };
     let id = match rest {
         [id] => id.to_string(),
         [name, by, owner]
             if by.eq_ignore_ascii_case("by")
-                && !keyword(name, OPERATIONS)
-                && !keyword(owner, TOPICS) =>
+                && (owner.starts_with('@')
+                    || (!keyword(name, OPERATIONS)
+                        && !keyword(name, TOPICS)
+                        && !keyword(owner, TOPICS))) =>
         {
             format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
         }
         [owner, name]
             if owner.starts_with('@')
-                || (owner.bytes().any(|b| b.is_ascii_lowercase())
-                    && owner.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                || (compound(owner)
                     && !keyword(owner, HOSTS_AND_LANGUAGES)
                     && !keyword(name, TOPICS)) =>
         {
@@ -345,6 +353,30 @@ mod tests {
             "GitHub repo for @owner a/b",
         ] {
             assert!(plan(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn attributed_accounts_override_topic_words_but_grouping_stays_broad() {
+        for query in [
+            "GitHub project for search by @owner",
+            "GitHub project for @owner search",
+        ] {
+            let lookup = plan(query).unwrap();
+            assert_eq!(lookup.source, GITHUB);
+            assert_eq!(lookup.query, "owner/search");
+        }
+        for query in [
+            "GitHub repo for VSCode extensions",
+            "GitHub repo for OpenAI API",
+            "GitHub repo for search/replace",
+            "GitHub project for encode/decode",
+            "GitHub repo for issues by label",
+            "GitHub repository for repositories by license",
+            "GitHub repo for TypeScript starter",
+            "GitHub repo for OpenAI starter",
+        ] {
+            assert!(plan(query).is_none(), "{query}");
         }
     }
 
