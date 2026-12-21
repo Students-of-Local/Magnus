@@ -329,7 +329,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         assert.deepEqual(body.sources, ["builtin:wiki:en:ja"]);
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
           hits: [{ title: "東京都", source: body.sources[0], url: "https://ja.wikipedia.org/wiki/東京都",
-            snippet: "Tokyo", meta: { origin_url: "https://en.wikipedia.org/wiki/Tokyo" } }] }));
+            snippet: "Tokyo", meta: { origin_title: "x".repeat(241), origin_url: "https://en.wikipedia.org/wiki/Tokyo" } }] }));
         return;
       }
       assert.deepEqual(body.sources, ["builtin:frontier"]);
@@ -365,6 +365,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     };
     const linked = await call("search", { query: "Tokyo", editions: "en:ja" });
     assert.equal(linked.hits[0].title, "東京都");
+    assert.equal(linked.hits[0].originTitle, "x".repeat(241));
     assert.equal(linked.hits[0].origin, "https://en.wikipedia.org/wiki/Tokyo");
     const leads = await call("search", { query: "topic" });
     assert.deepEqual(leads.failed, ["ddg"]);

@@ -72,6 +72,38 @@ fn frontier_suppresses_all_generated_queries() {
     assert!(automatic_pivots("test", &opts).is_empty());
 }
 
+fn rank_research(
+    query: &str,
+    mut lists: Vec<Vec<SearchHit>>,
+    opts: &ResearchOptions,
+) -> (Vec<SearchHit>, bool) {
+    let fixed = crate::search::preserve_source_order(&opts.sources);
+    let hits = if fixed || crate::search::frontier::selected(&opts.sources) {
+        lists.remove(0)
+    } else {
+        fuse_rrf_for_query(query, lists, opts.hidden_gems)
+    };
+    (hits, !fixed && opts.rerank_with_liquid)
+}
+
+#[test]
+fn editions_keep_provider_order_and_skip_liquid() {
+    let opts = ResearchOptions {
+        sources: vec!["builtin:wiki:en:ja".into()],
+        ..Default::default()
+    };
+    let hits = ["東京", "Tokyo"].map(|title| {
+        serde_json::from_value(serde_json::json!({
+            "title":title,"url":format!("https://ja.wikipedia.org/wiki/{title}"),
+            "source":"builtin:wiki:en:ja","snippet":"","category":"encyclopedia","score":0.0
+        }))
+        .unwrap()
+    });
+    let (ranked, allow) = rank_research("Tokyo", vec![hits.into()], &opts);
+    assert_eq!(ranked[0].title, "東京");
+    assert!(!allow);
+}
+
 /// Multi-wave autonomous research engine:
 /// Wave 1: Cross-surface parallel search (web, community, archives, leaks, code, papers).
 /// Wave 2 (Auto-Research / Hidden-Gem Pivot): Generates orthogonal follow-up queries targeting
@@ -86,8 +118,6 @@ pub async fn deep_research(
     let started = Instant::now();
 
     // Run Wave 1 + Wave 2 hidden-gem pivots CONCURRENTLY instead of serially (~2x faster!).
-    let wide = crate::search::frontier::selected(&opts.sources);
-    let community = crate::search::community::explicit(&opts.sources);
     let wave1_opts = SearchOptions {
         sources: opts.sources.clone(),
         limit: opts.limit.max(10),
@@ -153,18 +183,10 @@ pub async fn deep_research(
         }
     }
 
-    let mut fused = if wide || community {
-        all_lists.remove(0)
-    } else {
-        fuse_rrf_for_query(query, all_lists, opts.hidden_gems)
-    };
+    let (mut fused, allow_rerank) = rank_research(query, all_lists, opts);
     let mut reranked_with_liquid = false;
 
-    if !community
-        && opts.rerank_with_liquid
-        && !fused.is_empty()
-        && liquid::check_health(&cfg.liquid).await
-    {
+    if allow_rerank && !fused.is_empty() && liquid::check_health(&cfg.liquid).await {
         let top_n = fused.len().min(16);
         if liquid::rerank_hits_with_d1(query, &mut fused[..top_n], &cfg.liquid, opts.hidden_gems)
             .await

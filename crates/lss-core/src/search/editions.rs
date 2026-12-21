@@ -55,11 +55,12 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Option<Pair>> {
 #[derive(Deserialize)]
 struct Batch {
     batchcomplete: bool,
-    query: Option<Pages>,
+    #[serde(default)]
+    query: Pages,
     error: Option<serde_json::Value>,
     warnings: Option<serde_json::Value>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Pages {
     pages: Vec<Page>,
 }
@@ -113,7 +114,7 @@ impl Pair {
         url
     }
 
-    pub(super) fn parse(self, body: FetchedBody) -> Result<Vec<SearchHit>> {
+    pub(super) fn parse(self, body: FetchedBody, limit: usize) -> Result<Vec<SearchHit>> {
         let batch: Batch = serde_json::from_slice(&body.bytes).map_err(|_| failed())?;
         if body.status != 200
             || !batch.batchcomplete
@@ -122,8 +123,14 @@ impl Pair {
         {
             return Err(failed());
         }
-        let mut pages = batch.query.map(|q| q.pages).unwrap_or_default();
+        let mut pages = batch.query.pages;
         pages.sort_by_key(|p| p.index);
+        if pages.len() > limit.clamp(10, 30)
+            || pages.first().is_some_and(|p| p.index == 0)
+            || pages.windows(2).any(|w| w[0].index == w[1].index)
+        {
+            return Err(failed());
+        }
         let mut hits = Vec::new();
         for page in pages {
             let [link] = page.langlinks.as_slice() else {
@@ -166,12 +173,15 @@ mod tests {
 
     fn parse(data: serde_json::Value) -> Result<Vec<SearchHit>> {
         let pair = plan(&["builtin:wiki:en:ja".into()], "museum")?.unwrap();
-        pair.parse(FetchedBody {
-            bytes: serde_json::to_vec(&data).unwrap(),
-            status: 200,
-            final_url: String::new(),
-            content_type: "application/json".into(),
-        })
+        pair.parse(
+            FetchedBody {
+                bytes: serde_json::to_vec(&data).unwrap(),
+                status: 200,
+                final_url: String::new(),
+                content_type: "application/json".into(),
+            },
+            5,
+        )
     }
 
     #[test]
@@ -187,6 +197,14 @@ mod tests {
             url.query_pairs()
                 .any(|(k, v)| k == "gsrsearch" && v == "museum &lllang=de")
         );
+        for (requested, expected) in [(9, 10), (10, 10), (11, 11), (29, 29), (30, 30), (31, 30)] {
+            let url = pair.request("museum", requested);
+            assert!(
+                url.query_pairs()
+                    .any(|(k, v)| k == "gsrlimit" && v == expected.to_string())
+            );
+            assert!(url.query_pairs().any(|(k, v)| k == "lllang" && v == "ja"));
+        }
         assert!(plan(&[source, "web".into()], "museum").is_err());
         for codes in ["en:en", "xx:ja", "en:ja:de", "de.example:ja", "en:"] {
             assert!(plan(&[format!("{PREFIX}{codes}")], "museum").is_err());
@@ -213,7 +231,14 @@ mod tests {
     #[test]
     fn missing_is_distinct_from_incomplete() {
         assert!(parse(json!({"batchcomplete":true})).unwrap().is_empty());
+        let sample = |n| json!({"batchcomplete":true,"query":{"pages":(1..=n).map(|i| json!({"index":i,"title":"x"})).collect::<Vec<_>>()}});
+        assert!(parse(sample(10)).is_ok());
+        assert!(parse(sample(11)).is_err());
         for data in [
+            json!({"batchcomplete":true,"query":null}),
+            json!({"batchcomplete":false}),
+            json!({"batchcomplete":true,"query":{"pages":[{"index":0,"title":"x"}]}}),
+            json!({"batchcomplete":true,"query":{"pages":[{"index":1,"title":"x"},{"index":1,"title":"y"}]}}),
             json!({"continue":{"llcontinue":"next"}}),
             json!({"batchcomplete":true,"error":{"code":"bad"}}),
             json!({"batchcomplete":true,"query":{"pages":[{"index":1,"title":"A","langlinks":[{"lang":"de","title":"B"}]}]}}),

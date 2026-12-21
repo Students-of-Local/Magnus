@@ -84,6 +84,10 @@ impl Default for SearchOptions {
     }
 }
 
+pub(crate) fn preserve_source_order(sources: &[String]) -> bool {
+    editions::selected(sources) || community::explicit(sources)
+}
+
 fn charges_bing(source: &str) -> bool {
     source.starts_with("law:") && source != "law:oh"
 }
@@ -517,7 +521,7 @@ pub async fn meta_search(
                         let route = pair.expect("validated language pair");
                         let url = route.request(&q, per_source);
                         let body = crate::http::fetch_bounded_with_transport(&c,url.as_str(),&cfg_clone.network,None,via_tor_flag,priv_flag).await?;
-                        route.parse(body)
+                        route.parse(body, per_source)
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
@@ -808,7 +812,7 @@ pub async fn meta_search(
 
     let mut reranked_with_liquid = false;
 
-    if !community::explicit(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
+    if !preserve_source_order(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,
@@ -906,9 +910,7 @@ async fn collect_sources(
         let Some((hits, diag)) = next_item else {
             break;
         };
-        if total_sources == 1
-            && (community::explicit(&opts.sources) || editions::selected(&opts.sources))
-        {
+        if total_sources == 1 && preserve_source_order(&opts.sources) {
             let ranked = hits
                 .into_iter()
                 .filter(|h| filters.is_none_or(|q| q.matches_hit(h)))

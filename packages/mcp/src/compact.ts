@@ -35,6 +35,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         for (const h of res.hits.slice(0, 5)) {
           if (!readUrl.safeParse(h.url).success) continue;
           const lead = { title: editions ? h.title : short(h.title, 120),
+            originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
