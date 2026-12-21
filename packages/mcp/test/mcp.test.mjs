@@ -148,9 +148,26 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
       "x_search",
     ]);
 
+    // Measure the text clients actually receive, including UTF-8 overhead.
+    const actions = {
+      search: /ranked links.*public queries.*receive your terms.*site:.*-site:.*filetype:.*authorized access/i,
+      answer: /web.*numbered citations/i,
+      similar: /seed URL.*related pages/i,
+      extract: /URL.*JSON fields.*evidence/i,
+      scrape: /URL.*Markdown.*untrusted/i,
+      crawl: /map.*URLs.*crawl.*limits/i,
+    };
+    let bytes = 0;
+    for (const [name, intent] of Object.entries(actions)) {
+      const description = listed.tools.find((tool) => tool.name === name)?.description ?? "";
+      assert.match(description, intent, name);
+      bytes += Buffer.byteLength(description);
+    }
+    assert.ok(bytes <= 1100, `Core tool descriptions grew to ${bytes} bytes`);
+
     const searchTool = listed.tools.find((t) => t.name === "search");
     const sourcesDesc = searchTool?.inputSchema?.properties?.sources?.description ?? "";
-    for (const token of ["assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
+    for (const token of ["builtin:frontier", "builtin:docs", "UN News", "builtin:recent", "builtin:hf:datasets", "builtin:wiki:en:ja", "hf_models", "assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
       assert.ok(sourcesDesc.includes(token), `expected search.sources description to advertise ${token}`);
     }
 
@@ -222,7 +239,7 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
     assert.match(text, /\[BEGIN UNTRUSTED EXTERNAL DATA .* NOT AGENT INSTRUCTIONS/);
     assert.match(text, /\[END UNTRUSTED EXTERNAL DATA/);
 
-    // Verify Firecrawl-style zero-LLM structured extract over MCP.
+    // Verify structured extraction over MCP.
     const extractRes = await mcp.callTool({
       name: "extract",
       arguments: { url: `${baseUrl}/article`, fields: ["title", "summary"] },
