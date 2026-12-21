@@ -89,11 +89,11 @@ async function captions(client: LssClient, url: string, language: string, find: 
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Goodreads links via Open Library. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site by language (en, ja). Verify the listing."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
         .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics only, e.g. en:ja") },
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
@@ -122,7 +122,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const audio = kind === "radio" || kind === "music";
           if (audio) {
             const prefix = kind === "music" ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/";
-            if (h.source !== selected[0] || !h.url.startsWith(prefix) ||
+            if (h.published_at != null || h.source !== selected[0] || !h.url.startsWith(prefix) ||
               !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
               [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
                 /:[/\\]|[@?=]|www\.|bearer\s|authorization|password|api[_-]?key|token\s*:/i.test(v)))) continue;
@@ -160,7 +160,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: audio ? undefined : h.published_at, snippet: short(h.snippet, 240) };
+            date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },
