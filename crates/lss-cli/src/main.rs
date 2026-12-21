@@ -1,7 +1,8 @@
 mod doctor;
 mod extra_cmds;
-mod onair;
 mod server;
+
+mod onair;
 
 use clap::{Parser, Subcommand};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};

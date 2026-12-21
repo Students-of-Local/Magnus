@@ -114,7 +114,10 @@ impl Access {
 fn parse(auth: &Access, bytes: &[u8], limit: u8, now: DateTime<Utc>) -> Result<String> {
     let body: Value = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
     let rows = body["data"].as_array().ok_or_else(unavailable)?;
-    if !body["error"].is_null() || rows.len() > usize::from(limit) {
+    if !body["error"].is_null()
+        || rows.len() > usize::from(limit)
+        || body.get("pagination").is_some_and(|v| !v.is_object())
+    {
         return Err(unavailable());
     }
     let more = match body.pointer("/pagination/cursor") {
@@ -142,6 +145,16 @@ fn parse(auth: &Access, bytes: &[u8], limit: u8, now: DateTime<Utc>) -> Result<S
         else {
             continue;
         };
+        let fields = ["title", "game_name", "broadcaster_language"];
+        if fields.iter().any(|k| !row[*k].is_string()) {
+            continue;
+        }
+        if fields
+            .iter()
+            .any(|k| auth.reflected(row[*k].as_str().unwrap_or_default()))
+        {
+            return Err(unavailable());
+        }
         if start > now || !seen.insert(login) {
             continue;
         }
@@ -212,12 +225,22 @@ pub(super) async fn search(
     requested: bool,
     restricted: bool,
 ) -> Result<String> {
-    let auth = access(
-        query,
-        limit,
-        requested && !restricted && pipe(),
-        std::io::stdin().lock(),
-    )?;
+    if !requested || restricted || !pipe() {
+        return Err(invalid());
+    }
+    // A writer can forget to close the pipe. A CLI-only reader thread lets the
+    // process exit on timeout without waiting for a blocked runtime worker.
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let topic = query.to_owned();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = send.send(access(&topic, limit, true, std::io::stdin().lock()));
+        })
+        .map_err(|_| invalid())?;
+    let auth = tokio::time::timeout(Duration::from_secs(3), recv)
+        .await
+        .map_err(|_| invalid())?
+        .map_err(|_| invalid())??;
     let bytes = tokio::time::timeout(Duration::from_secs(8), fetch(&auth, query, limit))
         .await
         .map_err(|_| unavailable())??;
@@ -268,7 +291,13 @@ mod tests {
         let q = "chess & 日本?live_only=false";
         let auth = access(q, 5, true, FIXTURE).unwrap();
         let req = auth.request(&Client::new(), q, 5).unwrap();
-        assert_eq!(req.url().as_str().split('?').next(), Some(ENDPOINT));
+        assert_eq!(
+            req.url().as_str().split('?').next(),
+            Some("https://api.twitch.tv/helix/search/channels")
+        );
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(req.headers()["authorization"], "Bearer notASecret12345");
+        assert_eq!(req.headers()["client-id"], "testClientOnly");
         assert_eq!(
             req.url().query_pairs().collect::<Vec<_>>(),
             [
@@ -299,6 +328,25 @@ mod tests {
         };
         let live = json!({"is_live":true,"broadcaster_login":"chess_tv","started_at":"2026-05-09T23:00:00Z",
             "game_name":"Chess","title":"Finals 日本\u{200b}","broadcaster_language":"ja"});
+        for bad in [json!(null), json!(false), json!("bad")] {
+            assert!(
+                parse(
+                    &auth,
+                    json!({"data":[],"pagination":bad}).to_string().as_bytes(),
+                    5,
+                    now
+                )
+                .is_err()
+            );
+        }
+        assert!(parse(&auth, br#"{"data":[],"pagination":{}}"#, 5, now).is_ok());
+        let mut partial = live.clone();
+        partial["title"] = Value::Null;
+        assert!(report(json!([partial])).is_err());
+        assert!(report(json!([partial, live])).is_ok());
+        let mut echo = live.clone();
+        echo["title"] = json!(format!("{}notASecret12345", "t".repeat(175)));
+        assert!(report(json!([echo])).is_err());
         let out = report(json!([live,live,{"is_live":false}])).unwrap();
         assert!(out.starts_with("[BEGIN UNTRUSTED EXTERNAL DATA") && !out.contains("opaque"));
         let row: Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
