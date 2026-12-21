@@ -407,10 +407,14 @@ scripts/lss-evidence --db records.db import census --format csv < census.csv
 scripts/lss-evidence --db records.db import family --format gedcom < family.ged
 scripts/lss-evidence --db records.db search --local "Ada Example"
 scripts/lss-evidence --db records.db search --local --batch census "Oak Street" --phrase
-scripts/lss-evidence --db records.db show family '@I1@'
+scripts/lss-evidence --db records.db show family '@I1@' --follow
 ```
 
 A hit includes its batch and a line number, physical CSV line range or GEDCOM ID. Use `--source notes`, `csv` or `gedcom` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
+
+To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). It leaves the names of spouses and children for you to look up separately.
+
+Links follow file order at each depth, with direct links first. The first pointer to each ID wins. Missing or wrong-type records appear as null and count toward the eight-link limit. If `more` is true, two hops, eight links or 16 KiB cut the trail short. Open a remaining ID with `show` to continue. Exact lookups use the existing title index. IDs made entirely of punctuation still require a scan. Many IDs with the same words can slow lookup.
 
 - Notes use one nonblank line per record. CSV needs distinct, nonempty headers (up to 128 columns and 2,048 header characters) and the same number of fields per row. Quoted multiline cells work. Formulas stay text.
 - GEDCOM text must start with `0 HEAD` and end with `0 TRLR`. The importer indexes tagged INDI, FAM, SOUR, NOTE and SNOTE records. Other record types are skipped. Use unique top-level IDs with 1 to 64 ASCII letters, digits, dots, underscores or hyphens between the `@` signs. It does not validate the full standard, open attachments or infer kinship.

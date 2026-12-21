@@ -262,6 +262,118 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.load("gedcom", tree.replace(b"1 NAME Ada", bad), ok=False)
             self.assertIn("NAME Ada", self.cli("show", "tree", "@I1@")["record"])
 
+    def test_follow_citations_once_and_only_in_this_tree(self):
+        tree = b"""0 HEAD
+0 @I1@ INDI
+1 FAMC @F1@
+1 FAMS @F1@
+1 NOTE @N1@
+1 NOTE see @N2@
+1 FILE @N2@
+0 @F1@ FAM
+1 CHIL @I1@
+1 NOTE @N1@
+1 SOUR @S1@
+2 PAGE Folio 42
+0 @S1@ SOUR
+1 TITL Register
+1 NOTE @N1@
+0 @N1@ NOTE Original
+1 SOUR @missing@
+0 @N2@ NOTE Separate
+0 TRLR"""
+        self.load("gedcom", tree)
+        self.load("gedcom", tree.replace(b"@missing@", b"@S1@").replace(b"Register", b"Wrong"), "other")
+        self.assertNotIn("linked", self.cli("show", "tree", "@I1@"))
+        result = self.cli("show", "tree", "@I1@", "--follow")
+        self.assertFalse(result["more"])
+        links = result["linked"]
+        self.assertEqual([r["locator"] for r in links], ["@F1@", "@N1@", "@S1@", "@missing@"])
+        self.assertIn("Folio 42", links[0]["record"])
+        self.assertEqual(links[1]["from"], "@I1@")
+        self.assertEqual((links[2]["from"], links[2]["tag"]), ("@F1@", "SOUR"))
+        self.assertIn("TITL Register", links[2]["record"])
+        self.assertIsNone(links[3]["record"])
+        self.assertEqual(self.cli("show", "tree", "@absent@", "--follow")["linked"], [])
+        self.db = self.db.with_name("public.db")
+        self.cli("add", "tree", doc=clip)
+        self.cli("show", "tree", "@I1@", "--follow", ok=False)
+
+    def test_pointer_type_and_first_reference(self):
+        for tags in ["NOTE SNOTE", "SNOTE NOTE"]:
+            first, second = tags.split()
+            for target in [first, second]:
+                tree = f"0 HEAD\n0 @I@ INDI\n1 {first} @N@\n1 {second} @N@\n0 @N@ {target} one\n0 TRLR"
+                self.load("gedcom", tree.encode())
+                ref, = self.cli("show", "tree", "@I@", "--follow")["linked"]
+                self.assertEqual(ref["tag"], first)
+                self.assertEqual(ref["record"] is not None, first == target)
+
+    def test_follow_caps_and_depth(self):
+        def follow(parts):
+            self.load("gedcom", ("0 HEAD\n0 @I@ INDI\n" + parts + "0 TRLR").encode())
+            return self.cli("show", "tree", "@I@", "--follow")
+        result = follow("".join(f"1 SOUR @S{n}@\n" for n in range(9)))
+        self.assertTrue(result["more"])
+        self.assertEqual(len(result["linked"]), 8)
+        deep = "1 FAMS @F@\n0 @F@ FAM\n1 SOUR @S@\n0 @S@ SOUR\n1 NOTE @N@\n"
+        self.assertTrue(follow(deep)["more"])
+        large = follow("1 NAME " + "海" * 3500 + "\n1 NOTE @N@\n0 @N@ NOTE " + "é" * 5000 + "\n")
+        self.assertIn("海" * 3500, large["record"])
+        self.assertEqual(large["linked"], [])
+        self.assertTrue(large["more"])
+
+    def test_follow_limits_encoded_bytes_including_newline(self):
+        import runpy
+        lib = runpy.run_path(str(tool))
+        root = "0 @I@ INDI\n1 NOTE @N@\n1 NAME " + "林" * 2500
+        def load_size(n):
+            self.load("gedcom", (f"0 HEAD\n{root}\n0 @N@ NOTE " + "x" * n + "\n0 TRLR").encode())
+            return self.cli("show", "tree", "@I@", "--follow")
+        n = 1 + 16384 - len(lib["encode"](load_size(1)))
+        full = load_size(n)
+        self.assertEqual(len(lib["encode"](full)), 16384)
+        self.assertFalse(full["more"])
+        overflow = load_size(n + 1)
+        self.assertTrue(overflow["more"])
+        self.assertEqual(overflow["linked"], [])
+        self.assertEqual(overflow["record"], root)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE evidence SET body=? WHERE locator='@I@'", ("x" * 16384,))
+        self.cli("show", "tree", "@I@", "--follow", ok=False)
+
+    def test_indexed_lookup_keeps_exact_case_and_punctuation(self):
+        import runpy
+        lookup = runpy.run_path(str(tool))["record_by_id"]
+        ids = ["a-b", "a.b", "A-B", "a_b", "---", "a-bc", ".x1", "0"]
+        tree = "0 HEAD\n" + "".join(f"0 @I{i}@ INDI\n1 NAME Test\n" for i in range(5000))
+        tree += "".join(f"0 @{key}@ NOTE value{n}\n" for n, key in enumerate(ids)) + "0 TRLR"
+        self.load("gedcom", tree.encode())
+        with sqlite3.connect(self.db) as db:
+            for n, key in enumerate(ids):
+                self.assertIn(f"value{n}", lookup(db, "tree", f"@{key}@"))
+            db.set_progress_handler(lambda: 1, 5000)
+            self.assertIn("@I4999@", lookup(db, "tree", "@I4999@"))
+
+    def test_follow_keeps_one_snapshot(self):
+        import runpy
+        from unittest.mock import patch
+        self.load("gedcom", b"0 HEAD\n0 @I@ INDI\n1 SOUR @S@\n0 @S@ SOUR\n1 TITL Old\n0 TRLR")
+        with sqlite3.connect(self.db) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            show = runpy.run_path(str(tool))["show"]
+            original = show.__globals__["record_by_id"]
+            def swap(db, batch, key):
+                record = original(db, batch, key)
+                if key == "@I@":
+                    writer.execute("UPDATE evidence SET body='0 @S@ SOUR' WHERE locator='@S@'")
+                    writer.commit()
+                return record
+            with patch.dict(show.__globals__, record_by_id=swap):
+                result = show(self.db, "tree", "@I@", True)
+            self.assertIn("Old", result["linked"][0]["record"])
+            self.assertNotIn("Old", show(self.db, "tree", "@S@")["record"])
+
     def test_ranking(self):
         self.cli(
             "add",
