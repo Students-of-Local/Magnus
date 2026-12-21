@@ -546,7 +546,17 @@ fn is_hidden_element(el: ElementRef<'_>) -> bool {
             || compact.contains("visibility:hidden")
             || compact.contains("opacity:0;")
             || compact.ends_with("opacity:0")
-            || compact.contains("font-size:0")
+            || compact
+                .split(';')
+                .filter_map(|d| d.strip_prefix("font-size:"))
+                .any(|size| {
+                    static ZERO: OnceLock<Regex> = OnceLock::new();
+                    ZERO.get_or_init(|| {
+                        Regex::new(r"^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z]+|%)?(?:!important)?$")
+                            .unwrap()
+                    })
+                    .is_match(size)
+                })
             || compact.contains("height:0px;overflow:hidden")
         {
             return true;
@@ -583,7 +593,16 @@ fn render_element(
         return;
     }
 
+    // Do not flatten a block example through an inline container shortcut.
     match tag {
+        "tr" | "li" | "blockquote" | "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            if el
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .any(|e| e.value().name() == "pre") =>
+        {
+            out.push('\n');
+        }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6) as usize;
             let text = collect_inline_text(el);
@@ -598,7 +617,7 @@ fn render_element(
         }
         "pre" => {
             let start = out.len();
-            preformatted(el, out, depth);
+            preformatted(el, out);
             if out[start..].trim().is_empty() {
                 out.truncate(start);
             } else {
@@ -732,19 +751,24 @@ fn normalize_inline_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn preformatted(el: ElementRef<'_>, out: &mut String, depth: usize) {
-    for child in el.children() {
+fn preformatted(el: ElementRef<'_>, out: &mut String) {
+    let mut stack = vec![el.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
         if let Node::Text(text) = child.value() {
             out.push_str(text);
         } else if let Some(span) = ElementRef::wrap(child) {
             let tag = span.value().name();
-            if depth >= 48 || should_skip_tag(tag) || is_hidden_element(span) {
+            if should_skip_tag(tag) || is_hidden_element(span) {
                 continue;
             }
             if tag == "br" {
                 out.push('\n');
             } else {
-                preformatted(span, out, depth + 1);
+                stack.push(span.children());
             }
         }
     }
@@ -771,8 +795,20 @@ fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -
             scanned.push_str(&prose);
             if left > 0 {
                 let text = sanitize_external_text(&prose, left);
-                left -= text.chars().count();
-                markdown.push_str(&text);
+                for line in text.split_inclusive('\n') {
+                    if left > 0
+                        && ["```", "~~~"]
+                            .iter()
+                            .any(|prefix| line.trim_start().starts_with(prefix))
+                    {
+                        markdown.push('\\');
+                        left -= 1;
+                    }
+                    for ch in line.chars().take(left) {
+                        markdown.push(ch);
+                        left -= 1;
+                    }
+                }
             }
         }
         if span.is_empty() {
@@ -796,7 +832,7 @@ fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -
         } else {
             "~".repeat(3.max(tildes + 1))
         };
-        let gap = if markdown.is_empty() {
+        let gap = if markdown.is_empty() || markdown.ends_with("\n\n") {
             ""
         } else if markdown.ends_with('\n') {
             "\n"
@@ -978,6 +1014,57 @@ mod tests {
             md.trim_end(),
             "Before here\n\n~~~\ndef f():\n\ttext = '''é  \n\n\n  ```'''\n    return text  \n~~~\n\nAfter"
         );
+    }
+
+    #[test]
+    fn nested_examples_and_fractional_font_sizes_preserve_visible_code() {
+        for (open, close) in [
+            ("<ul><li>", "</li></ul>"),
+            ("<blockquote>", "</blockquote>"),
+            ("<table><tr><td>", "</td></tr></table>"),
+        ] {
+            let html = format!(
+                "{open}Before<pre>def f():\n    <span style='font-size:0.9em'>return 1</span><span style='font-size:0px'>junk</span></pre>After{close}"
+            );
+            let target = "Before\n\n```\ndef f():\n    return 1\n```";
+            assert_eq!(
+                extract_html(&html, "", target.len() - 1)
+                    .markdown
+                    .trim_end(),
+                "Before"
+            );
+            assert_eq!(extract_html(&html, "", target.len()).markdown, target);
+            assert_eq!(
+                extract_html(&html, "", 256).markdown.trim_end(),
+                format!("{target}\n\nAfter")
+            );
+        }
+        let html = format!(
+            "<pre>{}code{}</pre>",
+            "<span>".repeat(60),
+            "</span>".repeat(60)
+        );
+        assert_eq!(
+            extract_html(&html, "", 64).markdown.trim_end(),
+            "```\ncode\n```"
+        );
+    }
+
+    #[test]
+    fn adjacent_examples_share_one_separator_and_prose_cannot_open_a_fence() {
+        for limit in 19..=21 {
+            let md = extract_html("<pre>a</pre><pre>b</pre>", "", limit).markdown;
+            assert_eq!(
+                md.trim_end(),
+                if limit < 20 {
+                    "```\na\n```"
+                } else {
+                    "```\na\n```\n\n```\nb\n```"
+                }
+            );
+        }
+        let md = extract_html("<p>```</p><pre>a</pre><p>~~~</p>", "", 64).markdown;
+        assert_eq!(md.trim_end(), "\\```\n\n```\na\n```\n\n\\~~~");
     }
 
     #[test]
