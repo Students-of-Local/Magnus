@@ -23,8 +23,10 @@ pub(in crate::search) fn lookup(q: &str) -> Option<(&str, bool)> {
     let mut first = true;
     while let Some(word) = words.next() {
         let word = word
-            .trim_start_matches(['(', '[', '{', '"', '“'])
-            .trim_end_matches([')', ']', '}', '"', '”', '.', ',', ';', '!', '?']);
+            .trim_start_matches(['(', '[', '{', '"', '“', '\'', '‘', '«'])
+            .trim_end_matches([
+                ')', ']', '}', '"', '”', '.', ',', ';', '!', '?', ':', '\'', '’', '»',
+            ]);
         let prefixed = word
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("arxiv:"))
@@ -247,6 +249,53 @@ mod tests {
           <a:author><a:name>Ada</a:name></a:author>
           <a:link type="application/pdf" href="{pdf}"/></a:entry></a:feed>"#
         )
+    }
+
+    #[test]
+    fn prose_quotes_and_colons_cannot_conceal_conflicting_versions() {
+        let query = "arXiv:1706.03762v1: explain the architecture";
+        assert!(endpoint(query, 1).contains("id_list=1706.03762v1"));
+        assert_eq!(
+            frontier::plan(&["builtin:frontier".into()], query).unwrap()[5],
+            "arxiv"
+        );
+        for cited in [
+            "'arXiv:1706.03762v2'",
+            "‘arXiv:1706.03762v2’",
+            "«arXiv:1706.03762v2»",
+        ] {
+            for q in [
+                format!("Compare arXiv:1706.03762v1 with {cited}."),
+                format!("Compare {cited} with arXiv:1706.03762v1."),
+            ] {
+                assert!(lookup(&q).is_none());
+                assert!(!endpoint(&q, 1).contains("id_list="));
+            }
+        }
+    }
+
+    #[test]
+    fn keep_official_metadata_regardless_of_arrival_order() {
+        let id = "1706.03762v1";
+        let official = parse(&feed(id, "https://arxiv.org/pdf/1706.03762v1"), 1, None)
+            .unwrap()
+            .remove(0);
+        let mut other = official.clone();
+        other.source = "web".into();
+        other.meta.clear();
+        for order in [[&official, &other], [&other, &official]] {
+            let mut by_key = std::collections::HashMap::new();
+            for h in order {
+                crate::search::add_source_hits(&mut by_key, vec![h.clone()], false, None);
+            }
+            assert_eq!(by_key.len(), 1);
+            for q in ["arxiv:1706.03762", "earth"] {
+                let mut hits = crate::search::rank_hits(q, by_key.clone(), false);
+                frontier::order(q, &mut hits);
+                assert_eq!(hits[0].source, "arxiv+web");
+                assert_eq!(hits[0].meta, official.meta);
+            }
+        }
     }
 
     #[test]
