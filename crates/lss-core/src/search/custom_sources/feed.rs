@@ -39,15 +39,45 @@ fn field(node: Node<'_, '_>, name: &str) -> bool {
 
 fn content(node: Node<'_, '_>, name: &str) -> Option<String> {
     let child = node.children().find(|n| field(*n, name))?;
-    let raw = child
-        .descendants()
-        .filter(Node::is_text)
-        .filter_map(|n| n.text())
-        .collect::<String>();
-    let text = strip_simple_html_tags(&raw)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let atom = child.tag_name().namespace() == Some("http://www.w3.org/2005/Atom");
+    let mut raw = String::new();
+    // Keep text continuous across inline tags and separate blocks at both edges.
+    let mut stack = vec![(child, false)];
+    while let Some((n, closing)) = stack.pop() {
+        if n.is_text() {
+            raw.push_str(n.text()?);
+        } else if n.is_element() {
+            if matches!(
+                n.tag_name().name(),
+                "p" | "div"
+                    | "br"
+                    | "li"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "section"
+                    | "blockquote"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "hr"
+            ) {
+                raw.push(' ');
+            }
+            if !closing {
+                stack.push((n, true));
+                stack.extend(n.children().rev().map(|child| (child, false)));
+            }
+        }
+    }
+    if (atom && child.attribute("type") == Some("html")) || (!atom && name == "description") {
+        raw = strip_simple_html_tags(&raw);
+    }
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty()).then_some(text)
 }
 
@@ -55,13 +85,22 @@ fn article_link(item: Node<'_, '_>, atom: bool, base: &Url) -> Option<String> {
     item.children()
         .filter(|n| field(*n, "link"))
         .find_map(|link| {
+            let rss_url: String;
             let raw = if atom {
                 if link.attribute("rel").unwrap_or("alternate") != "alternate" {
                     return None;
                 }
                 link.attribute("href")?
             } else {
-                link.text()?
+                if link.children().any(|n| n.is_element()) {
+                    return None;
+                }
+                rss_url = link
+                    .children()
+                    .filter(Node::is_text)
+                    .filter_map(|n| n.text())
+                    .collect();
+                &rss_url
             }
             .trim();
             if raw.is_empty() || raw.contains(char::is_control) || raw.contains('\\') {
@@ -151,7 +190,13 @@ pub(super) fn parse(
             content(item, "pubDate")
         };
         let author = if atom {
-            author_name(item).or_else(|| feed_author.clone())
+            author_name(item)
+                .or_else(|| {
+                    item.children()
+                        .find(|n| field(*n, "source"))
+                        .and_then(author_name)
+                })
+                .or_else(|| feed_author.clone())
         } else {
             content(item, "creator").or_else(|| content(item, "author"))
         };
@@ -265,6 +310,35 @@ mod tests {
             )
             .unwrap()
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn atom_plain_text_blocks_and_author_precedence() {
+        let s = spec();
+        let base = endpoint(&s).unwrap();
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom"><author><name>News Desk</name></author>
+            <entry><title type="text">Using &lt;video&gt; elements</title><link href="one"/>
+                <source><author><name>Jane Smith</name></author></source>
+                <summary type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Rare lunar</p><p>observation<br/>today</p></div></summary></entry>
+            <entry><title>Another &lt;video&gt;</title><link href="two"/><author><name>Direct</name></author>
+                <source><author><name>Wrong</name></author></source></entry>
+            <entry><title type="html">Using &lt;video&gt;media&lt;/video&gt;</title><link href="three"/></entry></feed>"#;
+        let find = |q, n| parse(&s, &base, xml, q, n).unwrap();
+        let hits = find("video", 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].author.as_deref(), Some("Jane Smith"));
+        assert_eq!(hits[1].author.as_deref(), Some("Direct"));
+        assert_eq!(find("video", 1).len(), 1);
+        assert_eq!(
+            find("lunar observation today", 5)[0].snippet,
+            "Rare lunar observation today"
+        );
+        assert!(find("lunar absent", 5).is_empty());
+        let rss = "<rss><channel><item><title>Report</title><link>/news/<!-- gap -->today</link></item></channel></rss>";
+        assert_eq!(
+            parse(&s, &base, rss, "report", 1).unwrap()[0].url,
+            "https://example.org/news/today"
         );
     }
 
