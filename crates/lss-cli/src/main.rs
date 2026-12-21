@@ -784,6 +784,32 @@ fn plain_research_reports_missing_evidence() {
     assert!(summary.contains("## Crawled Pages") && !summary.contains("Primary Extracts"));
 }
 
+fn files_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            args.next();
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
+            return arg == "files";
+        }
+    }
+    false
+}
+
+#[test]
+fn only_file_command_redacts_parse_errors() {
+    for (args, expected) in [
+        ("--config files search files --bad", false),
+        ("files --limit /private", true),
+        ("--json --config foo files --bad", true),
+        ("search files --bad", false),
+    ] {
+        assert_eq!(
+            files_command(args.split_whitespace().map(Into::into)),
+            expected
+        );
+    }
+}
+
 fn main() {
     // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
     // with an 8 MiB stack so deep async command graphs never overflow on Windows.
@@ -794,7 +820,7 @@ fn main() {
         .spawn(|| {
             let cli = match Cli::try_parse() {
                 Ok(cli) => cli,
-                Err(e) if e.use_stderr() && std::env::args_os().skip(1).any(|a| a == "files") => {
+                Err(e) if e.use_stderr() && files_command(std::env::args_os().skip(1)) => {
                     return finish(
                         Err(LssError::Config(
                             "invalid arguments, see lss files --help".into(),

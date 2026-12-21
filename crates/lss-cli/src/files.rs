@@ -61,11 +61,22 @@ fn directory(meta: &fs::Metadata) -> bool {
 }
 
 fn fold(s: &str) -> String {
-    s.to_lowercase().replace('ς', "σ")
+    // Use standard-library expanding mappings (ß, ligatures), preserving
+    // dotless i. Per-character conversion avoids context-sensitive final sigma.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        if c == 'ı' {
+            out.push(c);
+        } else {
+            out.extend(c.to_uppercase().flat_map(char::to_lowercase));
+        }
+    }
+    out
 }
 
 // Reject network and device paths before attempting any file operation.
 // Windows accepts both separators and mixtures of them in UNC paths.
+#[cfg(windows)]
 fn network_path(root: &Path) -> bool {
     matches!(
         root.as_os_str().as_encoded_bytes(),
@@ -180,6 +191,7 @@ pub fn search(root: &Path, query: &str, limit: usize) -> Result<Report> {
 }
 
 fn with_workers(root: &Path, query: &str, limit: usize, workers: usize) -> Result<Report> {
+    #[cfg(windows)]
     if network_path(root) {
         return Err(LssError::Config("expected a local directory path".into()));
     }
@@ -307,6 +319,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn reject_unc_before_filesystem_access() {
         for path in [
             r"\\server\share",
@@ -318,6 +331,29 @@ mod tests {
             assert!(search(Path::new(path), "file", 1).is_err());
         }
         assert!(!network_path(Path::new(r"C:\records")));
+    }
+
+    #[test]
+    fn expansion_matches_in_both_directions_and_preserves_exact_rank() {
+        fixture("fold", |root| {
+            for file in ["Straße.txt", "STRASSE.txt.bak", "ﬁle.txt"] {
+                fs::write(root.join(file), "").unwrap();
+            }
+            for q in ["STRASSE.txt", "Straße.txt", "STRAẞE.TXT"] {
+                assert_eq!(
+                    search(root, q, 3).unwrap().paths,
+                    ["Straße.txt", "STRASSE.txt.bak"]
+                );
+            }
+            assert_eq!(search(root, "file", 1).unwrap().paths, ["ﬁle.txt"]);
+            #[cfg(unix)]
+            assert_eq!(
+                search(Path::new(&format!("/{}", root.display())), "STRASSE", 1)
+                    .unwrap()
+                    .paths,
+                ["Straße.txt"]
+            );
+        });
     }
 
     #[test]
