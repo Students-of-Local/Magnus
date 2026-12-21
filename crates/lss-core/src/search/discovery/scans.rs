@@ -6,7 +6,7 @@ use std::collections::HashSet;
 pub(crate) const SOURCE: &str = "builtin:scans";
 
 // Page namespace IDs differ by edition. Never interpolate an arbitrary host.
-fn terms(query: &str) -> Option<(&str, u64, &str)> {
+fn terms(query: &str) -> Option<(&str, u64, String)> {
     let (lang, phrase) = query.trim().split_once(' ')?;
     let ns = match lang {
         "pl" => 100,
@@ -22,7 +22,13 @@ fn terms(query: &str) -> Option<(&str, u64, &str)> {
         && phrase
             .chars()
             .all(|c| c.is_alphanumeric() || " .-'’".contains(c)))
-    .then_some((lang, ns, phrase))
+    .then(|| {
+        (
+            lang,
+            ns,
+            phrase.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+    })
 }
 
 pub(super) fn request(query: &str) -> Option<String> {
@@ -53,9 +59,14 @@ fn excerpt(raw: &str, pattern: &regex::Regex) -> Option<String> {
     if raw.len() > 256 * 1024 {
         return None;
     }
+    // Strip HTML comments before interpreting structural tags. Leave a
+    // marker so text on opposite sides cannot form a new literal match.
+    static COMMENTS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<!--.*?(?:-->|\z)").unwrap());
+    let raw = COMMENTS.replace_all(raw, "…");
     static BOUNDARY: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</?noinclude\s*>").unwrap());
-    let mut tags = BOUNDARY.find_iter(raw);
+    let mut tags = BOUNDARY.find_iter(&raw);
     let header = tags.next()?;
     let end = tags.next()?;
     if header.start() != 0 || header.as_str().starts_with("</") || !end.as_str().starts_with("</") {
@@ -80,13 +91,6 @@ fn excerpt(raw: &str, pattern: &regex::Regex) -> Option<String> {
                 }
             } else if matches!(closing.last(), Some(b'\'' | b'"')) {
                 // Quoted attribute values may include angle brackets.
-            } else if rest.starts_with(b"<!--") {
-                let Some(n) = rest.windows(3).position(|w| w == b"-->") else {
-                    cursor = text.len();
-                    return false;
-                };
-                cursor += n + 3;
-                continue;
             } else {
                 match rest[0] {
                     b'[' => closing.push(b']'),
@@ -144,7 +148,7 @@ pub(super) fn parse(query: &str, data: &Value) -> Option<Vec<SearchHit>> {
     {
         return None;
     }
-    let pattern = RegexBuilder::new(&regex::escape(phrase))
+    let pattern = RegexBuilder::new(&regex::escape(&phrase))
         .case_insensitive(true)
         .build()
         .ok()?;
@@ -204,9 +208,14 @@ mod tests {
         assert!(plan(&[SOURCE.into(), "archive".into()], q).is_err());
         assert!(plan(&["builtin:scans:other".into()], q).is_err());
         let long = format!("{}ST.\n JOHN'S 1276", "海".repeat(900));
+        let mut same_page = fixture(1, 2, "St. John's");
+        same_page["revisions"][0]["revid"] = json!(80);
+        let mut same_revision = fixture(9, 3, "St. John's");
+        same_revision["revisions"][0]["revid"] = json!(11);
         let data = answer(vec![
             fixture(2, 4, "St. John's"),
-            fixture(1, 2, "St. John's"),
+            same_page,
+            same_revision,
             fixture(1, 1, &long),
             fixture(3, 3, "StX John's"),
             fixture(4, 5, "St. John's"),
@@ -250,6 +259,29 @@ mod tests {
         );
         assert!(hits[0].snippet.contains("ST. JOHN'S 1276"));
         assert!(hits[1].url.ends_with("oldid=12"));
+    }
+
+    #[test]
+    fn ignore_commented_delimiters_before_matching_the_body() {
+        let pattern = regex::Regex::new("Dante").unwrap();
+        let header = "<noinclude><!-- </noinclude> -->Dante</noinclude>";
+        let footer = "<noinclude>Foot</noinclude>";
+        assert!(excerpt(&format!("{header}Other text{footer}"), &pattern).is_none());
+        let found = excerpt(
+            &format!("{header}Other <!-- <noinclude> --> by Dante{footer}"),
+            &pattern,
+        )
+        .unwrap();
+        assert!(found.ends_with("by Dante"));
+        assert!(!found.contains("<!--"));
+    }
+
+    #[test]
+    fn normalize_the_same_phrase_in_request_and_match() {
+        let q = "en William   of Malmesbury";
+        assert_eq!(request(q), request("en William of Malmesbury"));
+        let data = answer(vec![fixture(1, 1, "William of\nMalmesbury")]);
+        assert_eq!(parse(q, &data).unwrap().len(), 1);
     }
 
     #[test]
