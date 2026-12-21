@@ -733,7 +733,7 @@ export class LssClient {
     action: "add" | "list" | "remove" | "test";
     name?: string;
     url?: string;
-    kind?: "auto" | "html" | "json" | "opds" | "rss";
+    kind?: "auto" | "html" | "json" | "opds" | "rss" | "feed";
     category?: string;
     presets?: string[];
     itemSelector?: string;

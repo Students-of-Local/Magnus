@@ -415,7 +415,7 @@ enum SourceAction {
         /// URL template with `{query}` (e.g. "https://catalog.example.org/search?q={query}") or base URL
         #[arg(long)]
         url: String,
-        /// Parser mode: auto (default), html, json, opds, or rss
+        /// Parser mode: auto (default), html, json, opds, rss, or feed (fixed public RSS or Atom URL)
         #[arg(long, default_value = "auto")]
         kind: String,
         /// Category label (catalog, web, commerce, paper, forum)

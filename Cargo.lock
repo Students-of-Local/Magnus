@@ -1944,6 +1944,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "roxmltree",
  "scraper",
  "serde",
  "serde_json",
