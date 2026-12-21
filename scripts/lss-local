@@ -148,7 +148,8 @@ def boundary(text):
         address = ipaddress.ip_address(text)
     except ValueError:
         if "@" in text:
-            left = r"(?<![\w@.!#$%&'*+/=?^~`{|}-])"
+            # A labeled email field can follow '=' even though '=' is valid in a local part.
+            left = r"(?:(?<![\w@.!#$%&'*+/=?^~`{|}-])|(?i:(?<=\bemail=)|(?<=\bmail=)))"
         elif re.fullmatch(r"[+()0-9. -]+", text):
             # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
             return re.compile(left + re.escape(text) + right), "phone"

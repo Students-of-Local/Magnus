@@ -33,6 +33,17 @@ def node(parent, text="SENTINEL", **extra):
     return {"parent": parent, "message": {**msg, **extra}}
 
 
+def test_identifier_fields(folder):
+    path = folder / "incident.txt"
+    path.write_text("email=a@example.org src:192.0.2.1 +44 20 7946 0958\n"
+                    "name=a@example.org workemail=a@example.org foo%a@example.org\n"
+                    "MAIL=a@example.org 7946 0958\n", encoding="utf-8")
+    call("build", path)
+    for value, expected in [("a@example.org", [1, 3]), ("192.0.2.1", [1]),
+                            ("7946 0958", [3]), ("20 7946 0958", []), ("+44 20 7946 0958", [1])]:
+        assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
+
+
 with tempfile.TemporaryDirectory() as root:
     folder = Path(root).resolve()
     db = folder / "private" / "snapshot.db"
@@ -113,6 +124,7 @@ with tempfile.TemporaryDirectory() as root:
     assert db.read_bytes() == snapshot
     assert call("search", "lunar")["hits"]
 
+    test_identifier_fields(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()
     second.write_bytes(notes.read_bytes())
