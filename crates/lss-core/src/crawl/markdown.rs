@@ -39,11 +39,12 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
     // Choose main content container if available, otherwise fall back to <body>.
     let root = find_main_container(&doc);
     let mut raw_md = String::with_capacity(html.len().min(32_768) / 2);
+    let mut examples = Vec::new();
     if let Some(el) = root {
-        render_element(el, base.as_ref(), &mut raw_md, 0);
+        render_element(el, base.as_ref(), &mut raw_md, &mut examples, 0);
     }
 
-    let cleaned_ws = collapse_blank_lines(&raw_md);
+    let (cleaned_ws, markdown) = format_blocks(&raw_md, &examples, max_markdown_chars);
     let mut injection_warnings = detect_prompt_injection_signals(&cleaned_ws);
     // Also run the ultrafast SIMD Aho-Corasick prompt-injection scanner for expanded coverage.
     let simd_scan =
@@ -60,7 +61,6 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
                 .to_string(),
         );
     }
-    let markdown = sanitize_external_text(&cleaned_ws, max_markdown_chars);
 
     let challenge_detected = detect_challenge(&title, &cleaned_ws, html);
     let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
@@ -568,7 +568,13 @@ fn html_contains_hidden_injection_trap(doc: &Html) -> bool {
     false
 }
 
-fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, depth: usize) {
+fn render_element(
+    el: ElementRef<'_>,
+    base: Option<&Url>,
+    out: &mut String,
+    examples: &mut Vec<std::ops::Range<usize>>,
+    depth: usize,
+) {
     if depth > 48 {
         return;
     }
@@ -591,12 +597,13 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
             return;
         }
         "pre" => {
-            let code: String = el.text().collect();
-            let trimmed = code.trim();
-            if !trimmed.is_empty() {
-                out.push_str("\n\n```\n");
-                out.push_str(trimmed);
-                out.push_str("\n```\n\n");
+            let start = out.len();
+            preformatted(el, out, depth);
+            if out[start..].trim().is_empty() {
+                out.truncate(start);
+            } else {
+                examples.push(start..out.len());
+                out.push('\n');
             }
             return;
         }
@@ -673,7 +680,7 @@ fn render_element(el: ElementRef<'_>, base: Option<&Url>, out: &mut String, dept
             }
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    render_element(child_el, base, out, depth + 1);
+                    render_element(child_el, base, out, examples, depth + 1);
                 }
             }
             _ => {}
@@ -723,6 +730,97 @@ fn collect_inline_text(el: ElementRef<'_>) -> String {
 
 fn normalize_inline_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn preformatted(el: ElementRef<'_>, out: &mut String, depth: usize) {
+    for child in el.children() {
+        if let Node::Text(text) = child.value() {
+            out.push_str(text);
+        } else if let Some(span) = ElementRef::wrap(child) {
+            let tag = span.value().name();
+            if depth >= 48 || should_skip_tag(tag) || is_hidden_element(span) {
+                continue;
+            }
+            if tag == "br" {
+                out.push('\n');
+            } else {
+                preformatted(span, out, depth + 1);
+            }
+        }
+    }
+}
+
+// Only the DOM renderer marks a span as code. Page text cannot spoof a boundary.
+// Keep scanning the complete visible text even when the output budget ends early.
+fn format_blocks(raw: &str, examples: &[std::ops::Range<usize>], limit: usize) -> (String, String) {
+    if examples.is_empty() {
+        let prose = collapse_blank_lines(raw);
+        let markdown = sanitize_external_text(&prose, limit);
+        return (prose, markdown);
+    }
+    let mut scanned = String::with_capacity(raw.len());
+    let mut markdown = String::with_capacity(limit.min(raw.len()));
+    let mut left = limit;
+    let mut cursor = 0;
+    for span in examples
+        .iter()
+        .chain(std::iter::once(&(raw.len()..raw.len())))
+    {
+        let prose = collapse_blank_lines(&raw[cursor..span.start]);
+        if !prose.is_empty() {
+            scanned.push_str(&prose);
+            if left > 0 {
+                let text = sanitize_external_text(&prose, left);
+                left -= text.chars().count();
+                markdown.push_str(&text);
+            }
+        }
+        if span.is_empty() {
+            break;
+        }
+        let raw_code = &raw[span.clone()];
+        cursor = span.end;
+        scanned.push_str("\n\n");
+        scanned.push_str(raw_code);
+        scanned.push_str("\n\n");
+        if left == 0 {
+            continue;
+        }
+        let code = sanitize_external_text(raw_code, usize::MAX);
+        // Choose the shorter safe fence after stripping invisible characters.
+        let longest = |c| code.split(|x| x != c).map(str::len).max().unwrap_or(0);
+        let ticks = longest('`');
+        let tildes = longest('~');
+        let fence = if ticks <= 2 || ticks <= tildes {
+            "`".repeat(3.max(ticks + 1))
+        } else {
+            "~".repeat(3.max(tildes + 1))
+        };
+        let gap = if markdown.is_empty() {
+            ""
+        } else if markdown.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let end = if code.ends_with('\n') { "" } else { "\n" };
+        let size = gap.len() + 2 * fence.len() + 1 + code.chars().count() + end.len();
+        if size > left {
+            // Do not present a truncated program as a complete example.
+            left = 0;
+            continue;
+        }
+        for part in [gap, &fence, "\n", &code, end, &fence] {
+            markdown.push_str(part);
+        }
+        left -= size;
+        if cursor < raw.len() && left > 0 {
+            let space = left.min(2);
+            markdown.push_str(&"\n\n"[..space]);
+            left -= space;
+        }
+    }
+    (scanned, markdown)
 }
 
 fn collapse_blank_lines(input: &str) -> String {
@@ -871,6 +969,28 @@ fn detect_js_shell(markdown: &str, doc: &Html) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_code_keeps_indentation_and_uses_a_safe_fence() {
+        let html = "<p>  Before   here </p><pre><code><span>def</span> f():<br>\ttext = '''é  \n\n\n  `&#8203;``'''\n    <span hidden>junk</span><script>bad()</script>return text  \n</code></pre><p> After </p>";
+        let md = extract_html(html, "https://example.org", 500).markdown;
+        assert_eq!(
+            md.trim_end(),
+            "Before here\n\n~~~\ndef f():\n\ttext = '''é  \n\n\n  ```'''\n    return text  \n~~~\n\nAfter"
+        );
+    }
+
+    #[test]
+    fn incomplete_code_never_leaves_a_dangling_fence() {
+        let html = "<pre>  α\n  β</pre>";
+        let expected = "```\n  α\n  β\n```";
+        let size = expected.chars().count();
+        for limit in 0..=size + 1 {
+            let md = extract_html(html, "https://example.org", limit).markdown;
+            assert!(md.chars().count() <= limit);
+            assert_eq!(md.trim_end(), if limit < size { "" } else { expected });
+        }
+    }
 
     #[test]
     fn distinguish_delayed_primary_articles_from_stable_chrome() {
