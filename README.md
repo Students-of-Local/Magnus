@@ -135,6 +135,12 @@ LSS sends the public title, author or ISBN to [Open Library](https://openlibrary
 
 Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. Search it with `python3 -I scripts/lss-evidence --db shelf.db search --local --batch shelf "Middlemarch"`. The local database is unencrypted.
 
+## Find a particular arXiv paper or PDF
+
+Use compact search with `{"query":"arXiv:1706.03762"}` or run `lss search --sources builtin:frontier --json -- "arXiv:1706.03762v1 filetype:pdf"`. A single modern identifier goes directly to arXiv. Include a version to pin the record. With other words, mark the number with `arXiv:` to keep broader discovery alongside the lookup.
+
+Check the version in the link. The PDF must appear in the publisher feed for that same record and version. The result links to the abstract by default and to the PDF with `filetype:pdf`. A preprint alone does not establish peer review.
+
 ## Trace a Hugging Face repository to a paper and back
 
 Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.

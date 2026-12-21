@@ -598,7 +598,13 @@ pub async fn meta_search(
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
                     "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
-                    "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
+                    "arxiv" => {
+                        let mut rows = archives::search_arxiv(&c, &q, per_source).await?;
+                        if filters.filetype.as_deref() == Some("pdf") {
+                            archives::papers::pdfs(&mut rows);
+                        }
+                        Ok(rows)
+                    },
                     "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
                     "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
                     "loc" | "library_of_congress" => {
