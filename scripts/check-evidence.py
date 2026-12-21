@@ -214,6 +214,30 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.load("csv", b"x" * n + b"\ny", ok=n == 2048)
         self.load("csv", b"x" * 2048 + b"\n" + b"y\n" * 8200, ok=False)
 
+    def test_reject_malformed_exports_without_overwriting(self):
+        self.load("csv", b'Name,Text\nAda,"a ""quoted""\nword"')
+        for bad in [b'name\nstray"quote', b'na"me\nword', b'x\n"close"extra']:
+            self.load("csv", bad, ok=False)
+        self.assertEqual(self.cli("search", "--local", "quoted")["hits"][0]["locator"], "lines 2-3")
+        tree = b"0 HEAD\n0 @www.example@ INDI\n1 NAME Ada\n0 @F@ FAM\n1 CHIL @www.example@\n0 TRLR"
+        self.load("gedcom", tree)
+        for bad in [tree.replace(b"0 @F@", b"00 @F@"), tree.replace(b"1 NAME", b"01 NAME")]:
+            self.load("gedcom", bad, ok=False)
+        self.assertIn("CHIL @www.example@", self.cli("show", "tree", "@F@")["record"])
+        self.assertIn("NAME Ada", self.cli("show", "tree", "@www.example@")["record"])
+
+    def test_redact_across_note_lines_and_on_parser_errors(self):
+        self.load("notes", b'password:\r\nsecretvalue\r\n"token":\n\nsecretvalue\nlandmark')
+        self.assertNotIn(b"secretvalue", self.db.read_bytes())
+        self.assertEqual(self.cli("search", "--local", "secretvalue")["hits"], [])
+        self.assertEqual(self.cli("search", "--local", "landmark")["hits"][0]["locator"], "line 6")
+        self.cli("import", "a", "--format", "secretvalue", ok=False)
+        for option in ["--source", "--limit"]:
+            self.cli("search", "a", option, "secretvalue", ok=False)
+        self.db = self.db.with_name("public.db")
+        self.cli("add", "a", doc=clip)
+        self.assertTrue(self.cli("search", "hammer", "--l", "1")["hits"])
+
     def test_ranking(self):
         self.cli(
             "add",

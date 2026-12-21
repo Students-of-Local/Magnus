@@ -24,17 +24,26 @@ def require(condition):
         raise ValueError
 
 
-def clean(text):
-    require(isinstance(text, str))
-    text = unicodedata.normalize("NFC", text)
-    text = "".join(c for c in text if c.isprintable() or c.isspace())
-    text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
-    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
-    text = re.sub(
+def redact_fields(text):
+    # Preserve physical line numbers even if the value starts on a later line.
+    return re.sub(
         r"""(?im)\b(?:bearer\s+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
-        "[redacted]",
+        lambda m: "[redacted]" + "\n" * m[0].count("\n"),
         text,
     )
+
+
+def printable(text):
+    require(isinstance(text, str))
+    text = unicodedata.normalize("NFC", text)
+    return "".join(c for c in text if c.isprintable() or c.isspace())
+
+
+def clean(text):
+    text = printable(text)
+    text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
+    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
+    text = redact_fields(text)
     text = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[a-z0-9._-]{12,}", "[redacted]", text)
     return " ".join(text.split())
 
@@ -156,6 +165,11 @@ LOCAL = ("notes", "csv", "gedcom")
 PUBLIC = ("youtube", "reddit", "web")
 
 
+def safe_id(key):
+    # A www. prefix inside a delimited record ID is not a link.
+    return bool(re.fullmatch(XREF, key)) and clean(key.replace(".", "_")) == key.replace(".", "_")
+
+
 def tree(text):
     lines = iter(text)
     require(next(lines, "").rstrip("\r\n") == "0 HEAD")
@@ -163,7 +177,7 @@ def tree(text):
     key, kind, body, level = None, "HEAD", [], 0
     for line in lines:
         line = line.rstrip("\r\n")
-        match = re.fullmatch(rf"([0-9]{{1,2}}) (?:({XREF}) )?([A-Z_][A-Z0-9_]*)(?: (.*))?", line)
+        match = re.fullmatch(rf"(0|[1-9][0-9]?) (?:({XREF}) )?([A-Z_][A-Z0-9_]*)(?: (.*))?", line)
         require(match and int(match[1]) <= level + 1)
         level = int(match[1])
         if level == 0:
@@ -174,19 +188,47 @@ def tree(text):
                 require(next(lines, None) is None)
                 return
             key, kind, body = match[2], match[3], []
-            require(kind not in {"HEAD", "TRLR"} and key and key not in seen and clean(key) == key)
+            require(kind not in {"HEAD", "TRLR"} and key and key not in seen and safe_id(key))
             seen.add(key)
         else:
             require(not match[2])
             if kind == "HEAD" and match[3] == "CHAR":
                 require(match[4] == "UTF-8")
-        body.append(clean(line))
+        # Keep definitions and exact pointer values separate from prose.
+        value = match[4] or ""
+        if value and not safe_id(value):
+            value = clean(value)
+        body.append(" ".join(part for part in (match[1], match[2], match[3], value) if part))
     raise ValueError
+
+
+def csv_lines(text):
+    # csv.reader(strict=True) accepts a stray quote inside an unquoted
+    # field. Check quote positions and cap columns before allocating a row.
+    start, quoted, count = True, False, 1
+    for line in text:
+        for c in line:
+            if c == '"':
+                require(quoted or start)
+                quoted = not quoted
+                start = not quoted  # a second quote escapes the first
+            elif not quoted:
+                start = c in ",\r\n"
+                if c == ",":
+                    count += 1
+                    require(count <= 128)
+                elif c in "\r\n":
+                    count = 1
+        yield line
+    require(not quoted)
 
 
 def local_rows(raw, fmt):
     require(b"\0" not in raw)
-    text = io.StringIO(raw.decode("utf-8-sig"), newline="")
+    content = raw.decode("utf-8-sig")
+    if fmt == "notes":
+        content = redact_fields(printable(content).replace("\r\n", "\n").replace("\r", "\n"))
+    text = io.StringIO(content, newline="")
     if fmt == "gedcom":
         yield from tree(text)
     elif fmt == "notes":
@@ -194,7 +236,7 @@ def local_rows(raw, fmt):
             if body := clean(line):
                 yield "", body, f"line {number}"
     else:
-        reader = csv.reader(text, strict=True)
+        reader = csv.reader(csv_lines(text), strict=True)
         names = [clean(name) for name in next(reader, [])]
         require(1 <= len(names) <= 128 and all(names) and sum(map(len, names)) <= 2048)
         require(len(set(n.casefold() for n in names)) == len(names))
@@ -208,7 +250,7 @@ def local_rows(raw, fmt):
 
 
 def show(path, batch, key):
-    require(re.fullmatch(XREF, key))
+    require(safe_id(key))
     with open_db(path, False, True) as db:
         row = db.execute(
             "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?", (batch, key)
@@ -281,8 +323,13 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise SystemExit("Check the LSS response or local command arguments. See --help.") from None
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     actions = parser.add_subparsers(dest="action", required=True)
     add = actions.add_parser("add", help="replace one named batch with LSS JSON on stdin")
@@ -299,7 +346,7 @@ def main():
     find.add_argument("query")
     find.add_argument("--source", choices=PUBLIC + LOCAL)
     find.add_argument("--phrase", action="store_true")
-    find.add_argument("--limit", type=int, default=4)
+    find.add_argument("--limit", "--l", type=int, default=4)
     a = parser.parse_args()
     try:
         if a.action == "search":
