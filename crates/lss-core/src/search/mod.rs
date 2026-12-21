@@ -4,6 +4,7 @@ pub mod assets;
 pub(crate) mod community;
 pub mod custom_sources;
 pub mod datasets;
+pub(crate) mod editions;
 pub(crate) mod frontier;
 pub mod knowledge;
 mod law;
@@ -81,6 +82,10 @@ impl Default for SearchOptions {
             with_highlights: false,
         }
     }
+}
+
+pub(crate) fn preserve_source_order(sources: &[String]) -> bool {
+    editions::selected(sources) || community::explicit(sources)
 }
 
 fn charges_bing(source: &str) -> bool {
@@ -335,7 +340,10 @@ pub async fn meta_search(
     );
     community::check(&opts.sources, &parsed_q.clean_query)?;
     let wide = frontier::selected(&opts.sources);
-    let sources = if wide {
+    let pair = editions::plan(&opts.sources, &parsed_q.clean_query)?;
+    let sources = if pair.is_some() {
+        vec![opts.sources[0].trim().to_ascii_lowercase()]
+    } else if wide {
         frontier::plan(&opts.sources, &parsed_q.clean_query)?
     } else {
         expand_sources(&opts.sources, cfg)
@@ -364,7 +372,8 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = wide
+    let effective_no_cache = pair.is_some()
+        || wide
         || opts.no_cache
         || transport.private_mode
         || (sources.iter().any(|s| s == "reddit")
@@ -507,6 +516,12 @@ pub async fn meta_search(
                         law::search(code,&q,per_source,async |url| {
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                         }).await
+                    }
+                    _ if pair.is_some() => {
+                        let route = pair.expect("validated language pair");
+                        let url = route.request(&q, per_source);
+                        let body = crate::http::fetch_bounded_with_transport(&c,url.as_str(),&cfg_clone.network,None,via_tor_flag,priv_flag).await?;
+                        route.parse(body, per_source)
                     }
                     "wikipedia" => web::search_wikipedia(&c, &q, per_source).await,
                     "hn" => web::search_hn(&c, &q, per_source).await,
@@ -797,7 +812,7 @@ pub async fn meta_search(
 
     let mut reranked_with_liquid = false;
 
-    if !community::explicit(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
+    if !preserve_source_order(&opts.sources) && opts.rerank_with_liquid && !fused.is_empty() {
         let top_n = fused.len().min(15);
         if liquid::rerank_hits_with_d1(
             &parsed_q.clean_query,
@@ -895,7 +910,7 @@ async fn collect_sources(
         let Some((hits, diag)) = next_item else {
             break;
         };
-        if total_sources == 1 && community::explicit(&opts.sources) {
+        if total_sources == 1 && preserve_source_order(&opts.sources) {
             let ranked = hits
                 .into_iter()
                 .filter(|h| filters.is_none_or(|q| q.matches_hit(h)))
