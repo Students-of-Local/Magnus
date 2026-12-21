@@ -58,10 +58,14 @@ fn quantity(word: &str) -> Option<&'static str> {
     }
 }
 
+fn numeric(first: &str) -> bool {
+    first.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
 pub(super) fn request(q: &str) -> Option<String> {
     let mut parts = q.split_whitespace();
     let first = parts.next()?;
-    if first.starts_with(|c: char| c.is_ascii_digit()) {
+    if numeric(first) {
         let id = first.replace('-', "");
         if registry(&id)? != first {
             return None;
@@ -70,8 +74,14 @@ pub(super) fn request(q: &str) -> Option<String> {
         return (q.len() <= 128 && parts.all(|w| w.bytes().all(|b| b.is_ascii_alphanumeric())))
             .then(|| record(&id));
     }
+    // Numeric locants are part of names. Reserve temperature selectors for CAS lookups.
+    static NAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(?:[0-9]{1,2}(?:,[0-9]{1,2})*-)?[A-Za-z]").unwrap());
     if q.len() > 80
-        || !q.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !NAME.is_match(q)
+        || q.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| quantity(w).is_some())
         || !q
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b" (),-".contains(&c))
@@ -86,11 +96,15 @@ pub(super) fn request(q: &str) -> Option<String> {
 }
 
 fn text(el: ElementRef<'_>) -> String {
-    el.text()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut raw = String::new();
+    for node in el.descendants() {
+        match node.value() {
+            scraper::Node::Text(s) => raw.push_str(s),
+            scraper::Node::Element(e) if e.name() == "br" => raw.push(' '),
+            _ => {}
+        }
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn candidate(name: &str, cas: &str) -> Option<SearchHit> {
@@ -117,7 +131,7 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
     let sel = |s| Selector::parse(s).unwrap();
     let mut parts = query.split_whitespace();
     let first = parts.next()?;
-    let measurement = first.starts_with(|c: char| c.is_ascii_digit());
+    let measurement = numeric(first);
     let mut hits = Vec::new();
     let selector = sel("h1#Top");
     let mut headings = doc.select(&selector);
@@ -130,11 +144,22 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
             return None;
         }
         for item in doc.select(&sel("ol > li")) {
-            let href = item.select(&sel("a")).next()?.attr("href")?;
+            let link = item.select(&sel("a")).next()?;
+            let label = text(item);
+            let name = text(link);
+            let formula = label
+                .strip_prefix(&name)?
+                .trim()
+                .strip_prefix('(')?
+                .strip_suffix(')')?;
+            if name.is_empty() || formula.trim().is_empty() {
+                return None;
+            }
+            let href = link.attr("href")?;
             let id = href
                 .strip_prefix("/cgi/cbook.cgi?ID=C")?
                 .strip_suffix("&Units=SI&Mask=4")?;
-            hits.push(candidate(&text(item), &registry(id)?)?);
+            hits.push(candidate(&label, &registry(id)?)?);
         }
         let count = hits.len();
         hits.truncate(limit);
@@ -154,8 +179,10 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
         if let Some(id) = value.strip_prefix("CAS Registry Number: ") {
             ids.push(id.to_owned());
         }
-        if let Some(f) = value.strip_prefix("Formula: ") {
-            formula = Some(f.to_owned());
+        if let Some(f) = value.strip_prefix("Formula: ")
+            && formula.replace(f.to_owned()).is_some()
+        {
+            return None;
         }
     }
     let [cas] = ids.as_slice() else { return None };
@@ -173,27 +200,48 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
     }
     let term = quantity(parts.next()?)?;
     let filters = parts.collect::<Vec<_>>();
-    let table = doc
-        .select(&sel("table.data[aria-label='One dimensional data']"))
-        .find(|t| {
-            t.prev_siblings()
-                .filter_map(ElementRef::wrap)
-                .find(|e| e.value().name() == "h2")
-                .is_some_and(|e| {
-                    e.attr("id") == Some("Thermo-Phase") && text(e) == "Phase change data"
-                })
-        })?;
+    let selector = sel("table.data[aria-label='One dimensional data']");
+    let mut tables = doc.select(&selector).filter(|t| {
+        t.prev_siblings()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "h2")
+            .is_some_and(|e| e.attr("id") == Some("Thermo-Phase") && text(e) == "Phase change data")
+    });
+    let table = tables.next()?;
+    if tables.next().is_some() {
+        return None;
+    }
     static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^[0-9]+(?:\.[0-9]*)?(?: ± [0-9]+(?:\.[0-9]*)?)?$").unwrap()
     });
+    // Only accept the WebBook's simple cells. Never join hidden digits into a value.
     if table
-        .select(&sel(
-            "table, [rowspan], [colspan], [hidden], script, style, template",
-        ))
-        .next()
-        .is_some()
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .chain(std::iter::once(table))
+        .any(|e| {
+            e.attr("hidden").is_some()
+                || e.attr("aria-hidden").is_some()
+                || e.attr("style").is_some()
+        })
     {
         return None;
+    }
+    for e in table.select(&sel("*")) {
+        if !matches!(
+            e.value().name(),
+            "thead" | "tbody" | "tr" | "th" | "td" | "a" | "sub" | "sup" | "br" | "em" | "i" | "b"
+        ) || ["rowspan", "colspan", "hidden", "aria-hidden"]
+            .iter()
+            .any(|a| e.attr(a).is_some())
+            || !matches!(
+                e.attr("style"),
+                None | Some("text-align: left;" | "text-align: right;" | "text-align: center;")
+            )
+            || !matches!(e.attr("class"), None | Some("cal" | "exp" | "right-nowrap"))
+        {
+            return None;
+        }
     }
     let mut header = false;
     let mut matched = 0;
@@ -226,7 +274,12 @@ pub(super) fn parse(query: &str, body: &[u8], limit: usize) -> Option<Vec<Search
         if symbol != term {
             continue;
         }
-        if !VALUE.is_match(value) || unit != "K" || reference.is_empty() || method.is_empty() {
+        if cells[1].children().any(|n| !n.value().is_text())
+            || !VALUE.is_match(value)
+            || unit != "K"
+            || reference.is_empty()
+            || method.is_empty()
+        {
             return None;
         }
         if !filters.iter().all(|word| {
@@ -293,6 +346,7 @@ mod tests {
         let names = r#"<h1>Search Results</h1><ol>
         <li><a href="/cgi/cbook.cgi?ID=C7782390&amp;Units=SI&amp;Mask=4">Example</a> (D<sub>2</sub>)
         <li><a href="/cgi/cbook.cgi?ID=C16873179&amp;Units=SI&amp;Mask=4">Example</a> (D)</ol>"#;
+        assert!(parse("Example", names.replace(" (D)</ol>", "</ol>").as_bytes(), 5).is_none());
         let found = parse("Example", names.as_bytes(), 5).unwrap();
         assert_eq!(found[0].title, "Example (D2)");
         assert_eq!(found[1].title, "Example (D)");
@@ -343,7 +397,6 @@ mod tests {
                 "{from}"
             );
         }
-        assert!(parse(EQ, &vec![b' '; 1_000_001], 5).is_none());
     }
 
     #[tokio::test]
@@ -371,5 +424,59 @@ mod tests {
         let (bad, good) = tokio::join!(biased;first,second);
         assert!(bad.is_err());
         assert_eq!(good.unwrap()[0].meta["value"], "19.99 ± 0.01");
+    }
+
+    #[test]
+    fn locants_are_names_and_measurements_never_become_name_queries() {
+        for q in [
+            "deuterium triple equilibrium",
+            "d2 TRIPLE",
+            "water critical",
+            "7732-18-6 boil",
+            "normal, fusion",
+        ] {
+            assert!(request(q).is_none(), "{q}");
+        }
+        for q in ["1,2-dichloroethane", "2-propanol"] {
+            assert!(request(q).unwrap().contains("?Name="));
+            assert!(
+                parse(q, PAGE.as_bytes(), 1).unwrap()[0]
+                    .snippet
+                    .starts_with("CAS ")
+            );
+        }
+    }
+
+    #[test]
+    fn only_unambiguous_visible_records() {
+        for (from, to) in [
+            ("20.000", "2<span style='display:none'>9</span>0.000"),
+            ("20.000", "20<br>000"),
+            ("equilibrium", "<i aria-hidden='true'>equilibrium</i>"),
+            (
+                "normal",
+                "<span style='display:none'>equilibrium</span>normal",
+            ),
+            ("Formula: D", "Formula: X</li><li>Formula: D"),
+        ] {
+            assert!(
+                parse(EQ, PAGE.replace(from, to).as_bytes(), 1).is_none(),
+                "{to}"
+            );
+        }
+        let extra = format!("{PAGE}<table {}", PAGE.split_once("<table ").unwrap().1);
+        assert!(parse(EQ, extra.as_bytes(), 1).is_none());
+        let broken = PAGE.replace("equilibrium D2", "equilibrium<br>D2");
+        assert_eq!(
+            parse("7782-39-0 triple equilibrium D2", broken.as_bytes(), 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut valid = PAGE.as_bytes().to_vec();
+        valid.resize(1_000_000, b' ');
+        assert_eq!(parse(EQ, &valid, 1).unwrap().len(), 1);
+        valid.push(b' ');
+        assert!(parse(EQ, &valid, 1).is_none());
     }
 }
