@@ -437,10 +437,14 @@ pub async fn meta_search(
         network.allow_private_urls = false;
     }
     let books = discovery && sources[0] == discovery::books::SOURCE;
-    if books {
+    let nist = discovery && sources[0] == discovery::phase::SOURCE;
+    if books || nist {
         network.max_redirects = 0;
         network.allow_private_urls = false;
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
+    }
+    if nist {
+        network.max_body_bytes = network.max_body_bytes.min(1_000_000);
     }
     let client = build_client_with_privacy(
         &network,
@@ -475,6 +479,7 @@ pub async fn meta_search(
         };
         let c = client.clone();
         let cfg_clone = cfg.clone();
+        let webbook = nist.then_some(&network);
         let tr = opts.time_range.clone();
         let pool_clone = proxy_pool.cloned();
         let proxy_clone = transport.proxy_url.clone();
@@ -569,7 +574,7 @@ pub async fn meta_search(
                         }).await
                     }
                     _ if discovery => discovery::search(&src_name,&q,per_source,async |url|{
-                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                        crate::http::fetch_bounded_with_transport(&c,&url,webbook.unwrap_or(&cfg_clone.network),None,via_tor_flag,priv_flag).await
                     }).await,
                     _ if pair.is_some() => {
                         let route = pair.expect("validated language pair");
@@ -896,7 +901,7 @@ pub async fn meta_search(
     fused.truncate(opts.limit.max(1));
 
     // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
-    if opts.with_highlights && !fused.is_empty() {
+    if opts.with_highlights && !nist && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {
             use_proxy: opts.use_proxy,

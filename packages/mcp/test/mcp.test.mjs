@@ -339,6 +339,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query.startsWith("7782-39-0")) {
+        assert.deepEqual(body.sources, ["builtin:nist"]);
+        const record = { title:"D2 (7782-39-0)", source:"builtin:nist",
+          url:"https://webbook.nist.gov/cgi/cbook.cgi?ID=C7782390&Mask=4#Thermo-Phase",
+          snippet:"Ttriple 18.69 K " + "x".repeat(255) + " equilibrium", meta:{ matching_rows: 6 } };
+        res.end(JSON.stringify({ diagnostics:[{ source:record.source, ok:true }], hits:[record,
+          {...record, url:"https://other.org/"}, {...record, snippet:"x".repeat(9000)}] }));
+        return;
+      }
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
@@ -497,6 +506,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    const nist = await call("search", { query: "7782-39-0 triple equilibrium", kind: "nist" });
+    assert.equal(nist.omitted, 2);
+    assert.equal(nist.hits[0].matching_rows, 6);
+    assert.ok(nist.hits[0].snippet.endsWith(" equilibrium"));
     const scan = (await call("search", { query: "en William of Malmesbury", kind: "scans" })).hits[0];
     assert.ok(scan.title.endsWith(".djvu/43"));
     assert.equal(scan.language, "en");
