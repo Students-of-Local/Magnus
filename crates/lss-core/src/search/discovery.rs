@@ -1,6 +1,7 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 pub(super) mod books;
 mod hub;
+pub(super) mod pinpoint;
 mod records;
 pub(super) mod scans;
 mod sites;

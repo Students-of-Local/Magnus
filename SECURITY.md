@@ -2,11 +2,11 @@
 
 ## Reporting a Vulnerability
 
-Report security issues privately via GitHub Security Advisories on `Students-of-Local/local-studio-search`, or open a private disclosure to the repository maintainers. Do not open public issues for unpatched SSRF, injection, or credential-handling bugs.
+Report security issues privately via GitHub Security Advisories on `Students-of-Local/magnus`, or open a private disclosure to the repository maintainers. Do not open public issues for unpatched SSRF, injection, or credential-handling bugs.
 
 ## Security Boundaries
 
-Local Studio Search enforces seven defensive defaults:
+Magnus enforces seven defensive defaults:
 
 1. **Socket-time SSRF, redirect-hop, and `.onion` DNS-leak protection (fail-closed):** Every outbound HTTP client attaches a socket-connect-time DNS resolver (`SafePublicResolver`) and a per-hop redirect validator (`redirect::Policy::custom`). Both block loopback (`127.0.0.0/8`, `::1`), RFC 1918 private networks, CGNAT/Tailscale (`100.64.0.0/10`), link-local/cloud metadata (`169.254.169.254`), IPv4-mapped IPv6 private addresses, and `.local`/`.internal` hostnames before a single packet is sent, eliminating DNS-rebinding TOCTOU and redirect-to-localhost SSRF bypasses unless `allow_private_urls = true` or `LSS_ALLOW_PRIVATE_URLS=1` is set explicitly. `.onion` hostnames are blocked at both URL validation and socket DNS layers unless `--tor` (`socks5h://`) is active.
 2. **Private search & zero-trace transport fail-closed (`--private` / `--tor`):** Private mode enforces Tor SOCKS5h or a verified proxy across all commands (including Wayback fallback), refuses direct IP fallback, disables on-disk caching (`LSS_NO_CACHE=1` and `lss cache clear` also supported), strips 25+ cross-site tracking parameters (`utm_*`, `fbclid`, `gclid`, `twclid`, `mkt_tok`, `si`, etc.), strips `Referer` and `Sec-CH-UA*` fingerprint headers, uses a uniform privacy-neutral User-Agent, and sends `DNT: 1` and `Sec-GPC: 1`.

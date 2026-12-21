@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -441,6 +441,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.deepEqual(body, { url: video, lang: "en", query: "ocean spray" });
       res.end(JSON.stringify({ cues: [{ start_ms: 1120, end_ms: 3700, text: "ocean spray" }] }));
     } else {
+      if (body.url === url + "?shell") {
+        res.end(JSON.stringify({ status: 200, final_url: url, markdown: "Loading...", js_heavy_detected: true }));
+        return;
+      }
       assert.equal(body.fallback_archive, false);
       if (body.url === url + "?manual") {
         const guide = "https://auth.example.org/manual_(2026).pdf";
@@ -490,6 +494,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    assert.match((await call("read", {url: url + "?shell"}, true)).error, /still loading/);
+    assert.match((await call("read", {url: url + "?shell", find: "Folio Seven"}, true)).error, /still loading/);
     for (const options of [{ fast: true }, {}, { fast: false }]) {
       const reply = await call("search", { query: "topic", ...options });
       assert.deepEqual(reply.failed, ["ddg"]);
@@ -650,4 +656,52 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await client.close();
     server.close();
   }
+});
+
+test("renderer samples the article with a bounded clock", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const source = readFileSync(new URL("../../../crates/lss-core/src/crawl/settle.js", import.meta.url), "utf8");
+  async function capture(content, busy = () => false, kind = "nested") {
+    let now = 0;
+    const article = { get innerText() { return content(now); },
+      closest: () => null, querySelectorAll: () => busy(now) ? [{closest: () => null}] : [] };
+    const heading = { innerText: "Permanent heading", closest: () => null,
+      querySelectorAll: s => s === "article" ? [article] : [] };
+    const hidden = { ...heading, checkVisibility: () => false };
+    const document = {
+      body: article,
+      querySelectorAll(s) {
+        if (kind === "body") return [];
+        if (s.includes("main")) return kind === "hidden" ? [hidden, article] : [heading];
+        return s === "article" ? [heading, article] : [];
+      },
+      documentElement: { get outerHTML() { return "<main>" + article.innerText + "</main>"; } }
+    };
+    const initial = document.documentElement.outerHTML;
+    const html = await runInNewContext(source, { document, performance: { now: () => now },
+      setTimeout(resolve, ms) { now += ms; assert.ok(now <= 2500); resolve(); } });
+    return { initial, html, now };
+  }
+  for (const kind of ["body","hidden","nested"]) {
+    const saved = await capture(t => t < 900 ? "Loading..." : "Folio Seven", () => false, kind);
+    assert.equal(saved.now, 1100);
+    assert.match(saved.html, /Folio Seven/);
+  }
+  assert.equal((await capture(() => "Loading...", () => false, "body")).now, 2500);
+  assert.equal((await capture(() => "Heading", () => true)).now, 2500);
+  assert.equal((await capture(() => "Do not enable JavaScript on an untrusted site.")).now, 200);
+  const late = await capture(t => t < 900 ? "Loading…" : "Folio Seven");
+  assert.doesNotMatch(late.initial, /Folio Seven/);
+  assert.match(late.html, /Folio Seven/);
+  assert.equal(late.now, 1100);
+  for (const wait of ["Please enable JavaScript", "Loading article...", "Loading content…", ""]) {
+    const delayed = await capture(t => t < 900 ? wait : "Folio Seven");
+    assert.match(delayed.html, /Folio Seven/);
+    assert.equal(delayed.now, 1100);
+  }
+  assert.equal((await capture(() => "Loading articles takes time.")).now, 200);
+  assert.equal((await capture(t => t < 1300 ? "Navigation" : "Record", t => t < 1300)).now, 1500);
+  assert.equal((await capture(() => "Ready")).now, 200);
+  for (const text of [() => "", () => "Please wait...", t => String(t)])
+    assert.equal((await capture(text)).now, 2500);
 });

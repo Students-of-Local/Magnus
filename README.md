@@ -1,36 +1,30 @@
 <p align="center">
-  <img src="docs/brand/mark.svg" width="84" alt="Local Studio mark: a cobalt disc cut by a cloud with three inner leaves">
+  <img src="docs/brand/magnus.svg" width="224" alt="A fawn mastiff as Sherlock Holmes, holding a brass lens in one paw">
 </p>
 
-<h1 align="center">Local Studio Search (<code>lss</code>)</h1>
+<h1 align="center"><img src="docs/brand/wordmark.svg" width="308" alt="Magnus"></h1>
 
-<p align="center">
-  Single-binary Rust search, crawl, social, archive, media, and multimodal decision engine for Linux, macOS, and Windows, paired with a thin TypeScript MCP server and SDK.
-</p>
+<p align="center">Search the web, research papers, archives, media and your own files from a terminal or an AI agent.</p>
 
-Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
+Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
-It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dependencies (no Docker, Redis, or Python stack) and works out of the box with zero API keys.
+## Try a search
 
-## Why `lss` instead of cloud search stacks
+```sh
+lss search --sources builtin:frontier --limit 5 --json -- "GitHub astral-sh/uv"
+lss search --sources builtin:docs --json -- "Python asyncio.TaskGroup"
+lss search --sources builtin:news --json -- "human rights"
+```
 
-| Capability | Exa | Firecrawl | SearXNG | Local Studio Search (`lss`) |
-| --- | --- | --- | --- | --- |
-| Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single native Rust binary (Linux, macOS, Windows) |
-| Search + operators + domain filters | Yes | Limited | Yes | 29 built-in sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
-| Social & forums | Limited | No | Partial | X (official search, separate post lookup), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
-| Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
-| Clean Markdown + `--raw-html` + `/extract` | Basic | Paid/Docker | No | Readability pruning, `--raw-html`, `/llms.txt` + `robots.txt` map, zero-LLM `lss extract` |
-| Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest`, `LightOnOCR-3-4B` / `GLM-OCR` VLM OCR, `tesseract` fallback |
-| Security & privacy | Cloud logged | Cloud logged | Self-hosted | Socket-time SSRF + DNS-rebinding guard, polite per-host rate limiter, `--private`/`--tor`, SIMD AV + prompt-injection scanner |
+The Rust CLI runs on Linux, macOS and Windows. These searches need no API key. Public searches send terms to selected services unless the source filters a public feed locally. Check each result against its original source. Some features use optional tools or credentials.
 
 ## Connect an agent
 
 Use Rust stable and Node.js 20 or later. From a trusted checkout, build the CLI and the stdio server. The last command prints an MCP entry with the local paths. It leaves the agent’s settings alone.
 
 ```sh
-git clone https://github.com/Students-of-Local/local-studio-search
-cd local-studio-search
+git clone https://github.com/Students-of-Local/magnus
+cd magnus
 cargo build --locked --release --bin lss
 (cd packages/mcp && npm ci && npm run build)
 node packages/mcp/dist/cli.js --compact --print-config
@@ -230,7 +224,13 @@ Choose the final HTTPS feed URL without query parameters, fragments, credentials
 
 Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --json` for broad public discovery. Use this source alone. Check provider errors, then open the best original. If coverage is thin, try an earlier name, identifier or date in the relevant archive. Empty results cannot prove absence.
 
-The query goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
+The query normally goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
+
+A precise public query can replace Hacker News with one direct lookup. Try `Python pathlib.Path.read_text encoding`, `GitHub tokio-rs/tokio`, `Hugging Face dataset stanfordnlp/imdb`, `World Bank official website` or `東京国立博物館 公式サイト`. The other five sources still receive the broad query. A matching index entry comes first before optional reranking. Check the linked page for the answer.
+
+- A project name and dotted API name use a Python, NumPy, SciPy or pandas documentation index. The publisher receives a request for its index.
+- GitHub or Hugging Face receives the public repository ID. For Hugging Face, specify model, dataset or space. A bare `Hugging Face owner/name` tries the model catalog only.
+- Wikidata receives title candidates for an English or Japanese website request. Its listing is a lead and may be stale.
 
 Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
 
@@ -290,6 +290,8 @@ lss search "open weights" --sources bluesky --json
 - **SOTA VLM OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
 - **Browser rendering and archive recovery.** When public pages need JavaScript, automatic discovery tries `lsc` before headless Chromium. Search reads the rendered HTML in a temporary session, including headings and links. Explicit Browserless, CLI and Chromium settings take priority. Private mode skips local CLI rendering. Use the Ardia CLI separately for signed-in tabs. A configured HTTP renderer and Wayback recovery remain available. Pass `--no-archive` to disable archive lookup. Challenge pages return `challenge_blocked`.
+
+For delayed pages, the LSC renderer samples visible text until it settles or 2.5 seconds elapse. It performs no clicks, sign-in or scrolling. Compact `read` reports a recognized loading shell instead of searching placeholder text. A slow page, virtual list or content that requires interaction can still be incomplete. Prefer a public text export or publisher API in those cases.
 
 ```bash
 lss scrape "https://example.com/article" --raw-html --json
