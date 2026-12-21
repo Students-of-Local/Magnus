@@ -152,6 +152,59 @@ pub async fn resolve_transport(
     })
 }
 
+// Scope only automatic page reads. Capture the policy when building a client
+// so that redirects observe it even if the transport changes tasks.
+tokio::task_local! { pub(crate) static AUTOMATIC_READ: (); }
+
+fn platform_page(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|s| {
+        let host = s.trim_end_matches('.');
+        ["x.com", "twitter.com", "goodreads.com"]
+            .iter()
+            .any(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    })
+}
+
+pub(crate) fn may_read(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| !platform_page(&url))
+}
+
+// Preserve result positions for highlight joins and answer snippet fallback.
+pub(crate) async fn read_results(
+    urls: &[String],
+    concurrency: usize,
+    cfg: &Config,
+    pool: Option<&ProxyPool>,
+    opts: &crate::crawl::ScrapeOptions,
+) -> Vec<std::result::Result<crate::types::ScrapeResult, String>> {
+    let (indices, targets): (Vec<_>, Vec<_>) = urls
+        .iter()
+        .enumerate()
+        .filter(|(_, url)| may_read(url))
+        .map(|(i, url)| (i, url.clone()))
+        .unzip();
+    let fetched = AUTOMATIC_READ
+        .scope(
+            (),
+            crate::crawl::scrape_batch(&targets, concurrency, cfg, pool, opts),
+        )
+        .await;
+    let mut results = vec![Err("No automatic page read".into()); urls.len()];
+    for (index, result) in indices.into_iter().zip(fetched) {
+        results[index] = result;
+    }
+    results
+}
+
+fn blocked_redirect(previous: &[reqwest::Url], next: &reqwest::Url, automatic: bool) -> bool {
+    previous.iter().any(|u| u.host_str() == Some("api.x.com")) || (automatic && platform_page(next))
+}
+
 fn client_pool() -> &'static Mutex<HashMap<String, Client>> {
     static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
@@ -169,8 +222,9 @@ pub fn build_client_with_privacy(
     private_mode: bool,
 ) -> Result<Client> {
     let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
+    let automatic = AUTOMATIC_READ.try_with(|_| ()).is_ok();
     let pool_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{automatic}|{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
         net.allow_private_urls,
@@ -204,6 +258,9 @@ pub fn build_client_with_privacy(
     let max_redirects = net.max_redirects;
     let allow_private = net.allow_private_urls;
     let redirect_policy = redirect::Policy::custom(move |attempt| {
+        if blocked_redirect(attempt.previous(), attempt.url(), automatic) {
+            return attempt.error("redirect not permitted for this request");
+        }
         if attempt.previous().len() >= max_redirects {
             return attempt.error("too many redirects");
         }
@@ -514,6 +571,29 @@ pub async fn fetch_bounded_with_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_reads_and_redirects_respect_platform_boundaries() {
+        let api = reqwest::Url::parse("https://api.x.com/2/tweets/search/recent").unwrap();
+        let other = reqwest::Url::parse("https://example.org/page").unwrap();
+        assert!(blocked_redirect(&[api], &other, false));
+        for raw in [
+            "https://x.com/post",
+            "https://MOBILE.Twitter.Com./a",
+            "https://www.goodreads.com/book/show/1",
+        ] {
+            let dest = reqwest::Url::parse(raw).unwrap();
+            assert!(!may_read(raw));
+            assert!(blocked_redirect(std::slice::from_ref(&other), &dest, true));
+            assert!(!blocked_redirect(
+                std::slice::from_ref(&other),
+                &dest,
+                false
+            ));
+        }
+        assert!(may_read("https://notx.com/"));
+        assert!(may_read("https://goodreads.com.example.org/"));
+    }
 
     #[test]
     fn parses_retry_after_seconds_and_http_date() {

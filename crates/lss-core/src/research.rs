@@ -63,7 +63,13 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
 fn frontier_suppresses_all_generated_queries() {
     let mut opts = ResearchOptions::default();
     assert!(!automatic_pivots("test", &opts).is_empty());
-    for source in ["builtin:recent", "builtin:places", "builtin:news"] {
+    for source in [
+        "builtin:recent",
+        "builtin:places",
+        "builtin:news",
+        "x",
+        "TWITTER",
+    ] {
         opts.sources = vec![source.into()];
         assert!(automatic_pivots("test", &opts).is_empty());
         assert!(!rank_research("test", vec![vec![]], &opts).1);
@@ -217,10 +223,12 @@ pub async fn deep_research(
     fused.truncate(opts.limit.max(1));
 
     // Wave 3: Parallel crawl of top N highest-signal hits into injection-sanitized Markdown.
-    let to_crawl: Vec<String> = fused
+    let to_crawl: Vec<_> = fused
         .iter()
         .take(opts.crawl_top.min(10))
-        .map(|h| h.url.clone())
+        .enumerate()
+        .filter(|(_, h)| crate::http::may_read(&h.url))
+        .map(|(i, h)| (i, h.url.clone()))
         .collect();
 
     let scrape_opts = ScrapeOptions {
@@ -233,10 +241,17 @@ pub async fn deep_research(
         include_raw_html: false,
     };
 
-    let results = stream::iter(to_crawl.into_iter().enumerate())
+    let results = stream::iter(to_crawl)
         .map(|(i, u)| {
             let opts = &scrape_opts;
-            async move { (i + 1, scrape_url(&u, cfg, proxy_pool, opts).await) }
+            async move {
+                (
+                    i + 1,
+                    crate::http::AUTOMATIC_READ
+                        .scope((), scrape_url(&u, cfg, proxy_pool, opts))
+                        .await,
+                )
+            }
         })
         .buffer_unordered(4)
         .collect::<Vec<_>>()

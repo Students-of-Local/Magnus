@@ -23,7 +23,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "search",
-    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, ban-free Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, public X), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), open-licensed creative assets (Wikimedia Commons, Openverse, Internet Archive video/audio), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
+    "Parallel meta-search across open web (DuckDuckGo/Bing RSS, SearXNG, Brave, Marginalia indie index, optional BYOK Exa/Tavily), community/social/code (Hacker News, Reddit RSS/Arctic Shift, open Bluesky AppView, GitHub, official X recent search with authorized access), Library of Congress, primary archives (WikiLeaks, Internet Archive, Wayback, DocumentCloud, CourtListener), open-licensed creative assets (Wikimedia Commons, Openverse, Internet Archive video/audio), research papers (arXiv, OpenAlex, EuropePMC), open textbooks/EPUBs/audiobooks (Gutenberg, LibriVox, OpenLibrary, DOAB, custom OPDS/HTML catalogs), video/streams (YouTube, Rumble, Twitch, Odysee, podcasts), and Amazon products. Supports query operators (site:, -site:, filetype:), domain filters, hidden-gem boosting, live passage highlights, and Liquid d1-Omni-2B reranking.",
     {
       query: z.string().min(1).describe("Public query. local:PA place | terms, law:PA code (replace PA), builtin:youtube topic | creator=Name | min=60 | max=900 (seconds)."),
       sources: z
@@ -221,7 +221,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "x_search",
-    "Zero-ban public X/Twitter search, single-post lookup, thread reconstruction, and X Article extraction. Uses official X API v2 when X_BEARER_TOKEN is configured, and public zero-auth FxTwitter/Syndication/oEmbed, Nitter RSS, Wayback recovery, and strict host-filtered web search otherwise (no cookie scraping).",
+    "Search X posts from the last seven days with official API access only (X_BEARER_TOKEN, usage may be billed). Search has no fallback. Separate post, thread and article modes can contact external embed and archive providers.",
     {
       queryOrTweet: z.string().min(1).describe("Search query, post URL, or numeric post ID"),
       mode: z
@@ -264,7 +264,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "reddit",
-    "Ban-free Reddit search, subreddit browsing, and thread/comment reading via official Reddit OAuth BYOK -> official old.reddit.com Atom/RSS feeds -> Arctic Shift archival JSON -> host-filtered web search.",
+    "Reddit search, subreddit browsing, and thread/comment reading via official Reddit OAuth BYOK -> official old.reddit.com Atom/RSS feeds -> Arctic Shift archival JSON -> host-filtered web search.",
     {
       mode: z
         .enum(["search", "sub", "thread"])

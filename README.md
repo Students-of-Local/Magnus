@@ -8,7 +8,7 @@
   Single-binary Rust search, crawl, social, archive, media, and multimodal decision engine for Linux, macOS, and Windows, paired with a thin TypeScript MCP server and SDK.
 </p>
 
-Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), ban-free social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
+Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
 
 It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dependencies (no Docker, Redis, or Python stack) and works out of the box with zero API keys.
 
@@ -18,7 +18,7 @@ It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dep
 | --- | --- | --- | --- | --- |
 | Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single native Rust binary (Linux, macOS, Windows) |
 | Search + operators + domain filters | Yes | Limited | Yes | 29 built-in sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
-| Social & forums (zero-ban) | Limited | No | Partial | Public X (API v2 BYOK + FxTwitter/Syndication/oEmbed/Nitter/Wayback), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
+| Social & forums | Limited | No | Partial | X (official search, separate post lookup), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
 | Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
 | Clean Markdown + `--raw-html` + `/extract` | Basic | Paid/Docker | No | Readability pruning, `--raw-html`, `/llms.txt` + `robots.txt` map, zero-LLM `lss extract` |
 | Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest`, `LightOnOCR-3-4B` / `GLM-OCR` VLM OCR, `tesseract` fallback |
@@ -231,20 +231,16 @@ Use `lss search Pittsburgh --sources local:PA --json` for city or county code li
 
 The [ICC directory](https://www.icccodesolutions.org/text-library/) covers some municipalities and counties. Try the full label such as `County of Example`. The directory request carries no search terms. Standard direct searches reuse the public state index for up to one hour. Use `--no-cache` for a fresh lookup. Only unique eCode360 matches support section searches. The publisher receives public terms. American Legal entries return portal links only. In MCP use `sources: ["local:PA"]`. Check diagnostics for errors or ambiguity.
 
-### 2. Zero-ban social and forum engine (X, Reddit, Bluesky)
+### 2. Social and forum search (X, Reddit, Bluesky)
 
-Every social connector avoids cookie hijacking and ban-prone internal scraping endpoints, and applies polite per-host pacing plus `Retry-After` cooldowns:
-
-- **X (`lss x search`, `lss x post`, `lss x thread`, `lss x article`):**
-  - Tier 1 (Official BYOK): Official X API v2 (`/2/tweets/search/recent` and `/2/tweets/{id}`) when `X_BEARER_TOKEN` is set.
-  - Tier 2 (Public zero-auth embed APIs): Races FxTwitter/VxTwitter JSON API and X Syndication (`cdn.syndication.twimg.com`) concurrently, with public oEmbed (`publish.twitter.com/oembed`) fallback for single posts, cycle-safe parent thread walking (`lss x thread`), and NoteTweet / X Article / media / quoted post extraction (`lss x article`).
-  - Tier 3 (Public RSS mirrors): Races configured Nitter/RSS mirrors concurrently with tight timeouts.
-  - Tier 4 (Zero-key index + Wayback): Strict host-filtered `site:x.com OR site:twitter.com` web search (rewriting `from:` cleanly and dropping non-X hosts) plus Wayback CDX recovery when posts are unavailable.
+- **X keyword search** uses the [official recent search API](https://docs.x.com/x-api/posts/search-recent-posts) for the past seven days. Run `lss x search "from:NASA moon" --latest --json` or use `x_search` with `{"mode":"search","queryOrTweet":"from:NASA moon","latest":true}`. This requires authorized `X_BEARER_TOKEN` access. Check your [developer terms](https://docs.x.com/developer-terms/agreement) and costs first. No mirror or web search receives the query on empty results, missing access, limits or errors. Legacy mirror settings are ignored. Library callers supplying a custom HTTP client must disable redirects.
+- **Choose sources deliberately.** The `x` and `twitter` sources use the same API. Multi-source searches send terms to each selected provider independently. Search highlights, answers and research skip automatic HTTP reads of X, Twitter and Goodreads pages. Explicit URL reads and browser sessions are separate.
+- **Individual X posts** use separate commands (`lss x post`, `thread`, `article`) that can contact third-party embed providers and Wayback. These are not keyword search fallbacks.
 - **Search one community** with `lss search "borrow checker" --sources reddit:rust --json`. Use `*` as the quoted query to browse recent posts. The explicit source sends only the community name to [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift/blob/master/api/README.md), samples up to 100 public posts and ranks titles and bodies locally. Use it alone. No automatic pivots or model reranking run. Research and highlights can open the resulting links. Check the original and date before citing. Empty results apply only to this sample.
 - **Find a community** with `lss search "mechanical keyboards" --sources reddit --json`. If a direct public lookup returns no posts, LSS can join simple words and try the resulting community name. Check `reddit_mode`. An `inferred_community` result may only match the community name. Private searches, proxy searches, broad presets and queries with filters skip this fallback.
 - **Reddit (`lss reddit search`, `lss reddit sub`, `lss reddit thread`, and `lss search --sources reddit`):**
   - Tier 1 (Official BYOK): `oauth.reddit.com` when `REDDIT_ACCESS_TOKEN` is configured.
-  - Tier 2 (Official public Atom/RSS feeds): `old.reddit.com/search.rss`, `/r/{sub}/.rss`, and `/r/{sub}/comments/{id}/.rss` with a compliant descriptive User-Agent (avoids Reddit's JSON rate-limit IP bans).
+  - Tier 2 (Official public Atom/RSS feeds): `old.reddit.com/search.rss`, `/r/{sub}/.rss`, and `/r/{sub}/comments/{id}/.rss` with a compliant descriptive User-Agent.
   - Tier 3 (Public archival JSON): Arctic Shift (`arctic-shift.photon-reddit.com`) for search, subreddit listings, and historical threads.
   - Tier 4 (Zero-key index): Strict `site:reddit.com` host-filtered search.
 - **Bluesky (`lss search --sources bluesky` / `bsky`):**

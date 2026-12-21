@@ -1,4 +1,3 @@
-use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -9,7 +8,7 @@ use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
 use crate::http::{build_client, note_retry_after, note_retry_after_headers, pace_host, pace_url};
 use crate::proxy::ProxyPool;
-use crate::search::web::{search_ddg, strip_simple_html_tags};
+use crate::search::web::strip_simple_html_tags;
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 use crate::types::{XArticle, XMedia, XMissingPost, XPost, XSearchResponse, XThreadResponse};
 
@@ -42,10 +41,8 @@ pub enum XLookupOutcome {
     Missing { id: String, reason: String },
 }
 
-/// Multi-tier TOS-safe, zero-ban X/Twitter search (default options):
-/// 1. Official X API v2 (`/2/tweets/search/recent`) when `X_BEARER_TOKEN` / `cfg.x.api_bearer_token` is configured.
-/// 2. Public zero-login Nitter/RSS mirrors (raced concurrently with tight timeouts).
-/// 3. Host-filtered zero-key search index (`site:x.com OR site:twitter.com`, rewriting `from:` cleanly).
+/// Keyword search requires access to the official recent search API.
+/// Missing access, empty results and upstream errors never trigger another provider.
 pub async fn search_x(
     query: &str,
     limit: usize,
@@ -69,6 +66,7 @@ pub async fn search_x_with_options(
     search_x_with_client(&client, query, opts, cfg, proxy_pool).await
 }
 
+/// Callers providing their own client must disable redirects.
 pub async fn search_x_with_client(
     client: &reqwest::Client,
     query: &str,
@@ -77,88 +75,28 @@ pub async fn search_x_with_client(
     _proxy_pool: Option<&ProxyPool>,
 ) -> Result<XSearchResponse> {
     let started = Instant::now();
-    let mut notes = Vec::new();
-    let limit = opts.limit.clamp(1, 100);
-
-    // Tier 1: Official X API v2 BYOK (zero cookie scraping, full TOS compliance).
-    if let Some(token) = cfg
+    let token = cfg
         .x
         .api_bearer_token
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        match search_x_api_v2(client, query, opts, token).await {
-            Ok(posts) if !posts.is_empty() => {
-                return Ok(XSearchResponse {
-                    safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                    query: query.to_string(),
-                    mode: "api_v2".to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    posts,
-                    notes,
-                });
-            }
-            Ok(_) => notes.push("official X API v2 returned 0 posts".to_string()),
-            Err(e) => notes.push(format!("official X API v2 unavailable: {e}")),
-        }
-    }
-
-    // Tier 2: Race public zero-login Nitter/RSS mirrors concurrently so a dead mirror never stalls.
-    if !cfg.x.nitter_instances.is_empty() {
-        let mut futs: FuturesUnordered<_> = cfg
-            .x
-            .nitter_instances
-            .iter()
-            .map(|inst| {
-                let c = client.clone();
-                let instance = inst.clone();
-                let q = query.to_string();
-                async move {
-                    let res = tokio::time::timeout(
-                        Duration::from_millis(2_500),
-                        search_nitter_rss(&c, &instance, &q, limit),
-                    )
-                    .await;
-                    (instance, res)
-                }
-            })
-            .collect();
-
-        while let Some((instance, outcome)) = futs.next().await {
-            match outcome {
-                Ok(Ok(posts)) if !posts.is_empty() => {
-                    return Ok(XSearchResponse {
-                        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                        query: query.to_string(),
-                        mode: "nitter_rss".to_string(),
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        posts,
-                        notes,
-                    });
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => notes.push(format!("nitter '{instance}' unavailable: {e}")),
-                Err(_) => notes.push(format!("nitter '{instance}' timed out (2500ms)")),
-            }
-        }
-    }
-
-    // Tier 3: Zero-key indexed search fallback, strictly filtered to x.com / twitter.com URLs.
-    let fallback_query = build_web_index_x_query(query);
-    let hits = search_ddg(client, &fallback_query, limit.min(30)).await?;
-    let posts = filter_web_index_x_hits(hits, limit);
-
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LssError::MissingCredential {
+            provider: "x_api_v2".into(),
+            env_var: "X_BEARER_TOKEN".into(),
+        })?;
+    let posts = search_x_api_v2(client, query, opts, token).await?;
     Ok(XSearchResponse {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         query: query.to_string(),
-        mode: "web_index".to_string(),
+        mode: "api_v2".into(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         posts,
-        notes,
+        notes: vec![],
     })
 }
 
-/// Fetch a single X post by URL or numeric ID via TOS-safe public/BYOK tiers:
+/// Fetch a single X post by URL or numeric ID via separate public/BYOK tiers:
 /// 1. Official X API v2 (`/2/tweets/{id}`) when `X_BEARER_TOKEN` is configured.
 /// 2. Concurrent public zero-auth embed API (FxTwitter/VxTwitter) + X Syndication (`cdn.syndication.twimg.com`).
 /// 3. Public oEmbed (`publish.twitter.com/oembed`).
@@ -486,9 +424,9 @@ async fn search_x_api_v2(
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|e| LssError::Upstream {
+            .map_err(|_| LssError::Upstream {
                 provider: "x_api_v2".to_string(),
-                message: e.to_string(),
+                message: "Request failed.".into(),
             })?;
 
         let status = resp.status().as_u16();
@@ -508,11 +446,11 @@ async fn search_x_api_v2(
             });
         }
 
-        let val: Value = resp.json().await.map_err(|e| LssError::Parse {
+        let val: Value = resp.json().await.map_err(|_| LssError::Parse {
             source_name: "x_api_v2".to_string(),
-            message: e.to_string(),
+            message: "Invalid JSON.".into(),
         })?;
-        let (page_posts, next) = parse_x_api_v2_search(&val, remaining);
+        let (page_posts, next) = checked_page(&val, remaining)?;
         let mut added = 0usize;
         for post in page_posts {
             if seen_ids.insert(post.id.clone()) {
@@ -530,6 +468,29 @@ async fn search_x_api_v2(
     }
 
     Ok(all_posts)
+}
+
+fn checked_page(val: &Value, limit: usize) -> Result<(Vec<XPost>, Option<String>)> {
+    let invalid = || LssError::Upstream {
+        provider: "x_api_v2".into(),
+        message: "Incomplete or inconsistent recent search response.".into(),
+    };
+    let count = val
+        .pointer("/meta/result_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if val.get("errors").is_some() || val.get("error").is_some() {
+        return Err(invalid());
+    }
+    if count == 0 && val.get("data").is_none() {
+        return Ok((Vec::new(), None));
+    }
+    let items = val["data"].as_array().ok_or_else(invalid)?;
+    let (posts, next) = parse_x_api_v2_search(val, limit);
+    if count != items.len() as u64 || posts.len() != items.len().min(limit) {
+        return Err(invalid());
+    }
+    Ok((posts, next))
 }
 
 async fn fetch_tweet_api_v2(
@@ -1614,42 +1575,7 @@ fn extract_wayback_og_description(html: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 3: Public zero-login Nitter / RSS mirrors & Web Index Host Filter
-// ---------------------------------------------------------------------------
-
-async fn search_nitter_rss(
-    client: &reqwest::Client,
-    instance: &str,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<XPost>> {
-    let url = format!(
-        "{}/search/rss?f=tweets&q={}",
-        instance.trim_end_matches('/'),
-        urlencoding_component(query)
-    );
-    pace_url(&url, X_PACING_INTERVAL, X_MAX_WAIT).await?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "nitter".to_string(),
-            message: e.to_string(),
-        })?;
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "nitter".to_string(),
-            message: format!("HTTP {}", resp.status()),
-        });
-    }
-    let xml = resp.text().await.map_err(|e| LssError::Upstream {
-        provider: "nitter".to_string(),
-        message: e.to_string(),
-    })?;
-    Ok(parse_nitter_rss(&xml, limit))
-}
-
+// Offline compatibility helpers. Keyword search never contacts a mirror.
 pub fn parse_nitter_rss(xml: &str, limit: usize) -> Vec<XPost> {
     let mut posts = Vec::new();
     let mut rest = xml;
@@ -1960,6 +1886,38 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn official_empty_and_error_are_distinct() {
+        assert!(
+            checked_page(&json!({"meta":{"result_count":0}}), 5)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        for bad in [
+            json!({}),
+            json!({"meta":{"result_count":0},"errors":[{"detail":"private query"}]}),
+            json!({"meta":{"result_count":1},"data":[]}),
+            json!({"meta":{"result_count":1},"data":[{}]}),
+        ] {
+            let error = checked_page(&bad, 5).unwrap_err().to_string();
+            assert!(!error.contains("private query"));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_search_without_access_even_with_configured_mirrors() {
+        let mut cfg = Config::default();
+        cfg.x.nitter_instances = vec!["invalid".into()];
+        for access in [None, Some("   ".into())] {
+            cfg.x.api_bearer_token = access;
+            assert!(matches!(
+                search_x("public topic", 1, &cfg, None).await,
+                Err(LssError::MissingCredential { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn parses_official_api_v2_search_notetweet_media_and_cursor() {
         let sample = json!({
             "data": [{
@@ -1998,10 +1956,10 @@ mod tests {
                     ]
                 }]
             },
-            "meta": { "next_token": "b26v89c19zqg8o3f" }
+            "meta": { "result_count": 1, "next_token": "b26v89c19zqg8o3f" }
         });
 
-        let (posts, next) = parse_x_api_v2_search(&sample, 5);
+        let (posts, next) = checked_page(&sample, 5).unwrap();
         assert_eq!(next.as_deref(), Some("b26v89c19zqg8o3f"));
         assert_eq!(posts.len(), 1);
         let p = &posts[0];

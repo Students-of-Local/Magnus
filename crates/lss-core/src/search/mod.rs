@@ -86,7 +86,14 @@ impl Default for SearchOptions {
 }
 
 pub(crate) fn preserve_source_order(sources: &[String]) -> bool {
-    editions::selected(sources) || community::explicit(sources) || discovery::selected(sources)
+    (sources.len() == 1
+        && matches!(
+            sources[0].trim().to_ascii_lowercase().as_str(),
+            "x" | "twitter"
+        ))
+        || editions::selected(sources)
+        || community::explicit(sources)
+        || discovery::selected(sources)
 }
 
 fn charges_bing(source: &str) -> bool {
@@ -113,7 +120,10 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     let custom_registry = custom_sources::load_custom_sources();
     for item in raw {
         let key = item.trim().to_ascii_lowercase();
-        if jurisdiction(&key) || key.starts_with("reddit:") {
+        if matches!(key.as_str(), "x" | "twitter")
+            || jurisdiction(&key)
+            || key.starts_with("reddit:")
+        {
             out.push(key);
             continue;
         }
@@ -377,7 +387,10 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
-    let effective_no_cache = discovery
+    let effective_no_cache = sources
+        .iter()
+        .any(|s| matches!(s.as_str(), "x" | "twitter"))
+        || discovery
         || pair.is_some()
         || wide
         || capture.is_some()
@@ -868,7 +881,7 @@ pub async fn meta_search(
             max_markdown_chars: 14_000,
             ..Default::default()
         };
-        let pages = crate::crawl::scrape_batch(&top_urls, 4, cfg, proxy_pool, &scrape_opts).await;
+        let pages = crate::http::read_results(&top_urls, 4, cfg, proxy_pool, &scrape_opts).await;
         for (idx, page_res) in pages.into_iter().enumerate() {
             if let Ok(page) = page_res
                 && let Some(hit) = fused.get_mut(idx)

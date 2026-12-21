@@ -171,25 +171,22 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         }),
     });
 
-    // 7. Social / Forum connectors (TOS-safe, zero cookie scraping)
+    // 7. Distinguish keyword search access from individual post lookup.
+    let access = cfg
+        .x
+        .api_bearer_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     checks.push(CheckItem {
         name: "x_lookup".to_string(),
         ok: true,
-        detail: if cfg.x.api_bearer_token.is_some() {
-            format!(
-                "official X API v2 BYOK + {} public embed API(s) + {} RSS mirror(s) + Wayback",
-                cfg.x.embed_api_bases.len(),
-                cfg.x.nitter_instances.len()
-            )
+        detail: if access {
+            "X recent search configured. Individual posts can use third-party providers.".into()
         } else {
-            format!(
-                "zero-login public mode ({} embed API(s), syndication, oEmbed, {} RSS mirror(s), Wayback)",
-                cfg.x.embed_api_bases.len(),
-                cfg.x.nitter_instances.len()
-            )
+            "X keyword search unavailable. Individual posts can use third-party providers.".into()
         },
-        hint: cfg.x.api_bearer_token.is_none().then(|| {
-            "Optional: set X_BEARER_TOKEN for official X API v2 search & post lookup".to_string()
+        hint: (!access).then(|| {
+            "Official recent search requires X_BEARER_TOKEN and eligible API access.".into()
         }),
     });
 
@@ -199,8 +196,7 @@ pub async fn run_doctor(cfg: &Config) -> DoctorReport {
         detail: if cfg.reddit.access_token.is_some() {
             "official Reddit OAuth BYOK + old.reddit.com RSS + Arctic Shift".to_string()
         } else {
-            "zero-ban public mode (old.reddit.com Atom/RSS + Arctic Shift + host-filtered web)"
-                .to_string()
+            "public mode (old.reddit.com Atom/RSS + Arctic Shift + host-filtered web)".to_string()
         },
         hint: cfg.reddit.access_token.is_none().then(|| {
             "Optional: set REDDIT_ACCESS_TOKEN for official oauth.reddit.com access".to_string()

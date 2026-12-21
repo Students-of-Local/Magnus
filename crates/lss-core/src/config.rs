@@ -225,8 +225,8 @@ pub struct XConfig {
     /// Public zero-auth embed/link-unfurl JSON APIs (FxTwitter / VxTwitter).
     #[serde(default = "default_x_embed_api_bases")]
     pub embed_api_bases: Vec<String>,
-    /// Public zero-login Nitter / RSSHub RSS mirrors.
-    #[serde(default = "default_nitter_instances")]
+    /// Legacy field retained for deserialization. Keyword search ignores it.
+    #[serde(default)]
     pub nitter_instances: Vec<String>,
 }
 
@@ -245,7 +245,7 @@ impl Default for XConfig {
         Self {
             api_bearer_token: None,
             embed_api_bases: default_x_embed_api_bases(),
-            nitter_instances: default_nitter_instances(),
+            nitter_instances: vec![],
         }
     }
 }
@@ -478,12 +478,6 @@ fn default_x_embed_api_bases() -> Vec<String> {
     vec![
         "https://api.fxtwitter.com".to_string(),
         "https://api.vxtwitter.com".to_string(),
-    ]
-}
-fn default_nitter_instances() -> Vec<String> {
-    vec![
-        "https://xcancel.com".to_string(),
-        "https://nitter.poast.org".to_string(),
     ]
 }
 fn default_arctic_shift_base() -> String {
@@ -741,17 +735,6 @@ impl Config {
                 self.x.embed_api_bases = list;
             }
         }
-        if let Ok(v) = std::env::var("LSS_X_NITTER_INSTANCES") {
-            let list: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect();
-            if !list.is_empty() {
-                self.x.nitter_instances = list;
-            }
-        }
         // Official Reddit OAuth BYOK access token & public Arctic Shift endpoint
         if let Ok(v) = std::env::var("REDDIT_ACCESS_TOKEN")
             .or_else(|_| std::env::var("LSS_REDDIT_ACCESS_TOKEN"))
@@ -802,12 +785,10 @@ check_timeout_ms = 4000
 check_concurrency = 24
 
 [x]
-# Optional official X API v2 Bearer Token (BYOK; or set X_BEARER_TOKEN)
+# Required for official X keyword search (BYOK; or set X_BEARER_TOKEN)
 # api_bearer_token = ""
 # Public zero-auth embed/link-unfurl endpoints for single posts, threads, and X Articles
 embed_api_bases = ["https://api.fxtwitter.com", "https://api.vxtwitter.com"]
-# Public zero-login RSS mirrors
-nitter_instances = ["https://xcancel.com", "https://nitter.poast.org"]
 
 [reddit]
 # Optional official Reddit OAuth Bearer token (BYOK; or set REDDIT_ACCESS_TOKEN)
