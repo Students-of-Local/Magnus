@@ -415,7 +415,13 @@ pub async fn meta_search(
     }
 
     let mut network = cfg.network.clone();
-    if capture.is_some() {
+    let scans = discovery && sources[0] == discovery::scans::SOURCE;
+    if scans {
+        network.user_agent =
+            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
+                .into();
+    }
+    if capture.is_some() || scans {
         network.max_redirects = 0;
         network.allow_private_urls = false;
     }
