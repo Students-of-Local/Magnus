@@ -89,7 +89,7 @@ async function captions(client: LssClient, url: string, language: string, find: 
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Public leads. Choose kind, editions or siteLanguage, or omit for broad search. uk_records: 1200-1299 Waleton Botle. Check failed sources and verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Topic website via Wikidata. Use en, ja etc."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
         .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
@@ -161,7 +161,7 @@ export function compactTools(server: McpServer, client: LssClient) {
   let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
   server.tool("read", "Public URL. Use find for text (+captions for timed YouTube). Use links for files and links by words or * for all. Page with next as cursor.",
     { url: readUrl, cursor: z.string().max(60).optional(),
-      links: z.string().trim().min(1).max(120).optional(),
+      links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
       find: z.string().trim().min(1).max(240).optional(),
       captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
     async ({ url, cursor, links, find, captions: language }) => {

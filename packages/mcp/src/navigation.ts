@@ -18,8 +18,11 @@ function fields(raw: string) {
         || /(?:^|\.)(?:localhost|local|internal|lan|home|home\.arpa|onion|invalid|test|private|corp)$/i.test(host)
         || !/^[a-z0-9.-]+$/i.test(host) || u.username || u.password) return;
     const decoded = decodeURIComponent(raw);
+    const path = decodeURIComponent(u.pathname);
+    const anchor = decodeURIComponent(u.hash);
     if (unsafe.test(decoded) || /\/\.{1,2}(?:\/|$|\?|#)/.test(decoded)
-        || sensitive.test(decoded) || opaque.test(decoded)) return;
+        || sensitive.test(path) || sensitive.test(anchor) || sensitive.test(u.search)
+        || opaque.test(path) || opaque.test(anchor.slice(1))) return;
     if (u.hash && !/^#[\p{L}\p{N}_.:-]{1,80}$/u.test(decodeURIComponent(u.hash))) return;
     const keys = new Set<string>();
     if (u.search) for (const pair of u.search.slice(1).split("&")) {
@@ -27,13 +30,13 @@ function fields(raw: string) {
       if (!selector.test(pair) || keys.has(key)) return;
       keys.add(key);
     }
-    const path = normalize(decodeURIComponent(u.pathname));
-    return { base: path.split("/").at(-1)!, text: host + " " + path };
+    const folded = normalize(path);
+    return { base: folded.split("/").at(-1)!, text: host + " " + folded };
   } catch { return; }
 }
 
 function normalize(s: string) {
-  return s.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
+  return s.normalize("NFC").toLowerCase().replace(/ς/g, "σ").replace(/ß/g, "ss").replace(/\s+/gu, " ").trim();
 }
 
 function labelText(s: string) {
@@ -67,8 +70,19 @@ export function navigation(page: ScrapeResult, query: string) {
   for (const item of media.slice(0, 100)) add(item.url, item.alt);
   // Markdown supplies labels only. It never expands the target list.
   const markdown = Array.from((page.markdown ?? "").slice(0, 64000)).slice(0, 32000).join("");
-  for (const m of markdown.matchAll(/\[([^[\]\n]{1,512})\]\((https?:\/\/[^\s()]{1,1536})\)/gi))
-    byUrl.get(m[2]!)?.labels.add(labelText(m[1]!));
+  for (const m of markdown.matchAll(/\[([^[\]\n]{1,512})\]\((?=https?:\/\/)/gi)) {
+    const start = m.index! + m[0].length;
+    let depth = 1;
+    for (let pos = start; pos < Math.min(start + 1537, markdown.length); pos++) {
+      const c = markdown[pos]!;
+      if (/\s/.test(c)) break;
+      if (c === "(") depth++;
+      if (c !== ")" || --depth) continue;
+      const label = m[1]!.replace(/[*\x60~]|(?<!\w)_|_(?!\w)/g, "").replace(/\\([^\w\s])/g, "$1");
+      byUrl.get(markdown.slice(start, pos))?.labels.add(labelText(label));
+      break;
+    }
+  }
 
   const q = normalize(query);
   const terms = q === "*" ? [] : q.split(" ");

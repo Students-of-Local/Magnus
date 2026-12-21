@@ -428,6 +428,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       res.end(JSON.stringify({ cues: [{ start_ms: 1120, end_ms: 3700, text: "ocean spray" }] }));
     } else {
       assert.equal(body.fallback_archive, false);
+      if (body.url === url + "?manual") {
+        const guide = "https://auth.example.org/manual_(2026).pdf";
+        const names = [url + "/old-déclaration.pdf", url + "/déclaration.pdf", url + "/déclaration.pdf/index"];
+        res.end(JSON.stringify({ status: 200, final_url: url,
+          markdown: "[**Installation** `Guide`](" + guide + ") [Wrong](" + guide + "x)",
+          links: [guide, url + "/auth/manual.pdf", url + "/ΟΣ.pdf", ...names,
+            ...[31,32].flatMap(n => ["?page=1","#Section-2"].map(end => url + "/" + "x".repeat(n) + end))] }));
+        return;
+      }
       if (body.url.startsWith(hub)) {
         maps++;
         const mode = body.url.slice(hub.length);
@@ -574,6 +583,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal((await browse("DÉCLARATION.pdf")).links[0].url, form);
     await follow(hub, listing.next, true);
     assert.equal(maps, 2);
+    const manual = url + "?manual";
+    const guides = await browse("installation", manual);
+    assert.deepEqual(guides.links, [{url: "https://auth.example.org/manual_(2026).pdf", label:"Installation Guide"}]);
+    assert.equal(guides.skipped, 3);
+    assert.deepEqual((await browse("wrong", manual)).links, []);
+    assert.equal((await browse("οσ", manual)).links.length, 1);
+    assert.deepEqual((await browse("déclaration.pdf", manual)).links.map(h=>h.url),
+      [url + "/déclaration.pdf", url + "/old-déclaration.pdf", url + "/déclaration.pdf/index"]);
+    assert.deepEqual((await browse("𐐀".repeat(120), manual)).links, []);
+    assert.ok((await client.callTool({name:"read", arguments:{ url:manual, links:"𐐀".repeat(121) }})).isError);
     assert.deepEqual((await browse("example.org tax form")).links, [{url: form, label: "Tax form"}]);
     const audio = (await browse("librivox history")).links;
     assert.equal(audio[0].url, media);
