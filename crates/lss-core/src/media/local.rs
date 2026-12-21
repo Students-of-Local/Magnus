@@ -1,4 +1,5 @@
 mod omni;
+mod podcast;
 pub use omni::rank;
 mod sound;
 mod visual;
@@ -222,16 +223,26 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
             }
         }
     }
+    let podcast_query: Vec<_> = words(query).map(str::to_lowercase).collect();
+    let podcast_terms: Vec<_> = podcast_query.iter().map(String::as_str).collect();
     let lower = query.to_lowercase();
     let terms: Vec<_> = words(&lower).collect();
     let mut timed = vec![];
     let mut assets = vec![];
     for (path, kind) in files {
+        let transcript = path.with_added_extension("transcript.json");
         let hit = |source: &Path, text: &str, start_ms, end_ms| {
             let evidence = sanitize_external_text(text, 1024).trim().to_owned();
-            let folded = evidence.to_lowercase();
-            let tokens: std::collections::HashSet<_> = words(&folded).collect();
-            terms.iter().all(|t| tokens.contains(t)).then(|| Hit {
+            let valid = if source == transcript {
+                let tokens: std::collections::HashSet<_> =
+                    words(&evidence).map(str::to_lowercase).collect();
+                podcast_query.iter().all(|t| tokens.contains(t))
+            } else {
+                let folded = evidence.to_lowercase();
+                let tokens: std::collections::HashSet<_> = words(&folded).collect();
+                terms.iter().all(|t| tokens.contains(t))
+            };
+            valid.then(|| Hit {
                 path: path.clone(),
                 kind,
                 source: source.to_owned(),
@@ -246,7 +257,17 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
         let mut found = false;
-        if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
+        if kind != "image"
+            && let Some(matches) = podcast::search(&transcript, &podcast_terms, limit - timed.len())
+        {
+            for (a, b, text) in matches {
+                if let Some(mut item) = hit(&transcript, &text, Some(a), Some(b)) {
+                    item.evidence = format!("Supplied segment times (ms) | {}", item.evidence);
+                    timed.push(item);
+                    found = true;
+                }
+            }
+        } else if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
             if kind == "image" {
                 if let Some(item) = hit(&source, &raw, None, None) {
                     assets.push(item);
