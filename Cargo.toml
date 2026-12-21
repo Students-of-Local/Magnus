@@ -9,7 +9,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/Students-of-Local/local-studio-search"
+repository = "https://github.com/Students-of-Local/magnus"
 homepage = "https://localstudio.ai"
 authors = ["Local Studio contributors"]
 

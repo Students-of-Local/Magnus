@@ -1,36 +1,30 @@
 <p align="center">
-  <img src="docs/brand/mark.svg" width="84" alt="Local Studio mark: a cobalt disc cut by a cloud with three inner leaves">
+  <img src="docs/brand/magnus.svg" width="224" alt="A fawn mastiff as Sherlock Holmes, holding a brass lens in one paw">
 </p>
 
-<h1 align="center">Local Studio Search (<code>lss</code>)</h1>
+<h1 align="center"><img src="docs/brand/wordmark.svg" width="308" alt="Magnus"></h1>
 
-<p align="center">
-  Single-binary Rust search, crawl, social, archive, media, and multimodal decision engine for Linux, macOS, and Windows, paired with a thin TypeScript MCP server and SDK.
-</p>
+<p align="center">Search the web, research papers, archives, media and your own files from a terminal or an AI agent.</p>
 
-Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
+Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
-It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dependencies (no Docker, Redis, or Python stack) and works out of the box with zero API keys.
+## Try a search
 
-## Why `lss` instead of cloud search stacks
+```sh
+lss search --sources builtin:frontier --limit 5 --json -- "GitHub astral-sh/uv"
+lss search --sources builtin:docs --json -- "Python asyncio.TaskGroup"
+lss search --sources builtin:news --json -- "human rights"
+```
 
-| Capability | Exa | Firecrawl | SearXNG | Local Studio Search (`lss`) |
-| --- | --- | --- | --- | --- |
-| Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single native Rust binary (Linux, macOS, Windows) |
-| Search + operators + domain filters | Yes | Limited | Yes | 29 built-in sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
-| Social & forums | Limited | No | Partial | X (official search, separate post lookup), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
-| Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
-| Clean Markdown + `--raw-html` + `/extract` | Basic | Paid/Docker | No | Readability pruning, `--raw-html`, `/llms.txt` + `robots.txt` map, zero-LLM `lss extract` |
-| Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest`, `LightOnOCR-3-4B` / `GLM-OCR` VLM OCR, `tesseract` fallback |
-| Security & privacy | Cloud logged | Cloud logged | Self-hosted | Socket-time SSRF + DNS-rebinding guard, polite per-host rate limiter, `--private`/`--tor`, SIMD AV + prompt-injection scanner |
+The Rust CLI runs on Linux, macOS and Windows. These searches need no API key. Public searches send terms to selected services unless the source filters a public feed locally. Check each result against its original source. Some features use optional tools or credentials.
 
 ## Connect an agent
 
 Use Rust stable and Node.js 20 or later. From a trusted checkout, build the CLI and the stdio server. The last command prints an MCP entry with the local paths. It leaves the agent’s settings alone.
 
 ```sh
-git clone https://github.com/Students-of-Local/local-studio-search
-cd local-studio-search
+git clone https://github.com/Students-of-Local/magnus
+cd magnus
 cargo build --locked --release --bin lss
 (cd packages/mcp && npm ci && npm run build)
 node packages/mcp/dist/cli.js --compact --print-config

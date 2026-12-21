@@ -1,0 +1,58 @@
+"""Build the Magnus portrait directly from the editable, seated vector illustration."""
+import argparse
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+BRAND = Path(__file__).resolve().parents[1] / "docs" / "brand"
+LAYERS = {
+    "figure", "eyes", "muzzle", "head", "cap", "pipe", "tail", "coat", "chest",
+    "grip", "investigate", "glass", "handle", "left-foreleg", "planted-paw",
+    "cravat", "shoulder", "hind-left", "hind-right", "pin", "glint", "rim",
+}
+CROP = """<clipPath id="bust">
+  <path d="M132-26H933V603C883 740 717 803 541 803C344 803 191 748 132 603Z"/>
+</clipPath>"""
+
+
+def layers(svg, required):
+    root = ET.fromstring(svg)
+    ids = [e.get("id") for e in root.iter() if "id" in e.attrib]
+    if len(ids) != len(set(ids)) or not required.issubset(ids):
+        raise ValueError(f"Missing or duplicate layers {required.difference(ids)}")
+    return root
+
+
+def portrait(master):
+    root = layers(master, LAYERS)
+    pose = root.find(".//*[@id='investigate']")
+    if not {"glass", "handle", "left-foreleg", "grip"} <= {e.get("id") for e in pose.iter()}:
+        raise ValueError("Keep the lens and the paw in one posing group")
+    namespace = "http://www.w3.org/2000/svg"
+    ET.register_namespace("", namespace)
+    root.attrib.update(viewBox="108 -30 860 860", width="860", height="860")
+    desc = root.find(f"{{{namespace}}}desc")
+    desc.text = desc.text.replace("A seated fawn mastiff", "Portrait of a fawn mastiff")
+    root.find(f"{{{namespace}}}defs").append(ET.fromstring(CROP))
+    figure = root.find(".//*[@id='figure']")
+    cropped = ET.Element(f"{{{namespace}}}g", {"clip-path": "url(#bust)"})
+    cropped.text = cropped.tail = "\n"
+    for part in list(figure):
+        figure.remove(part)
+        if part.get("id") not in {"tail", "hind-right", "hind-left", "planted-paw"}:
+            cropped.append(part)
+    figure.append(cropped)
+    return ET.tostring(root, encoding="unicode") + "\n"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    output = BRAND / "magnus.svg"
+    image = portrait((BRAND / "magnus-full.svg").read_text(encoding="utf-8"))
+    layers((BRAND / "wordmark.svg").read_text(encoding="utf-8"), set("MAGNUS") | {"spark"})
+    if args.check:
+        if output.read_bytes() != image.encode():
+            raise SystemExit("Stale portrait. Run python3 tools/brand.py")
+    else:
+        output.write_bytes(image.encode())
