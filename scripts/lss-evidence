@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Search deliberately saved LSS responses with SQLite FTS5. No network."""
+"""Search saved LSS responses or imported local records with SQLite FTS5. No network."""
 
 import argparse
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -22,17 +24,26 @@ def require(condition):
         raise ValueError
 
 
-def clean(text):
-    require(isinstance(text, str))
-    text = unicodedata.normalize("NFC", text)
-    text = "".join(c for c in text if c.isprintable() or c.isspace())
-    text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
-    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
-    text = re.sub(
+def redact_fields(text):
+    # Preserve physical line numbers even if the value starts on a later line.
+    return re.sub(
         r"""(?im)\b(?:bearer\s+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
-        "[redacted]",
+        lambda m: "[redacted]" + "\n" * m[0].count("\n"),
         text,
     )
+
+
+def printable(text):
+    require(isinstance(text, str))
+    text = unicodedata.normalize("NFC", text)
+    return "".join(c for c in text if c.isprintable() or c.isspace())
+
+
+def clean(text):
+    text = printable(text)
+    text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
+    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
+    text = redact_fields(text)
     text = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[a-z0-9._-]{12,}", "[redacted]", text)
     return " ".join(text.split())
 
@@ -113,7 +124,15 @@ def rows(doc):
         raise ValueError
 
 
-def open_db(path, write):
+def check_id(db, local, initialize=False):
+    expected = 0x4C535332 if local else 0x4C535331
+    if initialize and db.execute("PRAGMA application_id").fetchone() == (0,):
+        require(not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone())
+        db.execute(f"PRAGMA application_id={expected}")
+    require(db.execute("PRAGMA application_id").fetchone() == (expected,))
+
+
+def open_db(path, write, local=False):
     require(sqlite3.sqlite_version_info >= (3, 35, 0))
     if write and not path.exists():
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -123,10 +142,11 @@ def open_db(path, write):
     if os.name == "posix":
         require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
     db = sqlite3.connect(path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True)
-    if info.st_size:
-        require(db.execute("PRAGMA application_id").fetchone() == (0x4C535331,))
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA temp_store=MEMORY")
+    if write:
+        db.execute("BEGIN IMMEDIATE")
+    check_id(db, local, initialize=write and not info.st_size)
     return db
 
 
@@ -140,18 +160,149 @@ def invalid_constant(_):
     raise ValueError
 
 
-def replace(path, label):
+XREF = r"@[A-Za-z0-9_.-]{1,64}@"
+LOCAL = ("notes", "csv", "gedcom")
+PUBLIC = ("youtube", "reddit", "web")
+
+
+def safe_id(key):
+    # A www. prefix inside a delimited record ID is not a link.
+    return bool(re.fullmatch(XREF, key)) and clean(key.replace(".", "_")) == key.replace(".", "_")
+
+
+def tree_body(parts):
+    # CONT and CONC can split a field label or its value. Redact the
+    # entire logical field if joining the pieces reveals a credential.
+    lines = []
+    start = 0
+    while start < len(parts):
+        end = start + 1
+        while end < len(parts) and parts[end][2] in ("CONT", "CONC"):
+            end += 1
+        group = parts[start:end]
+        hide = False
+        if len(group) > 1:
+            joined = "".join(("\n" if tag == "CONT" else "") + text for _, _, tag, text in group)
+            hide = "[redacted]" in clean(joined)
+        for level, key, tag, value in group:
+            if hide:
+                value = "[redacted]"
+            elif value and not safe_id(value):
+                value = clean(value)
+            lines.append(" ".join(p for p in (level, key, tag, value) if p))
+        start = end
+    return "\n".join(lines)
+
+
+def tree(text):
+    lines = iter(text)
+    require(next(lines, "").rstrip("\r\n") == "0 HEAD")
+    seen = set()
+    key, kind, body, level = None, "HEAD", [], 0
+    for line in lines:
+        line = line.rstrip("\r\n")
+        match = re.fullmatch(rf"(0|[1-9][0-9]?) (?:({XREF}) )?([A-Z_][A-Z0-9_]*)(?: (.*))?", line)
+        require(match and int(match[1]) <= level + 1)
+        level = int(match[1])
+        if level == 0:
+            if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
+                require(key and body)
+                yield f"{key} {kind}", tree_body(body), key
+            if line == "0 TRLR":
+                require(next(lines, None) is None)
+                return
+            key, kind, body = match[2], match[3], []
+            require(kind not in {"HEAD", "TRLR"} and key and key not in seen and safe_id(key))
+            seen.add(key)
+        else:
+            require(not match[2] and match[3] not in {"HEAD", "TRLR"})
+            if kind == "HEAD" and match[3] == "CHAR":
+                require(match[4] == "UTF-8")
+        body.append((match[1], match[2], match[3], match[4] or ""))
+    raise ValueError
+
+
+def csv_lines(text):
+    # csv.reader(strict=True) accepts a stray quote inside an unquoted
+    # field. Check quote positions and cap columns before allocating a row.
+    start, quoted, count = True, False, 1
+    for line in text:
+        for c in line:
+            if c == '"':
+                require(quoted or start)
+                quoted = not quoted
+                start = not quoted  # a second quote escapes the first
+            elif not quoted:
+                start = c in ",\r\n"
+                if c == ",":
+                    count += 1
+                    require(count <= 128)
+                elif c in "\r\n":
+                    count = 1
+        yield line
+    require(not quoted)
+
+
+def local_rows(raw, fmt):
+    require(b"\0" not in raw)
+    content = raw.decode("utf-8-sig")
+    if fmt == "notes":
+        content = redact_fields(printable(content).replace("\r\n", "\n").replace("\r", "\n"))
+    text = io.StringIO(content, newline="")
+    if fmt == "gedcom":
+        yield from tree(text)
+    elif fmt == "notes":
+        for number, line in enumerate(text, 1):
+            if body := clean(line):
+                yield "", body, f"line {number}"
+    else:
+        reader = csv.reader(csv_lines(text), strict=True)
+        headers = [printable(name).strip() for name in next(reader, [])]
+        # Classify before sanitizing. "Password:" can itself be redacted,
+        # losing the context needed to protect the rest of the column.
+        private = ["[redacted]" in redact_fields(name.rstrip(" :=.") + ": value")
+                   for name in headers]
+        names = [clean(name) for name in headers]
+        require(1 <= len(names) <= 128 and all(names) and sum(map(len, names)) <= 2048)
+        require(len(set(n.casefold() for n in names)) == len(names))
+        start = reader.line_num + 1
+        for row in reader:
+            require(len(row) == len(names) and any(value.strip() for value in row))
+            fields = ["[redacted]" if hidden else f"{name}: {clean(value)}"
+                      for name, value, hidden in zip(names, row, private)]
+            end = reader.line_num
+            yield "", "\n".join(fields), f"line {start}" if start == end else f"lines {start}-{end}"
+            start = end + 1
+
+
+def show(path, batch, key):
+    require(safe_id(key))
+    with open_db(path, False, True) as db:
+        row = db.execute(
+            "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?", (batch, key)
+        ).fetchone()
+    return dict(safety_notice=NOTICE, batch=batch, locator=key, record=row[0] if row else None)
+
+
+def replace(path, label, fmt=None):
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label))
     require(clean(label) == label)
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     records = []
-    for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
-        require(len(records) < 20000 and (row[2] or row[3]))
-        records.append((*row, label))
-    with open_db(path, True) as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("PRAGMA application_id=0x4C535331")
+    if fmt:
+        total = 0
+        for title, body, locator in local_rows(raw, fmt):
+            size = len(encode(body))
+            total += size
+            require(size <= 12 * 1024 and total <= 16 * 1024 * 1024 and len(records) < 20000)
+            records.append((fmt, None, title, body, locator, label))
+        require(records)
+    else:
+        for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
+            require(len(records) < 20000 and (row[2] or row[3]))
+            records.append((*row, label))
+    with open_db(path, True, bool(fmt)) as db:
         db.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
         )
@@ -167,15 +318,20 @@ def lookup(path, args):
     phrase = '"' + " ".join(terms) + '"'
     query = phrase if args.phrase else " AND ".join(f'"{w}"' for w in terms)
     result = {"safety_notice": NOTICE, "hits": [], "more": False}
-    with open_db(path, False) as db:
+    require(args.local or args.batch is None)
+    require(args.source is None or args.source in (LOCAL if args.local else PUBLIC))
+    with open_db(path, False, args.local) as db:
         sql = """SELECT source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch
-          FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?)
+          FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)
           ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"""
         seen = set()
-        for source, url, title, body, locator, batch in db.execute(sql, (query, args.source, args.source)):
-            if (url, locator) in seen:
+        for source, url, title, body, locator, batch in db.execute(
+            sql, (query, args.source, args.source, args.batch, args.batch)
+        ):
+            identity = (batch if args.local else url, locator)
+            if identity in seen:
                 continue
-            seen.add((url, locator))
+            seen.add(identity)
             hits = result["hits"]
             offset = max(0, body.find(chr(1)) - 120)
             excerpt = body[offset : offset + 550].replace(chr(1), "[").replace(chr(2), "]")
@@ -193,21 +349,42 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise SystemExit("Check the LSS response or local command arguments. See --help.") from None
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     actions = parser.add_subparsers(dest="action", required=True)
     add = actions.add_parser("add", help="replace one named batch with LSS JSON on stdin")
     add.add_argument("batch")
+    load = actions.add_parser("import", help="replace a local batch from one UTF-8 file on stdin")
+    load.add_argument("batch")
+    load.add_argument("--format", choices=LOCAL, required=True)
+    exact = actions.add_parser("show", help="open a GEDCOM record by tree batch and exact ID")
+    exact.add_argument("batch")
+    exact.add_argument("id")
     find = actions.add_parser("search")
+    find.add_argument("--local", action="store_true")
+    find.add_argument("--batch")
     find.add_argument("query")
-    find.add_argument("--source", choices=("youtube", "reddit", "web"))
+    find.add_argument("--source", choices=PUBLIC + LOCAL)
     find.add_argument("--phrase", action="store_true")
-    find.add_argument("--limit", type=int, default=4)
+    find.add_argument("--limit", "--l", type=int, default=4)
     a = parser.parse_args()
     try:
-        result = replace(a.db, a.batch) if a.action == "add" else lookup(a.db, a)
-        sys.stdout.buffer.write(encode(result))
+        if a.action == "search":
+            result = lookup(a.db, a)
+        elif a.action == "show":
+            require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", a.batch) and clean(a.batch) == a.batch)
+            result = show(a.db, a.batch, a.id)
+        else:
+            result = replace(a.db, a.batch, getattr(a, "format", None))
+        output = encode(result)
+        require(len(output) <= MAX_OUTPUT)
+        sys.stdout.buffer.write(output)
     except (
         ValueError,
         AttributeError,
@@ -216,11 +393,12 @@ def main():
         IndexError,
         OSError,
         sqlite3.Error,
+        csv.Error,
         RecursionError,
         OverflowError,
     ):
         raise SystemExit(
-            "Check the LSS response, input limits, private index permissions and SQLite FTS5 support."
+            "Check the LSS response or local format, index type, input limits, private index permissions and SQLite FTS5 support."
         ) from None
 
 

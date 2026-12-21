@@ -396,6 +396,27 @@ scripts/lss-evidence --db evidence.db search "motor" --source reddit
 
 Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Output is capped at 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
 
+### Build a private file from notes, tables and family trees
+
+Use a separate database in a private directory. Pipe one authorized export at a time. A batch name identifies the file, so use different names for different trees. Import the same batch again to replace it. An empty or malformed import leaves the previous batch in place.
+
+```sh
+umask 077
+scripts/lss-evidence --db records.db import parish --format notes < notes.txt
+scripts/lss-evidence --db records.db import census --format csv < census.csv
+scripts/lss-evidence --db records.db import family --format gedcom < family.ged
+scripts/lss-evidence --db records.db search --local "Ada Example"
+scripts/lss-evidence --db records.db search --local --batch census "Oak Street" --phrase
+scripts/lss-evidence --db records.db show family '@I1@'
+```
+
+A hit includes its batch and a line number, physical CSV line range or GEDCOM ID. Use `--source notes`, `csv` or `gedcom` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
+
+- Notes use one nonblank line per record. CSV needs distinct, nonempty headers (up to 128 columns and 2,048 header characters) and the same number of fields per row. Quoted multiline cells work. Formulas stay text.
+- GEDCOM text must start with `0 HEAD` and end with `0 TRLR`. The importer indexes tagged INDI, FAM, SOUR, NOTE and SNOTE records. Other record types are skipped. Use unique top-level IDs with 1 to 64 ASCII letters, digits, dots, underscores or hyphens between the `@` signs. It does not validate the full standard, open attachments or infer kinship.
+- Limits per import are 8 MiB of UTF-8 and 20,000 indexed records. Cleaned JSON body strings including the final newline can take 12 KiB each and 16 MiB combined. Excerpts normalize whitespace and strip common links and credential fields. Retain the originals.
+- Storage is **unencrypted**. Use an owner-only directory and protect backups. Replacement does not securely erase old bytes. Local and public indexes reject each other's commands. The script makes no network calls. An agent or shell may retain queries and results. Keep sensitive material out of hosted sessions and public queries. Redaction can miss secrets.
+
 ## Checks and CI
 
 ```bash
