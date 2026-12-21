@@ -221,7 +221,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "x_search",
-    "Search X posts from the last seven days with official API access only (X_BEARER_TOKEN, usage may be billed). Search has no fallback. Separate post, thread and article modes can contact external embed and archive providers.",
+    "Search X posts from the last seven days with official API access only (X_BEARER_TOKEN, usage may be billed). Search has no fallback. Never ask for a token in chat. Only discuss secure host setup after an explicit user offer of authorized access. Separate post, thread and article modes can contact external embed and archive providers.",
     {
       queryOrTweet: z.string().min(1).describe("Search query, post URL, or numeric post ID"),
       mode: z
