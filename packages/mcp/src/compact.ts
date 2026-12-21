@@ -24,6 +24,7 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 const sources = {
+  hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
@@ -85,7 +86,8 @@ export function compactTools(server: McpServer, client: LssClient) {
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
-      kind: z.enum(["github","papers","images","video","audio","archives","social"]).optional(),
+      kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
+        .describe("For hf_* use a Hugging Face repo name or arxiv:YYMM.NNNN or arxiv:YYMM.NNNNN."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -122,10 +124,14 @@ export function compactTools(server: McpServer, client: LssClient) {
                 return [[key, value]];
               }),
           ) : {};
-          const lead = { title: editions || siteLanguage ? h.title : short(h.title, 120),
+          const hub = kind?.startsWith("hf_");
+          const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
+            typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
+          const lead = { title: editions || siteLanguage || hub ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
+            ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);

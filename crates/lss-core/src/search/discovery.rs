@@ -1,4 +1,5 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
+mod hub;
 mod sites;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
@@ -16,7 +17,9 @@ const FEED: &str = "https://news.un.org/feed/subscribe/en/news/all/rss.xml";
 pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
-        matches!(source.as_str(), RECENT | NEWS | PLACES) || source.starts_with(sites::PREFIX)
+        matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || source.starts_with(sites::PREFIX)
+            || source.starts_with(hub::PREFIX)
     })
 }
 
@@ -24,10 +27,12 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
     if !selected(raw) {
         return Ok(false);
     }
+    let source = raw[0].trim().to_ascii_lowercase();
     if raw.len() != 1
-        || raw[0]
-            .trim()
-            .to_ascii_lowercase()
+        || source
+            .strip_prefix(hub::PREFIX)
+            .is_some_and(|kind| !hub::valid(kind, query))
+        || source
             .strip_prefix(sites::PREFIX)
             .is_some_and(|lang| !sites::valid(lang, query))
         || query.len() > 512
@@ -45,6 +50,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
 fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
     if let Some(lang) = source.strip_prefix(sites::PREFIX) {
         return sites::request(lang, query);
+    }
+    if let Some(kind) = source.strip_prefix(hub::PREFIX) {
+        return hub::request(kind, query);
     }
     let mut url = match source {
         NEWS => return FEED.into(),
@@ -101,6 +109,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(lang) = source.strip_prefix(sites::PREFIX) {
         return sites::parse(source, lang, query, &data);
+    }
+    if let Some(kind) = source.strip_prefix(hub::PREFIX) {
+        return hub::parse(source, kind, query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {
