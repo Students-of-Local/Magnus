@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "CLI and local HTTP daemon for Local Studio Search (lss)"
+description = "CLI and local HTTP daemon for Magnus (lss)"
 
 [[bin]]
 name = "lss"
