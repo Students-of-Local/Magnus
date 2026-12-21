@@ -8,7 +8,10 @@ use crate::liquid;
 use crate::proxy::ProxyPool;
 use crate::search::{SearchOptions, fuse_rrf_for_query, meta_search};
 use crate::security::UNTRUSTED_DATA_NOTICE;
-use crate::types::{ResearchDossier, SearchHit};
+use crate::types::{
+    CrawlAttempt, CrawlOutcome, ResearchCoverage, ResearchDossier, ScrapeResult, SearchHit,
+    SearchResponse,
+};
 
 #[derive(Debug, Clone)]
 pub struct ResearchOptions {
@@ -49,7 +52,7 @@ fn automatic_pivots(query: &str, opts: &ResearchOptions) -> Vec<(String, Vec<Str
         || crate::search::youtube::selected(&opts.sources)
         || crate::search::archives::dated(&opts.sources)
         || crate::search::law_lookup(&opts.sources)
-        || !(opts.auto_research || opts.hidden_gems)
+        || !opts.auto_research
     {
         return Vec::new();
     }
@@ -180,7 +183,8 @@ pub async fn deep_research(
     let mut diagnostics = wave1.diagnostics;
     let mut sources_queried: Vec<String> = diagnostics.iter().map(|d| d.source.clone()).collect();
 
-    for res in pivot_results.into_iter().flatten() {
+    let mut coverage = ResearchCoverage::default();
+    for res in successful_pivots(pivot_results, &mut coverage) {
         if !res.hits.is_empty() {
             all_lists.push(res.hits);
         }
@@ -229,18 +233,15 @@ pub async fn deep_research(
         include_raw_html: false,
     };
 
-    let crawled_pages = stream::iter(to_crawl)
-        .map(|u| {
-            let cfg_c = cfg;
-            let s_opts = scrape_opts.clone();
-            async move { scrape_url(&u, cfg_c, proxy_pool, &s_opts).await.ok() }
+    let results = stream::iter(to_crawl.into_iter().enumerate())
+        .map(|(i, u)| {
+            let opts = &scrape_opts;
+            async move { (i + 1, scrape_url(&u, cfg, proxy_pool, opts).await) }
         })
         .buffer_unordered(4)
         .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+        .await;
+    let crawled_pages = record_crawls(results, &mut coverage);
 
     Ok(ResearchDossier {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
@@ -249,6 +250,7 @@ pub async fn deep_research(
         sources_queried,
         reranked_with_liquid,
         hits: fused,
+        coverage: Some(coverage),
         crawled_pages,
         diagnostics,
     })
@@ -280,4 +282,107 @@ pub fn generate_hidden_gem_pivots(query: &str) -> Vec<(String, Vec<String>)> {
             ],
         ),
     ]
+}
+
+#[test]
+fn auto_research_alone_controls_generated_queries() {
+    for auto_research in [false, true] {
+        for hidden_gems in [false, true] {
+            let mut opts = ResearchOptions {
+                auto_research,
+                hidden_gems,
+                sources: vec!["github".into()],
+                ..Default::default()
+            };
+            assert_eq!(!automatic_pivots("SQLite", &opts).is_empty(), auto_research);
+            opts.sources = vec!["builtin:recent".into()];
+            assert!(automatic_pivots("SQLite", &opts).is_empty());
+        }
+    }
+}
+
+fn successful_pivots(
+    results: Vec<Result<SearchResponse>>,
+    coverage: &mut ResearchCoverage,
+) -> impl Iterator<Item = SearchResponse> {
+    coverage.pivots_attempted = results.len();
+    coverage.pivots_failed = results.iter().filter(|r| r.is_err()).count();
+    results.into_iter().flatten()
+}
+
+fn record_crawls(
+    mut results: Vec<(usize, Result<ScrapeResult>)>,
+    coverage: &mut ResearchCoverage,
+) -> Vec<ScrapeResult> {
+    results.sort_by_key(|(rank, _)| *rank);
+    let mut pages = vec![];
+    for (rank, result) in results {
+        let result = match result {
+            Err(_) => CrawlOutcome::Failed,
+            Ok(extract) => {
+                let page = pages.len() + 1;
+                let status = if !(200..300).contains(&extract.status) {
+                    CrawlOutcome::HttpError { page }
+                } else if extract.markdown.trim().is_empty() {
+                    CrawlOutcome::Empty { page }
+                } else {
+                    CrawlOutcome::Extracted { page }
+                };
+                pages.push(extract);
+                status
+            }
+        };
+        coverage.crawls.push(CrawlAttempt { rank, result });
+    }
+    pages
+}
+
+#[test]
+fn coverage_preserves_ranks_and_distinguishes_fetch_and_provider_failures() {
+    use serde_json::{from_value, json, to_value};
+    let page = |status: u16, markdown: &str| {
+        Ok(from_value(json!({
+        "safety_notice":"","url":"","final_url":"","status":status,"content_type":"","title":"",
+        "markdown":markdown,"links":[],"media":[],"fetch_tier":"","used_browser_fallback":false,
+        "used_archive_fallback":false,"js_heavy_detected":false,"elapsed_ms":1,"untrusted_source":true
+    })).unwrap())
+    };
+    let old = json!({"safety_notice":"","query":"","elapsed_ms":0,"hits":[],"reranked_with_liquid":false,
+        "sources_queried":[],"crawled_pages":[],"diagnostics":[{"ok":false,"source":"github","elapsed_ms":1,"hit_count":0}]});
+    let mut dossier = from_value::<ResearchDossier>(old.clone()).unwrap();
+    assert!(dossier.coverage.is_none());
+    let mut coverage = ResearchCoverage::default();
+    let mut res = old;
+    res["total_hits"] = json!(0);
+    let failure = || crate::error::LssError::Config("private detail".into());
+    let mut pivots = successful_pivots(
+        vec![Err(failure()), Ok(from_value(res).unwrap())],
+        &mut coverage,
+    );
+    assert!(!pivots.next().unwrap().diagnostics[0].ok);
+    assert!(pivots.next().is_none());
+    drop(pivots);
+    dossier.crawled_pages = record_crawls(
+        vec![
+            (4, page(200, "extract")),
+            (2, Err(failure())),
+            (3, page(200, "   ")),
+            (1, page(404, "error")),
+            (5, page(503, "")),
+        ],
+        &mut coverage,
+    );
+    assert_eq!(dossier.crawled_pages[2].markdown, "extract");
+    dossier.coverage = Some(coverage);
+    let data = to_value(&dossier).unwrap();
+    assert_eq!(
+        data["coverage"],
+        json!({"pivots_attempted":2,"pivots_failed":1,"crawls":[
+            {"rank":1,"page":1,"outcome":"http_error"},{"rank":2,"outcome":"failed"},
+            {"rank":3,"page":2,"outcome":"empty"},{"rank":4,"page":3,"outcome":"extracted"},
+            {"rank":5,"page":4,"outcome":"http_error"}
+        ]})
+    );
+    assert!(!data.to_string().contains("private detail"));
+    assert!(from_value::<ResearchDossier>(data).is_ok());
 }

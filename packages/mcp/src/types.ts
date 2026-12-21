@@ -93,6 +93,15 @@ export interface ResearchDossier {
   reranked_with_liquid: boolean;
   hits: SearchHit[];
   crawled_pages: ScrapeResult[];
+  coverage?: {
+    pivots_attempted: number;
+    pivots_failed: number;
+    /** One-based hit ranks and one-based indices into crawled_pages. */
+    crawls: Array<{ rank: number } & (
+      | { outcome: "failed" }
+      | { outcome: "http_error" | "empty" | "extracted"; page: number }
+    )>;
+  };
   diagnostics: SourceDiagnostic[];
 }
 

@@ -705,6 +705,34 @@ enum DebridAction {
     },
 }
 
+fn research_summary(c: &lss_core::types::ResearchCoverage) -> String {
+    use lss_core::types::CrawlOutcome::*;
+    let mut text = format!(
+        "\nFollow-up searches failed {}/{}\n",
+        c.pivots_failed, c.pivots_attempted
+    );
+    for attempt in &c.crawls {
+        let detail = match attempt.result {
+            Failed => "fetch failed".to_string(),
+            HttpError { page } => format!("page {page}, non-2xx response"),
+            Empty { page } => format!("page {page}, no text"),
+            Extracted { page } => format!("page {page}, text extracted"),
+        };
+        text.push_str(&format!("Hit {} -> {detail}\n", attempt.rank));
+    }
+    text
+}
+
+#[test]
+fn research_summary_reports_missing_evidence() {
+    let coverage = serde_json::from_value(json!({"pivots_attempted":3,"pivots_failed":1,
+      "crawls":[{"rank":1,"outcome":"failed"},{"rank":2,"page":1,"outcome":"extracted"}]}))
+    .unwrap();
+    let summary = research_summary(&coverage);
+    assert!(summary.contains("failed 1/3") && summary.contains("Hit 1 -> fetch failed"));
+    assert!(summary.contains("Hit 2 -> page 1, text extracted"));
+}
+
 fn main() {
     // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
     // with an 8 MiB stack so deep async command graphs never overflow on Windows.
@@ -976,8 +1004,11 @@ async fn run(cli: Cli) -> Result<()> {
                         h.snippet
                     ));
                 }
+                if let Some(coverage) = &dossier.coverage {
+                    body.push_str(&research_summary(coverage));
+                }
                 body.push_str(&format!(
-                    "\n## Crawled Primary Extracts ({})\n",
+                    "\n## Crawled Pages ({})\n",
                     dossier.crawled_pages.len()
                 ));
                 for p in &dossier.crawled_pages {
