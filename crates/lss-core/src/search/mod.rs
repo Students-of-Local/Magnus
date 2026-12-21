@@ -452,6 +452,9 @@ pub async fn meta_search(
         transport.private_mode,
     )?;
 
+    let lookup = wide
+        .then(|| discovery::pinpoint::plan(&parsed_q.clean_query))
+        .flatten();
     let inferred = community::inferred(
         &opts.sources,
         query,
@@ -465,7 +468,8 @@ pub async fn meta_search(
         let filters = &parsed_q;
         let fallback=inferred.as_deref();
         let capture = capture.as_ref();
-        let src_name = src.clone();
+        let primary = lookup.as_ref().filter(|_| src == "hn");
+        let src_name = primary.map_or_else(||src.clone(), |p|p.source.to_string());
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
         let q = if use_raw_ops {
@@ -500,6 +504,16 @@ pub async fn meta_search(
             let t0 = Instant::now();
             let mut reading_archive = false;
             let fut = async {
+                if let Some(primary) = primary {
+                    let mut net = cfg_clone.network.clone();
+                    net.allow_private_urls = false;
+                    net.max_redirects = 0;
+                    net.user_agent = "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)".into();
+                    let client = build_client_with_privacy(&net, proxy_clone.as_deref(), priv_flag)?;
+                    return primary.search(async |url| {
+                        crate::http::fetch_bounded_with_transport(&client, &url, &net, None, via_tor_flag, priv_flag).await
+                    }).await;
+                }
                 match src_name.as_str() {
                     "ddg" => web::search_web(&c, &q, per_source, filters).await,
                     "bing" => web::search_bing_rss(&c, &q, per_source).await,
@@ -942,6 +956,7 @@ async fn collect_sources(
     opts: &SearchOptions,
 ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
     let wide = frontier::selected(&opts.sources);
+    let mut lead = None;
     let total_sources = pending.len();
     let filters = parsed_q.has_filters().then_some(parsed_q);
     let mut by_key = HashMap::new();
@@ -973,7 +988,15 @@ async fn collect_sources(
                 .collect();
             return (ranked, vec![diag]);
         }
-        add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
+        if wide && discovery::pinpoint::is_lookup(&diag.source) {
+            if diag.ok {
+                lead = hits
+                    .into_iter()
+                    .find(|h| filters.is_none_or(|q| q.matches_hit(h)));
+            }
+        } else {
+            add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
+        }
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
@@ -989,7 +1012,15 @@ async fn collect_sources(
 
     let mut hits = rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems);
     if wide {
+        if let Some(ref primary) = lead {
+            let key = canonical_url_key(&primary.url);
+            hits.retain(|h| canonical_url_key(&h.url) != key);
+        }
         frontier::order(&parsed_q.clean_query, &mut hits);
+        if let Some(mut primary) = lead {
+            primary.score = 1.;
+            hits.insert(0, primary);
+        }
     }
     (hits, diagnostics)
 }
@@ -1569,6 +1600,59 @@ mod tests {
         assert_eq!(hits.len(), 1);
         frontier::order("unrelated", &mut hits);
         assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frontier_filters_and_deduplicates_the_precise_record() {
+        let opts = SearchOptions {
+            sources: vec!["builtin:frontier".into()],
+            ..Default::default()
+        };
+        for (q, ok, want) in [
+            ("Python os.remove", true, "builtin:docs"),
+            ("Python os.remove -site:docs.python.org", true, "ddg"),
+            ("Python os.remove", false, "ddg"),
+        ] {
+            let parsed = operators::ParsedQuery::parse(q, &[], &[], None);
+            let pending = ["builtin:docs", "ddg"]
+                .into_iter()
+                .map(|source| async move {
+                    let precise = source == "builtin:docs";
+                    let mut hits = vec![mk_hit(
+                        "os.remove",
+                        "https://docs.python.org/os#remove",
+                        source,
+                        "web",
+                    )];
+                    if !precise {
+                        hits.push(mk_hit(
+                            "Python os.remove",
+                            "https://example.org/other",
+                            source,
+                            "web",
+                        ));
+                    }
+                    (
+                        hits,
+                        SourceDiagnostic {
+                            source: source.into(),
+                            ok: ok || !precise,
+                            elapsed_ms: 0,
+                            hit_count: 1,
+                            error: None,
+                        },
+                    )
+                })
+                .collect();
+            let (rows, _) = collect_sources(pending, &parsed, &opts).await;
+            assert_eq!(rows[0].source, want);
+            assert_eq!(
+                rows.iter()
+                    .filter(|h| h.url.contains("docs.python.org"))
+                    .count(),
+                usize::from(!q.contains("-site:"))
+            );
+        }
     }
 
     #[tokio::test]

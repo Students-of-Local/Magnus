@@ -1,0 +1,305 @@
+//! A precise public identifier may use one of frontier's six slots.
+use super::{FetchedBody, LssError, Result, SearchHit, Value, hit, symbols};
+
+const GITHUB: &str = "github-repository";
+
+pub(in crate::search) struct Lookup {
+    pub(in crate::search) source: &'static str,
+    query: String,
+}
+
+fn repo_id(id: &str) -> bool {
+    id.split('/').count() == 2
+        && id.split('/').all(|s| {
+            !s.is_empty()
+                && s.len() <= 96
+                && !s.starts_with(['.', '-'])
+                && !s.ends_with(['.', '-'])
+                && !s.contains("..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+
+pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
+    if q.len() > 512 || q.contains(char::is_control) {
+        return None;
+    }
+    let q = q.trim();
+    let words: Vec<_> = q.split_whitespace().collect();
+    let lower = q.to_ascii_lowercase();
+    let mut candidates = Vec::new();
+    let mut add = |source, query: String| candidates.push(Lookup { source, query });
+    if let Some(name) = q.strip_suffix("公式サイト") {
+        add("builtin:sites:ja", name.trim().into());
+    }
+    for ending in [" official website", " official site"] {
+        if let Some(name) = lower.strip_suffix(ending) {
+            add("builtin:sites:en", q[..name.len()].trim().into());
+        }
+    }
+    let contains = |s: &str| words.iter().any(|w| w.eq_ignore_ascii_case(s));
+    let projects: Vec<_> = ["Python", "numpy", "scipy", "pandas"]
+        .into_iter()
+        .filter(|p| contains(p))
+        .collect();
+    let dotted: Vec<_> = words.iter().filter(|w| w.contains('.')).collect();
+    if let [symbol] = dotted.as_slice() {
+        let prefix = symbol.split('.').next()?.to_ascii_lowercase();
+        let inferred =
+            matches!(prefix.as_str(), "numpy" | "scipy" | "pandas").then_some(prefix.as_str());
+        let project = match projects.as_slice() {
+            [] => inferred,
+            [p] if inferred.is_none_or(|i| i.eq_ignore_ascii_case(p)) => Some(*p),
+            _ => None,
+        };
+        if let Some(p) = project {
+            add(symbols::SOURCE, format!("{p} {symbol}"));
+        }
+    }
+    let ids: Vec<_> = words.iter().filter(|s| s.contains('/')).collect();
+    if let [id] = ids.as_slice()
+        && repo_id(id)
+    {
+        if contains("github") {
+            add(GITHUB, id.to_string());
+        }
+        if contains("huggingface")
+            || words
+                .windows(2)
+                .any(|p| p[0].eq_ignore_ascii_case("hugging") && p[1].eq_ignore_ascii_case("face"))
+        {
+            let mut typed = false;
+            for (kind, source) in [
+                ("dataset", "builtin:hf:datasets"),
+                ("model", "builtin:hf:models"),
+                ("space", "builtin:hf:spaces"),
+            ] {
+                if contains(kind) || contains(&format!("{kind}s")) {
+                    typed = true;
+                    add(source, id.to_string());
+                }
+            }
+            if !typed
+                && (words.len() == 3 && lower.starts_with("hugging face ")
+                    || words.len() == 2 && contains("huggingface"))
+            {
+                add("builtin:hf:models", id.to_string());
+            }
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    let lookup = candidates.pop()?;
+    if lookup.source != GITHUB && !super::plan(&[lookup.source.into()], &lookup.query).ok()? {
+        return None;
+    }
+    Some(lookup)
+}
+
+impl Lookup {
+    pub(in crate::search) async fn search(
+        &self,
+        fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
+    ) -> Result<Vec<SearchHit>> {
+        if self.source == GITHUB {
+            let invalid = || LssError::Upstream {
+                provider: GITHUB.into(),
+                message: "Unavailable or inconsistent public repository.".into(),
+            };
+            let url = format!("https://api.github.com/repos/{}", self.query);
+            let body = fetch(url.clone()).await.map_err(|_| invalid())?;
+            if body.status != 200 || body.final_url != url {
+                return Err(invalid());
+            }
+            let row: Value = serde_json::from_slice(&body.bytes).map_err(|_| invalid())?;
+            let name = row["full_name"]
+                .as_str()
+                .filter(|id| id.eq_ignore_ascii_case(&self.query))
+                .ok_or_else(invalid)?;
+            if row["private"] != false || row["visibility"] != "public" {
+                return Err(invalid());
+            }
+            return Ok(vec![
+                hit(
+                    GITHUB,
+                    "repository",
+                    name,
+                    format!("https://github.com/{name}"),
+                    "Public GitHub repository. Check its README and license.",
+                )
+                .ok_or_else(invalid)?,
+            ]);
+        }
+        // The symbol parser compares full or project-relative names on dotted
+        // lookups. Two matching definitions are enough to establish ambiguity.
+        let mut rows = super::search(self.source, &self.query, 30, fetch).await?;
+        rows.retain(|h| match self.source {
+            symbols::SOURCE => true,
+            "builtin:sites:ja" | "builtin:sites:en" => h.meta["partial"] == false,
+            _ => h.title.eq_ignore_ascii_case(&self.query),
+        });
+        if rows.len() != 1 {
+            rows.clear();
+        }
+        Ok(rows)
+    }
+}
+
+pub(in crate::search) fn is_lookup(source: &str) -> bool {
+    matches!(
+        source,
+        GITHUB
+            | symbols::SOURCE
+            | "builtin:hf:models"
+            | "builtin:hf:datasets"
+            | "builtin:hf:spaces"
+            | "builtin:sites:en"
+            | "builtin:sites:ja"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_precise_lookups_only() {
+        for (q, source, term) in [
+            (
+                "scipy.signal.zoom_fft",
+                symbols::SOURCE,
+                "scipy scipy.signal.zoom_fft",
+            ),
+            (
+                "NumPy numpy.take_along_axis reference",
+                symbols::SOURCE,
+                "numpy numpy.take_along_axis",
+            ),
+            (
+                "pandas DataFrame.merge validate",
+                symbols::SOURCE,
+                "pandas DataFrame.merge",
+            ),
+            (
+                "Hugging Face datasets org/name",
+                "builtin:hf:datasets",
+                "org/name",
+            ),
+            (
+                "HuggingFace space org/name",
+                "builtin:hf:spaces",
+                "org/name",
+            ),
+            ("Hugging Face org/acme-4", "builtin:hf:models", "org/acme-4"),
+            ("GitHub repo rust-lang/rust", GITHUB, "rust-lang/rust"),
+            (
+                "World Bank official website",
+                "builtin:sites:en",
+                "World Bank",
+            ),
+            (
+                "東京国立博物館 公式サイト",
+                "builtin:sites:ja",
+                "東京国立博物館",
+            ),
+        ] {
+            let lookup = plan(q).unwrap();
+            assert_eq!((lookup.source, lookup.query.as_str()), (source, term));
+        }
+        for q in [
+            "python things",
+            "how to zip a file",
+            "two scipy.foo scipy.bar",
+            "org/repo",
+            "github ../repo",
+            "github a/b/c",
+            "github a/b?redirect",
+            "github a/b c/d",
+            "github a/b official website",
+            "hugging face model dataset a/b",
+            "numpy scipy.zeros",
+            "Hugging Face org/name dataset model",
+            "GitHub a/%2e%2e",
+            "公式サイト",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+    }
+
+    fn body(url: String, data: Value) -> FetchedBody {
+        FetchedBody {
+            final_url: url,
+            status: 200,
+            content_type: "application/json".into(),
+            bytes: serde_json::to_vec(&data).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_requests_and_response_identity() {
+        let repo = plan("GitHub Foo/lib please").unwrap();
+        let public = serde_json::json!({"full_name":"foo/Lib","private":false,"visibility":"public","html_url":"https://other.example"});
+        let rows = repo
+            .search(async |url| {
+                assert_eq!(url, "https://api.github.com/repos/Foo/lib");
+                Ok(body(url, public.clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows[0].url, "https://github.com/foo/Lib");
+        for (key, value) in [
+            ("private", Value::Bool(true)),
+            ("full_name", "other/lib".into()),
+            ("visibility", "internal".into()),
+        ] {
+            let mut row = public.clone();
+            row[key] = value;
+            assert!(repo.search(async |url| Ok(body(url, row))).await.is_err());
+        }
+        assert!(
+            repo.search(async |_| Ok(body("https://other.example".into(), public)))
+                .await
+                .is_err()
+        );
+        let hub = plan("Hugging Face model a/m unrelated").unwrap();
+        let rows = hub
+            .search(async |url| {
+                assert!(url.starts_with("https://huggingface.co/api/models?search=a%2Fm&"));
+                assert!(!url.contains("unrelated"));
+                Ok(body(
+                    url,
+                    serde_json::json!([{"id":"foo/a-m","private":false,"tags":[]}]),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        for (q, prefix) in [
+            (
+                "Python os.remove unrelated",
+                "https://docs.python.org/3/objects.inv",
+            ),
+            (
+                "World Bank official website",
+                "https://www.wikidata.org/w/api.php?",
+            ),
+        ] {
+            assert!(
+                plan(q)
+                    .unwrap()
+                    .search(async |url| {
+                        assert!(
+                            url.starts_with(prefix)
+                                && !url.contains("unrelated")
+                                && !url.contains("official")
+                        );
+                        Ok(body(url, Value::Null))
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}

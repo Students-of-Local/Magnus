@@ -226,7 +226,13 @@ Choose the final HTTPS feed URL without query parameters, fragments, credentials
 
 Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --json` for broad public discovery. Use this source alone. Check provider errors, then open the best original. If coverage is thin, try an earlier name, identifier or date in the relevant archive. Empty results cannot prove absence.
 
-The query goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
+The query normally goes to DuckDuckGo/Bing, Wikipedia, Hacker News and Internet Archive plus two indexes chosen by words in the query. Data uses Zenodo and Harvard Dataverse, software uses GitHub and arXiv, records use the Library of Congress and DocumentCloud, historical materials use the Library and Open Library, health uses Europe PMC and OpenAlex. Other topics add OpenAlex and arXiv. Routing can miss a field. Select sources directly when jurisdiction or coverage matters.
+
+A precise public query can replace Hacker News with one direct lookup. Try `Python pathlib.Path.read_text encoding`, `GitHub tokio-rs/tokio`, `Hugging Face dataset stanfordnlp/imdb`, `World Bank official website` or `東京国立博物館 公式サイト`. The other five sources still receive the broad query. A matching index entry comes first before optional reranking. Check the linked page for the answer.
+
+- A project name and dotted API name use a Python, NumPy, SciPy or pandas documentation index. The publisher receives a request for its index.
+- GitHub or Hugging Face receives the public repository ID. For Hugging Face, specify model, dataset or space. A bare `Hugging Face owner/name` tries the model catalog only.
+- Wikidata receives title candidates for an English or Japanese website request. Its listing is a lead and may be stale.
 
 Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
 
