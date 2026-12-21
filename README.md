@@ -47,6 +47,21 @@ Compact tool results fit in 8 KiB of serialized JSON before transport framing. T
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find a topic in another language
+
+Ask compact search for `{"query":"Tokyo National Museum","editions":"en:ja"}`. Use `title` as a local search term, `url` to read the Japanese article and `origin` to check the English match. Leave out `editions` when searching other indexes with the local title.
+
+The CLI and full MCP search take the same source name. Use it alone.
+
+```sh
+lss search --sources builtin:wiki:en:ja --limit 3 --json -- "Tokyo National Museum"
+lss search --sources builtin:frontier --limit 5 --json -- "東京国立博物館"
+```
+
+LSS asks the first Wikipedia edition for its top 10 to 30 matches and keeps only articles linked to the second edition. The language pair comes from existing article links. It does not translate page text. Check the article subject, especially for names with several meanings. An empty result means no link in that sample. A failed source means the lookup was incomplete.
+
+Choose two different codes from `ar bn cs da de el en es fa fi fr he hi hu id it ja ko nl no pl pt ro ru sv th tr uk ur vi zh`. The first is the query language and the second is the article language.
+
 ## Find a passage for an agent
 
 On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
