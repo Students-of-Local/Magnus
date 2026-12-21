@@ -95,7 +95,7 @@ async function manual(client: LssClient, url: string, topic: string) {
     return fits(out) && (data.leads.length || data.passages.length || !data.atLimit)
       ? out : failure("Manual result too large or incomplete. Try a section URL.");
   } catch {
-    return failure("Manual lookup failed. Check the link and Magnus build.");
+    return failure("Manual lookup failed. Check the URL and installed CLI version.");
   }
 }
 
