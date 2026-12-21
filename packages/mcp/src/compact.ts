@@ -81,16 +81,18 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads. Choose kind or editions, or omit both for broad search. Check failed sources. Use read to verify.",
+  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. Check failed sources. Use read to verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(["github","papers","images","video","audio","archives","social"]).optional(),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
-    async ({ query, editions, kind, fast }) => {
+    async ({ query, editions, kind, fast, siteLanguage }) => {
+      if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
-        const selected = kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const selected = siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast ? 1200 : undefined,
@@ -121,6 +123,8 @@ export function compactTools(server: McpServer, client: LssClient) {
           const lead = { title: editions ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
+            ...(siteLanguage && typeof h.meta?.record_url === "string" && /^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url)
+              ? { record: h.meta.record_url, partial: h.meta.partial === true } : {}),
             ...details, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);

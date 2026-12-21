@@ -8,7 +8,7 @@ use serde_json::json;
 use url::Url;
 
 const PREFIX: &str = "builtin:wiki:";
-const LANGS: &str =
+pub(super) const LANGS: &str =
     "ar bn cs da de el en es fa fi fr he hi hu id it ja ko nl no pl pt ro ru sv th tr uk ur vi zh";
 
 pub(crate) fn selected(raw: &[String]) -> bool {
