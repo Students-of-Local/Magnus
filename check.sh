@@ -24,4 +24,11 @@ fi
 echo "==> TypeScript MCP typecheck, build & integration tests"
 (cd packages/mcp && LSS_BIN="$LSS_BIN_PATH" npm run typecheck && LSS_BIN="$LSS_BIN_PATH" npm test)
 
+if command -v python3 >/dev/null && python3 -c 'import os, sqlite3, sys
+assert os.name == "posix" and sys.version_info >= (3, 11)
+sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE test USING fts5(body)")' 2>/dev/null; then
+  echo "==> Offline personal search"
+  python3 -B scripts/check-local.py
+fi
+
 echo "All Local Studio Search checks passed."

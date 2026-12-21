@@ -321,6 +321,29 @@ When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is requ
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 
+## Search your files and exported conversations
+
+Use `scripts/lss-local` on POSIX with Python 3.11+ and SQLite FTS5. It reads only files you name. It never signs in, scans directories or sends a query to a provider. Use text you own or have permission to process. Keep results out of hosted agent prompts when they need to stay private.
+
+```bash
+scripts/lss-local --db private/library.db build notes.md conversations.json messages.jsonl
+scripts/lss-local --db private/library.db search "project milestones" --phrase
+scripts/lss-local --db private/library.db search --literal - < query.txt
+```
+
+For repeated lookups, keep `scripts/lss-local --db private/library.db search --stream` open. Send one UTF-8 query per line and read one JSON line back. Queries must have 1 to 32 words and at most 480 characters. Invalid input closes the process. Restart it after rebuilding to see the new snapshot.
+
+Each successful build replaces the entire index. Pass every file you want to keep. The directory and database must be owner-only. The database is unencrypted. Common credential fields and links are redacted before indexing. Omit sensitive files because redaction can miss secrets. Use standard input for private queries to keep them out of shell history and process arguments.
+
+- Use UTF-8 `.md` or `.txt` for line search. Use a ChatGPT `conversations.json` export for plain text from visible user and assistant messages on the active branch. Mixed content, tool recipients and hidden branches are skipped.
+- For another export, provide one object per `.jsonl` line with exactly these fields, for example `{"thread":"t1","id":"m1","role":"user","text":"Project milestones","visible":true}`. Only visible user and assistant records are indexed. A malformed file cancels the rebuild.
+- Pass up to 128 regular files, 64 MiB each and 128 MiB total. Links, hidden paths and common credential filenames are rejected. The build reports indexed records and skipped conversation entries.
+- `source_no` is the file position in the build command, starting at 1. Thread and message IDs over 1,024 UTF-8 bytes abort the build.
+- All search words must occur in one message or line. Use `--phrase` for adjacent words or `--literal` to find a mention with matching case and punctuation after whitespace normalization. When another numeric group borders a phone match, LSS returns the line under `possible` with reason `adjacent_numeric_group`. Check the original to distinguish two numbers from a partial match. Commas and semicolons separate numbers. Exact `hits` get priority within the same result and byte limits. Literal search recognizes `email=` and `mail=` as log labels at field boundaries. Use `--phrase` for broader leads. Check the original file and line or message before drawing conclusions. A mention cannot establish who used an address or placed a call.
+- Check the file and line or thread and message before relying on an excerpt. Results fit in 8 KiB and include at most 10 hits. Run `python3 -B scripts/check-local.py --bench` to time 10,000 synthetic messages.
+
+For reporting options, consult [RIPE NCC on network abuse](https://www.ripe.net/languages/en/abuse/) or the FTC guides to [phone scams](https://consumer.ftc.gov/articles/phone-scams) and [phishing](https://consumer.ftc.gov/articles/how-recognize-avoid-phishing-scams). LSS does not submit reports or send identifiers to these sites.
+
 ## Search saved evidence offline
 
 The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
