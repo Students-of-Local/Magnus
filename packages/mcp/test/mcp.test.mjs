@@ -331,7 +331,20 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
   };
   const video = "https://www.youtube.com/watch?v=abcdefghijk";
   const article = "🌍".repeat(42000) + "A+B\n   [C]. next ".repeat(7) + "z".repeat(120000) + "past limit";
-  let reads = 0;
+  let reads = 0, maps = 0;
+  const hub = url + "?nav";
+  const media = url + "/chapter-9.mp3";
+  const form = url + "/d%C3%A9claration.pdf";
+  const long = url + "/abcdefghijklmnopqrstuvwxyz/".repeat(46);
+  const pages = Array.from({ length: 17 }, (_, i) => long + "page-" + i);
+  const deep = "p".repeat(28100) + "[Tax form](" + form + ") [Forgery](https://unknown.org/missing)";
+  const rejected = ["ftp://example.org/a", "https://localhost/", "https://intranet/", "https://host.local/",
+    "http://[::1]/", "https://example.org@elsewhere.org/", "https://127.0.0.1/", "http://0x7f000001/",
+    "https://invalid%zz.org", ...["%2e%2e/other", "auth/login", "inv%69te/code", "api_key", "token",
+    "password", "session", "reset", "signed", "secret", "%2Fsecret", "foo%3Fq", "foo%00", "bad%zz",
+    "q?id=1&id=2", "q?page=1&key=no", "a#reset", "a#non/simple", "a?id=" + "a".repeat(25),
+    "a?chapter=4%26x", "x".repeat(32), "x".repeat(33) + ".pdf"].map(s => url + "/" + s)];
+  const allowed = ["?page=12", "?doc=42&chapter=3", "#Section-2", "/" + "x".repeat(31)].map(s => url + s);
   const budgets = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
@@ -415,6 +428,18 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       res.end(JSON.stringify({ cues: [{ start_ms: 1120, end_ms: 3700, text: "ocean spray" }] }));
     } else {
       assert.equal(body.fallback_archive, false);
+      if (body.url.startsWith(hub)) {
+        maps++;
+        const mode = body.url.slice(hub.length);
+        const links = mode === "cap" ? [...Array(250).fill(media), form] : mode === "empty" ? [form] :
+          [...rejected, url + "/x/".repeat(900), url + "/d%C3%A9claration.pdf/other", form, form,
+           media, url + "/part.epub", url + "/plan.step", url + "/fig.svg", url + "/lecture.mp4", ...pages, ...allowed];
+        res.end(JSON.stringify({ status: mode === "fail" ? 403 : 200, js_heavy_detected: mode === "shell",
+          final_url: hub, markdown: mode === "empty" ? "" : deep, links,
+          media: mode === "cap" ? [...Array(100).fill({ url: media }), { url: form }] :
+            [{ url: media, alt: "Librivox" }, { url: media, alt: "Oral history " + "字".repeat(100) }] }));
+        return;
+      }
       if (body.max_markdown_chars === 160000) {
         res.end(JSON.stringify({ status: 200, final_url: url, markdown: article }));
         return;
@@ -524,6 +549,41 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const first = await call("read", { url });
     let joined = first.markdown, cursor = first.next;
     assert.ok(cursor);
+    const browse = (links, target = hub) => call("read", { url: target, links });
+    const listing = await browse("*");
+    assert.equal(listing.skipped, rejected.length);
+    assert.equal(listing.omitted, 1);
+    assert.ok(listing.next);
+    const seen = listing.links.map(l => l.url);
+    const follow = (target, cursor, error = false) => call("read", { url: target, cursor }, error);
+    const changed = listing.next.split(":").slice(0, 2).join(":");
+    for (const offset of ["0", "-1", "01", "99", "bad", "1:2"]) await follow(hub, changed + ":" + offset, true);
+    await follow(url, listing.next, true);
+    for (const conflict of [{ find:"text" }, { captions:"en" }, { cursor:listing.next }])
+      await call("read", { url: hub, links: "*", ...conflict }, true);
+    let next = listing.next;
+    while (next && seen.length < 100) {
+      const part = await follow(hub, next);
+      seen.push(...part.links.map(l => l.url));
+      next = part.next;
+    }
+    assert.equal(next, null);
+    assert.deepEqual(seen, [url + "/d%C3%A9claration.pdf/other", form, media, url + "/part.epub",
+      url + "/plan.step", url + "/fig.svg", url + "/lecture.mp4", ...pages, ...allowed]);
+    assert.equal(maps, 1);
+    assert.equal((await browse("DÉCLARATION.pdf")).links[0].url, form);
+    await follow(hub, listing.next, true);
+    assert.equal(maps, 2);
+    assert.deepEqual((await browse("example.org tax form")).links, [{url: form, label: "Tax form"}]);
+    const audio = (await browse("librivox history")).links;
+    assert.equal(audio[0].url, media);
+    assert.ok(Buffer.byteLength(audio[0].label) <= 160);
+    assert.deepEqual((await browse("forgery")).links, []);
+    const cap = await browse("pdf", hub + "cap");
+    assert.equal(cap.atLimit, true);
+    assert.deepEqual(cap.links, []);
+    assert.equal((await browse("pdf", hub + "empty")).links[0].url, form);
+    for (const mode of ["fail", "shell"]) await call("read", { url: hub + mode, links: "*" }, true);
     while (cursor && joined.length <= markdown.length) {
       const part = await call("read", { url, cursor });
       assert.ok(part.markdown.length);
@@ -532,6 +592,13 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     }
     assert.equal(joined, markdown);
     assert.equal(reads, 1);
+    let textPage = await call("read", {url: hub}), calls = 1;
+    while (!textPage.markdown.includes(form) && textPage.next && calls < 12) {
+      textPage = await follow(hub, textPage.next);
+      calls++;
+    }
+    assert.ok(textPage.markdown.includes(form));
+    assert.equal(calls, 8);
     await call("read", { url });
     await call("read", { url, cursor: first.next }, true);
     for (const size of [31999, 32000, 32001]) {

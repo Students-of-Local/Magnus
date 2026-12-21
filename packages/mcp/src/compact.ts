@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { navigation } from "./navigation.js";
 import { z } from "zod";
 import type { LssClient } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
@@ -86,9 +87,9 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Goodreads links via Open Library. Check failed sources. Use read to verify.",
+  server.tool("search", "Public leads. Choose kind, editions or siteLanguage, or omit for broad search. uk_records: 1200-1299 Waleton Botle. Check failed sources and verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Topic website via Wikidata. Use en, ja etc."),
       fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
         .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
@@ -157,17 +158,44 @@ export function compactTools(server: McpServer, client: LssClient) {
     });
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
-  server.tool("read", "Read a public URL. Use find for passages, or find with captions for timed YouTube words. For paging use next as cursor.",
+  let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
+  server.tool("read", "Public URL. Use find for text (+captions for timed YouTube). Use links for files and links by words or * for all. Page with next as cursor.",
     { url: readUrl, cursor: z.string().max(60).optional(),
+      links: z.string().trim().min(1).max(120).optional(),
       find: z.string().trim().min(1).max(240).optional(),
       captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
-    async ({ url, cursor, find, captions: language }) => {
+    async ({ url, cursor, links, find, captions: language }) => {
+      if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");
       if (cursor !== undefined && (find || language)) return failure("Use cursor alone with the URL.");
       if (language) {
         if (!find || !/[\p{L}\p{N}]/u.test(find)) return failure("Provide words to find in captions.");
         return captions(client, url, language, find);
       }
       try {
+        if (links || cursor?.startsWith("l:")) {
+          let offset = 0;
+          if (links) {
+            const page = await client.scrape({ url, maxChars: 32000, fallbackArchive: false });
+            if (!(page.status >= 200 && page.status < 300) || page.js_heavy_detected)
+              return failure("No usable link list. Try another page.");
+            index = { ...navigation(page, links), url, id: "l:" + randomUUID() };
+          } else {
+            offset = Number(cursor!.split(":")[2]);
+            if (!index || index.url !== url || !Number.isInteger(offset) || offset < 1
+                || offset >= index.rows.length || cursor !== index.id + ":" + offset)
+              return failure("Expired or invalid cursor. Search links again.");
+          }
+          const { id, rows, skipped, omitted, atLimit, warnings } = index;
+          const chunk = rows.slice(offset, offset + 10);
+          do {
+            const end = offset + chunk.length;
+            const next = end < rows.length ? id + ":" + end : null;
+            const reply = result({ links: chunk, skipped, omitted, atLimit, warnings, next });
+            if (fits(reply)) return reply;
+            chunk.pop();
+          } while (chunk.length);
+          return failure("Link metadata too large.");
+        }
         let start = 0;
         if (cursor === undefined) {
           const page = await client.scrape({ url, maxChars: find ? sampleLimit : 32000, fallbackArchive: false });
