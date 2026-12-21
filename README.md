@@ -76,6 +76,19 @@ LSS asks the first Wikipedia edition for its top 10 to 30 matches and keeps only
 
 Choose two different codes from `ar bn cs da de el en es fa fi fr he hi hu id it ja ko nl no pl pt ro ru sv th tr uk ur vi zh`. The first is the query language and the second is the article language.
 
+## Find a publisher or institution
+
+If broad results miss the source, try compact search with `{"query":"東京国立博物館","siteLanguage":"ja"}`. Use one code from the list above. In the CLI or full MCP, select the source alone.
+
+```sh
+lss search --sources builtin:sites:en --json -- "World Bank population data"
+lss search --sources builtin:sites:ja --json -- "東京国立博物館"
+```
+
+LSS sends the public title and up to five shorter names from its ends to Wikidata in one request. For example, “World Bank” is a partial match. Shorter names need capitals or an acronym. Retry with the exact title in the chosen language when needed.
+
+Check `partial` and the [website statement](https://www.wikidata.org/wiki/Property:P856) linked by `record` (CLI `meta.record_url`). Listings can be stale. LSS skips deprecated statements and any with an end date. Plain search returns a link without visiting it. Open the site and verify the specific document before citing it.
+
 ## Find a passage for an agent
 
 On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.

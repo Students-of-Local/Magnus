@@ -335,6 +335,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query === "東京国立博物館") {
+        assert.deepEqual(body.sources, ["builtin:sites:ja"]);
+        const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
+        const record_url = "https://www.wikidata.org/wiki/Q653433#P856";
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [link, { ...link, meta: { record_url } }, { ...link, meta: { partial: false, record_url: "invalid" } },
+            { ...link, meta: { record_url, partial: false } }, { ...link, meta: { record_url, partial: true } }] }));
+        return;
+      }
       if (body.query === "Apollo 11") {
         assert.equal(body.limit, 12);
         const other = { title: "Podcast", source: "archive", url, snippet: "Apollo 11" };
@@ -409,7 +418,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.deepEqual(budgets, [1200, 3000, 3000]);
     for (const selector of [{ kind: "papers" }, { editions: "en:ja" }])
       await call("search", { query: "topic", fast: true, ...selector }, true);
+    for (const arg of [{ kind: "papers" }, { editions: "en:ja" }, { fast: true }])
+      await call("search", { query: "ignored", siteLanguage: "ja", ...arg }, true);
     assert.equal(budgets.length, 3);
+    const site = await call("search", { query: "東京国立博物館", siteLanguage: "ja" });
+    assert.equal(site.hits[0].record, "https://www.wikidata.org/wiki/Q653433#P856");
+    assert.deepEqual(site.hits.map(h => h.partial), [false, true]);
+    assert.equal(site.omitted, 3);
+    assert.equal(site.hits[0].title.length, 130);
+    assert.equal(budgets.length, 4);
     for (const kind of Object.keys(kinds)) {
       const { hits: [hit] } = await call("search", { kind, query: kind });
       assert.equal(hit.author, "Author");

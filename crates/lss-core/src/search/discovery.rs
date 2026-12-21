@@ -1,4 +1,5 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
+mod sites;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
 use crate::security::sanitize_external_text as clean;
@@ -14,10 +15,8 @@ const FEED: &str = "https://news.un.org/feed/subscribe/en/news/all/rss.xml";
 
 pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            RECENT | NEWS | PLACES
-        )
+        let source = s.trim().to_ascii_lowercase();
+        matches!(source.as_str(), RECENT | NEWS | PLACES) || source.starts_with(sites::PREFIX)
     })
 }
 
@@ -26,6 +25,11 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     if raw.len() != 1
+        || raw[0]
+            .trim()
+            .to_ascii_lowercase()
+            .strip_prefix(sites::PREFIX)
+            .is_some_and(|lang| !sites::valid(lang, query))
         || query.len() > 512
         || !query.chars().any(char::is_alphanumeric)
         || (raw[0].trim().eq_ignore_ascii_case(RECENT) && query.contains(['"', '\\', '*', '?']))
@@ -39,6 +43,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
 }
 
 fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
+    if let Some(lang) = source.strip_prefix(sites::PREFIX) {
+        return sites::request(lang, query);
+    }
     let mut url = match source {
         NEWS => return FEED.into(),
         RECENT => Url::parse("https://www.ebi.ac.uk/europepmc/webservices/rest/search").unwrap(),
@@ -91,6 +98,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     let data: Value = serde_json::from_slice(body).ok()?;
     if !data["error"].is_null() {
         return None;
+    }
+    if let Some(lang) = source.strip_prefix(sites::PREFIX) {
+        return sites::parse(source, lang, query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {
