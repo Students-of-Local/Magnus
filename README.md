@@ -4,25 +4,18 @@
 
 <h1 align="center">Local Studio Search (<code>lss</code>)</h1>
 
-<p align="center">
-  Single-binary Rust search, crawl, social, archive, media, and multimodal decision engine for Linux, macOS, and Windows, paired with a thin TypeScript MCP server and SDK.
-</p>
+Search public sources, read documents and find evidence in your own files. The Rust CLI runs on Linux, macOS and Windows. Agents can use the same commands over MCP.
 
-Local Studio Search gives AI agents fast, local access to the open web, primary archives (WikiLeaks, Internet Archive, Wayback Machine, arXiv, DocumentCloud, CourtListener), social and forum sources (X, Reddit, Bluesky, Hacker News), Amazon product listings, and 1,000+ video/audio platforms, plus local multimodal triage with Liquid AI's `d1-Omni-2B` decision model.
+## Choose a starting point
 
-It compiles to one native binary (`lto = "fat"`, stripped) with zero runtime dependencies (no Docker, Redis, or Python stack) and works out of the box with zero API keys.
+| What you have | What to run | What you get |
+| --- | --- | --- |
+| A topic | `lss search --sources builtin:frontier "solar eclipse"` | Ranked links from several public sources |
+| A question | `lss answer "How is a leap second announced?"` | Passages with numbered citations |
+| A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
+| A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
 
-## Why `lss` instead of cloud search stacks
-
-| Capability | Exa | Firecrawl | SearXNG | Local Studio Search (`lss`) |
-| --- | --- | --- | --- | --- |
-| Local, zero-cost, single binary | Cloud API (paid) | Cloud/Docker stack | Python + Valkey/Redis | Single native Rust binary (Linux, macOS, Windows) |
-| Search + operators + domain filters | Yes | Limited | Yes | 29 built-in sources, `site:`/`-site:`/`filetype:`/`intitle:`, adaptive circuit breaker |
-| Social & forums | Limited | No | Partial | X (official search, separate post lookup), Reddit (OAuth + `old.reddit.com` RSS + Arctic Shift), Bluesky AppView |
-| Cited answer + highlights + find-similar | Paid API | No | No | `lss answer`, `--highlights`, `lss similar` (100% local Okapi BM25) |
-| Clean Markdown + `--raw-html` + `/extract` | Basic | Paid/Docker | No | Readability pruning, `--raw-html`, `/llms.txt` + `robots.txt` map, zero-LLM `lss extract` |
-| Unstructured PDF/EPUB/OCR/DOCX/CSV/RSS | No | Partial | No | Built-in `lss ingest`, `LightOnOCR-3-4B` / `GLM-OCR` VLM OCR, `tesseract` fallback |
-| Security & privacy | Cloud logged | Cloud logged | Self-hosted | Socket-time SSRF + DNS-rebinding guard, polite per-host rate limiter, `--private`/`--tor`, SIMD AV + prompt-injection scanner |
+Web queries go to the selected services. Start with public terms. For sensitive material, check which local tools and optional remote endpoints are configured before processing it.
 
 ## Connect an agent
 
@@ -167,7 +160,7 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss search` fans out concurrently across engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), a polite per-host rate limiter with `Retry-After` backoff (0 ms overhead on the first request to a host), an adaptive circuit breaker, bounded owner-only disk+memory TTL caching (`--no-cache`, `LSS_NO_CACHE=1`, or `lss cache clear`), Reciprocal Rank Fusion plus lexical query-token coverage scoring, query operators (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`), live BM25 passage `--highlights`, and `--hidden-gems`.
 
-`lss answer` runs an Exa `/answer` equivalent locally: parallel search, parallel top-source fetch, corpus-wide Okapi BM25 evidence extraction with `[1]..[N]` exact quotes, and SIMD prompt-injection screening. `lss similar` finds conceptually similar pages while excluding the seed domain by default.
+`lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Check the source before relying on a quote. `lss similar` finds related pages outside the seed domain by default.
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
@@ -205,7 +198,9 @@ lss search "linear algebra" --sources mylib --json
 lss research "LFM3 d1-Omni-2B architecture" --crawl-top 4 --json
 ```
 
-Supported sources (40 built-in): `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `brave`, `exa` (`LSS_EXA_API_KEY`), `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `huggingface` / `hf_datasets` (Hugging Face Datasets Hub with license/size/downloads/gated metadata), `hf_models` (Hugging Face Models Hub with pipeline/library/license), `zenodo` (CERN open-science datasets with DOI/SPDX license), `dataverse` (Harvard Dataverse open academic datasets), `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `archive_video` (Internet Archive movies/B-roll), `archive_audio` (Internet Archive audio/speeches), `wikimedia` / `wikimedia_video` / `wikimedia_audio` (Wikimedia Commons CC0/CC-BY/PD media with license + creator metadata), `openverse` / `openverse_audio` (zero-key Creative Commons images & audio), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
+The following list covers common sources. Web presets can also contact optional search providers when their keys are configured.
+
+Sources include `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia` (independent non-commercial hidden-gem index), `searxng`, `tavily` (`LSS_TAVILY_API_KEY`), `wikipedia`, `hn`, `reddit`, `bluesky` (`bsky`), `github`, `huggingface` / `hf_datasets` (Hugging Face Datasets Hub with license/size/downloads/gated metadata), `hf_models` (Hugging Face Models Hub with pipeline/library/license), `zenodo` (CERN open-science datasets with DOI/SPDX license), `dataverse` (Harvard Dataverse open academic datasets), `loc` (Library of Congress), `wikileaks`, `archive` (Internet Archive), `archive_video` (Internet Archive movies/B-roll), `archive_audio` (Internet Archive audio/speeches), `wikimedia` / `wikimedia_video` / `wikimedia_audio` (Wikimedia Commons CC0/CC-BY/PD media with license + creator metadata), `openverse` / `openverse_audio` (zero-key Creative Commons images & audio), `wayback` (Wayback Machine CDX), `arxiv`, `openalex`, `pmc` (Europe PMC / PubMed), `gutenberg` (EPUB/public domain), `librivox` (public-domain audiobooks), `openlibrary`, `doab` (open textbooks), `catalog` (user-configured OPDS/OpenSearch/HTML catalog URLs via `LSS_CATALOG_URLS`), `documentcloud`, `courtlistener`, `amazon`, `x`, `media` (`yt-dlp`), `rumble`, `twitch`, `odysee`, and `podcasts`.
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
@@ -289,7 +284,7 @@ lss search "open weights" --sources bluesky --json
 
 `lss scrape`, `lss extract`, `lss crawl`, `lss map`, `lss ingest`, and `lss ocr` convert HTML (Readability prose-density scoring, boilerplate pruning, Markdown tables, optional `--raw-html`), PDFs, standalone document images (PNG/JPG/WEBP), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and raw text into clean Markdown, structured JSON (`lss extract`), and BM25 query-ranked agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
 
-- **SOTA VLM OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
+- **Document OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
 - **Browser rendering and archive recovery.** When public pages need JavaScript, automatic discovery tries `lsc` before headless Chromium. Search reads the rendered HTML in a temporary session, including headings and links. Explicit Browserless, CLI and Chromium settings take priority. Private mode skips local CLI rendering. Use the Ardia CLI separately for signed-in tabs. A configured HTTP renderer and Wayback recovery remain available. Pass `--no-archive` to disable archive lookup. Challenge pages return `challenge_blocked`.
 

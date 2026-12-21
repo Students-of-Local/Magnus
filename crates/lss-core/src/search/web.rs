@@ -220,7 +220,7 @@ pub fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
 }
 
-/// Optional Brave Search API connector (when LSS_BRAVE_API_KEY is configured).
+/// Query the configured web index with its subscription token.
 pub async fn search_brave(
     client: &Client,
     api_key: &str,
@@ -828,7 +828,7 @@ pub async fn search_marginalia(
     Ok(hits)
 }
 
-/// Optional BYOK Exa Search API connector (`LSS_EXA_API_KEY`).
+/// Request web results from the configured neural search service.
 pub async fn search_exa(
     client: &Client,
     api_key: &str,

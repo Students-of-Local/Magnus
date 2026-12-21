@@ -63,7 +63,7 @@ enum Commands {
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets such as builtin:frontier, builtin:docs, builtin:news, web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
@@ -84,10 +84,10 @@ enum Commands {
         /// Bypass local disk+memory response cache
         #[arg(long)]
         no_cache: bool,
-        /// Restrict results to comma-separated domains (Exa-style includeDomains; also supports site: in query)
+        /// Restrict results to comma-separated domains (also supports site: in query)
         #[arg(long)]
         include_domains: Option<String>,
-        /// Exclude comma-separated domains (Exa-style excludeDomains; also supports -site: in query)
+        /// Exclude comma-separated domains (also supports -site: in query)
         #[arg(long)]
         exclude_domains: Option<String>,
         /// Filter results by file extension (e.g. pdf, epub; also supports filetype: in query)
@@ -98,7 +98,7 @@ enum Commands {
         highlights: bool,
     },
 
-    /// Grounded citation-backed evidence brief (Exa /answer equivalent, 100% local, zero hallucination)
+    /// Search the web and return relevant passages with numbered citations
     Answer {
         query: String,
         #[arg(long, short, default_value = "web")]
@@ -115,7 +115,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Discover pages conceptually similar to a seed URL (Exa /findSimilar equivalent, 100% local)
+    /// Find pages related to a seed URL, excluding its domain by default
     Similar {
         url: String,
         #[arg(long, short, default_value = "gems")]
@@ -129,7 +129,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Firecrawl /extract equivalent: zero-LLM deterministic structured JSON extraction from any URL
+    /// Fetch a URL and extract JSON fields with their sources
     Extract {
         url: String,
         /// Comma-separated field names (e.g. title,author,date,price,license,summary,"rate limits")
@@ -162,7 +162,7 @@ enum Commands {
         browser: bool,
     },
 
-    /// Firecrawl-class clean Markdown + structured metadata scraper (supports Amazon, Wayback recovery, Browserless/Local Studio Use)
+    /// Read one web page as Markdown with links and structured metadata
     Scrape {
         /// One or more URLs (multiple URLs are scraped concurrently over the shared HTTP/2 pool)
         #[arg(required = true)]
@@ -334,7 +334,7 @@ enum Commands {
         no_hash: bool,
     },
 
-    /// SOTA document OCR via LightOnOCR-3-4B / GLM-OCR (OpenAI VLM endpoint) with local tesseract fallback
+    /// Read images or scanned PDFs with the configured OCR service or local Tesseract
     Ocr {
         /// Local image/PDF path or remote HTTP/HTTPS URL
         target: String,

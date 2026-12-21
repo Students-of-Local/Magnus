@@ -2,9 +2,9 @@
 name: local-studio-search
 description: >-
   Use when an agent needs fast, single-binary multi-source web research,
-  hidden-gem discovery, Firecrawl-style scraping/crawling (including Amazon,
+  archive discovery, scraping and crawling (including Amazon,
   --raw-html, and Wayback recovery), WikiLeaks/Archive.org/arXiv/DocumentCloud
-  primary document search, zero-ban X/Reddit/Bluesky lookup, yt-dlp video/audio
+  primary document search, X/Reddit/Bluesky lookup, yt-dlp video/audio
   search, BYOK Debrid resolution, or Liquid AI d1-Omni-2B multimodal decision
   triage over text, images, audio, and video.
 ---
@@ -57,13 +57,13 @@ For an existing private index, run `lss-evidence --db evidence.db search "terms"
 
 ## Core commands
 
-1. **Grounded answers, similarity discovery, and deep research** (Exa `/answer` and `/findSimilar` equivalents 100% local + multi-wave research):
+1. **Grounded answers, similarity discovery, and deep research**:
    ```bash
    lss answer "your question" --sources gems --json
    lss similar "https://example.org/article" --json
    lss research "your topic" --json
    ```
-2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `datasets`, `models`, `ml`, `video`, `assets`, `broll`, `images`, `sfx`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,brave,marginalia,exa,tavily,wikipedia,hn,reddit,bluesky,bsky,github,huggingface,hf_models,zenodo,dataverse,loc,wikileaks,archive,archive_video,archive_audio,wikimedia,wikimedia_video,wikimedia_audio,openverse,openverse_audio,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
+2. **Targeted parallel search with operators and live highlights** (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`, `--highlights`; `--sources` accepts presets `web`, `social`, `archives`, `books`, `papers`, `datasets`, `models`, `ml`, `video`, `assets`, `broll`, `images`, `sfx`, `gems`, `commerce`, `all`, or any mix of `ddg,bing,searxng,marginalia,tavily,wikipedia,hn,reddit,bluesky,bsky,github,huggingface,hf_models,zenodo,dataverse,loc,wikileaks,archive,archive_video,archive_audio,wikimedia,wikimedia_video,wikimedia_audio,openverse,openverse_audio,wayback,arxiv,openalex,pmc,gutenberg,librivox,openlibrary,doab,catalog,documentcloud,courtlistener,amazon,x,media,rumble,twitch,odysee,podcasts`):
    ```bash
    lss search "query site:arxiv.org" --sources gems --hidden-gems --highlights --json
    lss search "local llm quantization" --sources social --json
@@ -77,7 +77,7 @@ For an existing private index, run `lss-evidence --db evidence.db search "terms"
    lss source test mylib --query "linear algebra" --json
    lss archive catalog "topic" --url "https://catalog.example.org" --json
    ```
-3. **Firecrawl-class scrape, zero-LLM structured extract, SOTA VLM OCR, Qdrant hybrid memory, and ingestion**:
+3. **Page reading, structured extraction, OCR, Qdrant hybrid memory, and ingestion**:
    ```bash
    lss scrape "https://example.com/article" --json
    lss scrape "https://example.com/article" --raw-html --json
@@ -89,7 +89,7 @@ For an existing private index, run `lss-evidence --db evidence.db search "terms"
    lss crawl "https://docs.example.com" --depth 2 --max-pages 15 --json
    lss map "https://docs.example.com" --json
    ```
-4. **Zero-ban X, Reddit, and Bluesky lookup** (no cookie scraping; official BYOK APIs or public embed/RSS/archival endpoints with polite per-host rate limiting):
+4. **X, Reddit and Bluesky lookup** (no cookie scraping; official BYOK APIs or public embed/RSS/archival endpoints with polite per-host rate limiting):
    ```bash
    lss x search "liquid ai d1-omni" --json
    lss x post "https://x.com/user/status/1234567890" --json
