@@ -1073,11 +1073,11 @@ fn add_source_hits(
             if existing.source.split('+').any(|name| name == hit.source) {
                 continue;
             }
-            if jurisdiction(&hit.source)
-                || (hit.source == "youtube"
-                    && hit.meta.contains_key("video_id")
-                    && !jurisdiction(&existing.source))
+            if jurisdiction(&hit.source) || (is_video_hit(&hit) && !jurisdiction(&existing.source))
             {
+                if !jurisdiction(&hit.source) && existing.snippet.len() > hit.snippet.len() {
+                    hit.snippet = std::mem::take(&mut existing.snippet);
+                }
                 hit.score = existing.score + rrf_delta;
                 hit.source = format!("{}+{}", hit.source, existing.source);
                 *existing = hit;
@@ -1094,8 +1094,7 @@ fn add_source_hits(
 }
 
 fn is_video_hit(hit: &SearchHit) -> bool {
-    hit.source == "youtube"
-        || (hit.meta.contains_key("video_id") && hit.source.split('+').any(|s| s == "youtube"))
+    hit.meta.contains_key("video_id") && hit.source.split('+').any(|s| s == "youtube")
 }
 
 fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool) -> Vec<SearchHit> {
@@ -1177,13 +1176,17 @@ fn contains_term(text: &str, term: &str) -> bool {
 /// Fast pure-Rust lexical relevance score in [0.0, 1.25]: weighted title/URL/snippet token coverage + exact phrase bonus.
 fn lexical_relevance_boost(query_lower: &str, tokens: &[&str], hit: &SearchHit) -> f64 {
     let mut title_low = hit.title.to_lowercase();
-    if is_video_hit(hit)
-        && let Some(name) = &hit.author
-    {
+    let video = is_video_hit(hit);
+    if video && let Some(name) = &hit.author {
         title_low.push(' ');
         title_low.push_str(&name.to_lowercase());
     }
-    let url_low = hit.url.to_lowercase();
+    // The watch URL contains a fixed ?v= parameter and an opaque ID.
+    let url_low = if video {
+        String::new()
+    } else {
+        hit.url.to_lowercase()
+    };
     let snip_low = hit.snippet.to_lowercase();
 
     let mut matched = 0.0f64;
@@ -1742,6 +1745,16 @@ mod tests {
     }
 
     #[test]
+    fn video_terms_do_not_override_a_custom_source_named_youtube() {
+        let mut hit = mk_hit("Rust", "https://example.org/production", "youtube", "web");
+        hit.author = Some("custom".into());
+        let score = |h| fuse_rrf_for_query("rust in production", vec![vec![h]], false)[0].score;
+        let custom = score(hit.clone());
+        hit.source = "web".into();
+        assert_eq!(custom, score(hit));
+    }
+
+    #[test]
     fn creator_terms_count_when_ranking_youtube() {
         let mut original = mk_hit(
             "surface grinding setup",
@@ -1749,6 +1762,9 @@ mod tests {
             "youtube",
             "media",
         );
+        original
+            .meta
+            .insert("video_id".into(), "original123".into());
         original.author = Some("Ivy Machines".into());
         let recap = mk_hit(
             "Ivy surface grinding",
@@ -1772,12 +1788,14 @@ mod tests {
             "youtube",
             "media",
         );
-        let other = mk_hit(
+        let mut other = mk_hit(
             "60 min workout",
             "https://www.youtube.com/watch?v=abcdefghijk",
             "youtube",
             "media",
         );
+        other.meta.insert("video_id".into(), "abcdefghijk".into());
+        lesson.meta.insert("video_id".into(), "Abcdefghijk".into());
         lesson.author = Some("Tutor".into());
         let hits = fuse_rrf_for_query("rust | min=60", vec![vec![other, lesson]], false);
         assert_eq!(hits.len(), 2);

@@ -516,7 +516,7 @@ mod tests {
             {"ie_key":"Youtube","id":"item0000002","title":"Delta functions","duration":200,"channel":"Smith"},
             {"ie_key":"Youtube","id":"item0000003","title":"Delta functions","duration":200,"channel":"MIT"}
         ]});
-        let q = "MIT MIT delta | min=0";
+        let q = "MIT MIT delta momentum | min=0";
         let hits = Request::parse(q)
             .unwrap()
             .playlist(rows.to_string().as_bytes())
@@ -527,7 +527,9 @@ mod tests {
             hit.source = "web".into();
             hit.author = None;
             hit.meta.clear();
+            hit.snippet = "momentum".into();
         }
+        let mut merged = None;
         for lists in [
             vec![hits.clone()],
             vec![hits.clone(), web.clone()],
@@ -536,7 +538,31 @@ mod tests {
             let ranked = super::super::fuse_rrf_for_query(q, lists, false);
             assert_eq!(ranked.len(), 2);
             assert_eq!(ranked[0].author.as_deref(), Some("MIT"));
+            if ranked[0].source.contains('+') {
+                assert_eq!(ranked[0].snippet, "momentum");
+                let scores: Vec<_> = ranked.iter().map(|h| (h.url.clone(), h.score)).collect();
+                assert_eq!(*merged.get_or_insert_with(|| scores.clone()), scores);
+            }
         }
+    }
+
+    #[test]
+    fn video_terms_exclude_watch_url_parameters() {
+        let rows: Vec<_> = (0..6)
+            .map(|i| {
+                serde_json::json!({
+                    "ie_key":"Youtube", "id":format!("sample{i:05}"),
+                    "title": if i==5 {"Programming in V"} else {"Programming basics"}
+                })
+            })
+            .collect();
+        let q = "V programming";
+        let hits = Request::parse(q)
+            .unwrap()
+            .playlist(serde_json::json!({"entries":rows}).to_string().as_bytes())
+            .unwrap();
+        let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
+        assert_eq!(ranked[0].title, "Programming in V");
     }
 
     #[test]
