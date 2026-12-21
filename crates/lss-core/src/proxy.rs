@@ -170,32 +170,54 @@ impl ProxyPool {
 
     /// Load cached verified proxies if present, merging with static proxies.
     pub async fn load_cache(&self) -> Result<usize> {
+        Ok(self.merge_cache(false).await?.unwrap_or(0))
+    }
+
+    async fn merge_cache(&self, inventory: bool) -> Result<Option<usize>> {
         let path = self.cache_file();
-        if !path.exists() {
-            return Ok(0);
-        }
-        let data = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|e| LssError::Io {
+        let data = match tokio::fs::read_to_string(&path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result.map_err(|e| LssError::Io {
                 path: path.display().to_string(),
                 message: e.to_string(),
-            })?;
+            })?,
+        };
         let cached: Vec<ProxyEntry> = serde_json::from_str(&data).map_err(|e| LssError::Parse {
             source_name: "proxy_cache".to_string(),
             message: e.to_string(),
         })?;
 
         let mut guard = self.entries.write().await;
-        let mut seen: HashSet<String> = guard.rows.iter().map(|p| p.url.clone()).collect();
-        let mut added = 0usize;
+        let mut seen: std::collections::HashMap<_, _> = guard
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.url.clone(), i))
+            .collect();
+        let configured = guard.rows.len();
         for entry in cached {
-            if entry.state != ProxyState::Quarantined && seen.insert(entry.url.clone()) {
-                guard.rows.push(entry);
-                added += 1;
+            if entry.state == ProxyState::Quarantined {
+                continue;
             }
+            if let Some(&index) = seen.get(&entry.url) {
+                // Copy only historical timing into this disposable report pool.
+                // Static configuration still controls both membership and state.
+                if inventory
+                    && index < configured
+                    && eligible(&entry)
+                    && entry.latency_ms.is_some_and(|t| t > 0)
+                {
+                    guard.rows[index]
+                        .latency_ms
+                        .get_or_insert(entry.latency_ms.unwrap());
+                }
+                continue;
+            }
+            seen.insert(entry.url.clone(), guard.rows.len());
+            guard.rows.push(entry);
         }
         guard.reindex();
-        Ok(added)
+        Ok(Some(guard.rows.len() - configured))
     }
 
     pub async fn save_cache(&self) -> Result<()> {
@@ -358,10 +380,10 @@ impl ProxyPool {
         let private = net.private_mode;
         let pool = Self::new(cfg, net);
         let configured = pool.entries.read().await.rows.len();
-        let status = match pool.cache_file().try_exists() {
-            Ok(false) => "missing",
-            Ok(true) if pool.load_cache().await.is_ok() => "loaded",
-            _ => "unavailable",
+        let status = match pool.merge_cache(true).await {
+            Ok(None) => "missing",
+            Ok(Some(_)) => "loaded",
+            Err(_) => "unavailable",
         };
         let entries = pool.entries.read().await;
         let mut timings: Vec<_> = entries
@@ -477,7 +499,7 @@ mod tests {
             rows.push(e);
         }
         std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
-        let r = ProxyPool::routes(cfg, NetworkConfig::default()).await;
+        let r = ProxyPool::routes(cfg.clone(), NetworkConfig::default()).await;
         assert_eq!(r["configured"], 1);
         assert_eq!(r["cached_eligible"], 3);
         assert_eq!(r["degraded"], 1);
@@ -485,6 +507,19 @@ mod tests {
         assert_eq!(
             r["historical_latency_ms"],
             serde_json::json!({"samples":2,"min":7,"median":8.5})
+        );
+        let mut observed = ProxyEntry::new("http://private-host:8001".into(), "not-static");
+        observed.record_outcome(true, Some(25));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&[observed.clone(), observed]).unwrap(),
+        )
+        .unwrap();
+        let duplicate = ProxyPool::routes(cfg, NetworkConfig::default()).await;
+        assert_eq!(duplicate["cached_eligible"], 0);
+        assert_eq!(
+            duplicate["historical_latency_ms"],
+            serde_json::json!({"samples":1,"min":25,"median":25.0})
         );
         assert_eq!(r["web"]["proxy_only_may_fall_back_direct"], true);
         assert_eq!(r["web"]["private"], "required_route_or_error");
@@ -495,11 +530,17 @@ mod tests {
 
     #[tokio::test]
     async fn indexed_choices_match_filtered_order_after_state_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pool");
+        let pending = ProxyEntry::new("http://not-ready:8001".into(), "cached");
+        std::fs::write(&path, serde_json::to_vec(&[pending]).unwrap()).unwrap();
         let cfg = ProxyConfig {
+            cache_path: Some(path),
             static_proxies: (1..=10).map(|n| format!("http://route-{n}:8001")).collect(),
             ..Default::default()
         };
         let pool = ProxyPool::new(cfg, NetworkConfig::default());
+        assert_eq!(pool.load_cache().await.unwrap(), 1);
         let mut cursor = 0;
         for ok in [false, false, true] {
             for i in 1..=10 {
@@ -511,7 +552,7 @@ mod tests {
                     .await
                     .rows
                     .iter()
-                    .filter(|e| eligible(e))
+                    .filter(|e| matches!(e.state, ProxyState::Healthy | ProxyState::Degraded))
                     .map(|e| e.url.clone())
                     .collect();
                 for key in [None, Some("first"), Some("second"), None] {

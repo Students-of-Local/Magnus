@@ -822,8 +822,39 @@ async fn async_main() -> i32 {
     0
 }
 
+fn command_config(cli: &Cli) -> Result<Config> {
+    Config::load(cli.config.as_deref()).map_err(|error| {
+        if matches!(
+            cli.command,
+            Commands::Proxy {
+                action: ProxyAction::Routes
+            }
+        ) {
+            LssError::Config("route configuration unavailable".into())
+        } else {
+            error
+        }
+    })
+}
+
+#[test]
+fn route_config_errors_omit_paths_and_input() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("private-marker-{}.toml", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(b"private-marker = [").unwrap();
+    drop(file);
+    let mut cli = Cli::try_parse_from(["lss", "proxy", "routes", "--json"]).unwrap();
+    cli.config = Some(path.clone());
+    let result = command_config(&cli);
+    std::fs::remove_file(path).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("private-marker"));
+    assert!(error.contains("route configuration unavailable"));
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let mut cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = command_config(&cli)?;
     if cli.private_mode || cli.use_tor {
         cfg.network.private_mode = true;
     }
