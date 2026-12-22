@@ -605,10 +605,16 @@ async fn rasterize_pdf_pages(pdf_bytes: &[u8], max_pages: usize) -> Result<Vec<V
     Ok(out)
 }
 
+pub(crate) fn tesseract_command() -> Command {
+    let mut cmd = Command::new("tesseract");
+    cmd.args(["stdin", "stdout", "--psm", "3", "-l", "eng"])
+        .kill_on_drop(true);
+    cmd
+}
+
 /// Fast local CPU OCR fallback via `tesseract` over stdin/stdout.
 pub async fn run_tesseract_stdin(image_bytes: &[u8]) -> Result<String> {
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "3", "-l", "eng"])
+    let mut child = tesseract_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
