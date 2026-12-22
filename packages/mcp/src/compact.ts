@@ -186,12 +186,18 @@ export function compactTools(server: McpServer, client: LssClient) {
           const hub = kind?.startsWith("hf_");
           const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
             typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
+          const paper = h.source.split("+").includes("arxiv") &&
+            /^https:\/\/arxiv\.org\/(abs|pdf)\/((?:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}|[A-Za-z][A-Za-z.\-]{0,48}\/[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{3})(?:v[1-9][0-9]{0,8})?)$/.exec(h.url);
+          const related = paper && paper[1] === "abs" && h.meta?.pdf_url === "https://arxiv.org/pdf/" + paper[2]
+            ? { pdf_url: h.meta.pdf_url }
+            : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
+              ? { abstract_url: h.meta.abstract_url } : {};
           const lead = { title: nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
-            ...details, author: kind && h.author ? short(h.author, 100) : undefined,
+            ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: nist ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }

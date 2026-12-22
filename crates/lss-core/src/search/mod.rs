@@ -618,7 +618,8 @@ pub async fn meta_search(
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
                     "wayback" => archives::search_wayback_cdx(&c, &q, per_source).await,
-                    "arxiv" => archives::search_arxiv(&c, &q, per_source).await,
+                    "arxiv" => archives::search_arxiv(&c, &q, per_source).await
+                        .map(|hits| archives::papers::project(hits, filters)),
                     "documentcloud" => archives::search_documentcloud(&c, &q, per_source).await,
                     "courtlistener" => archives::search_courtlistener(&c, &q, per_source).await,
                     "loc" | "library_of_congress" => {
@@ -1091,19 +1092,20 @@ fn add_source_hits(
         }
 
         if let Some(existing) = by_key.get_mut(&key) {
-            if !jurisdiction(&hit.source)
-                && !jurisdiction(&existing.source)
-                && existing.snippet.len() < hit.snippet.len()
-            {
+            let share_snippets =
+                !keep_source_text(&hit.source) && !keep_source_text(&existing.source);
+            if share_snippets && existing.snippet.len() < hit.snippet.len() {
                 existing.snippet = hit.snippet.clone();
             }
             // A repeated listing from one index is not independent evidence.
             if existing.source.split('+').any(|name| name == hit.source) {
                 continue;
             }
-            if jurisdiction(&hit.source) || (is_video_hit(&hit) && !jurisdiction(&existing.source))
+            if jurisdiction(&hit.source)
+                || ((hit.source == "arxiv" || is_video_hit(&hit))
+                    && !jurisdiction(&existing.source))
             {
-                if !jurisdiction(&hit.source) && existing.snippet.len() > hit.snippet.len() {
+                if share_snippets && existing.snippet.len() > hit.snippet.len() {
                     hit.snippet = std::mem::take(&mut existing.snippet);
                 }
                 hit.score = existing.score + rrf_delta;
@@ -1119,6 +1121,11 @@ fn add_source_hits(
             by_key.insert(key, hit);
         }
     }
+}
+
+// A web excerpt may refer to a different revision of the same paper.
+fn keep_source_text(source: &str) -> bool {
+    jurisdiction(source) || source == "arxiv" || source.starts_with("arxiv+")
 }
 
 fn is_video_hit(hit: &SearchHit) -> bool {
