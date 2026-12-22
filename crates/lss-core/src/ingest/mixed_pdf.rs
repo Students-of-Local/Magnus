@@ -11,11 +11,18 @@ use tokio::{
 };
 
 const PAGE_LIMIT: usize = 8;
-const BUDGET: Duration = Duration::from_secs(30);
+pub(super) const BUDGET: Duration = Duration::from_secs(30);
 
 pub(super) fn has_native_text(raw: &str) -> bool {
-    // Preserve the old threshold without counting the new page delimiters.
-    raw.trim().bytes().filter(|&b| b != 12).take(40).count() == 40
+    // A short native cover must never send its scanned neighbors to a model.
+    let text = raw.trim();
+    !text.is_empty()
+        && (text.len() >= 40 || raw.split_terminator('\x0c').any(|p| p.trim().is_empty()))
+}
+
+fn native(mut raw: String) -> String {
+    raw.retain(|c| c != '\x0c');
+    structure_messy_text(&raw)
 }
 
 // One deadline covers rendering, recognition and both pipes. No temporary files,
@@ -72,7 +79,8 @@ pub(super) async fn read_page(pdf: &[u8], page: usize) -> Option<String> {
 }
 
 pub(super) async fn recover<F: Future<Output = Option<String>>>(
-    raw: &str,
+    raw: String,
+    budget: Duration,
     meta: &mut BTreeMap<String, Value>,
     read: impl Fn(usize) -> F,
 ) -> String {
@@ -83,11 +91,10 @@ pub(super) async fn recover<F: Future<Output = Option<String>>>(
     };
     let mut gaps = pages().filter_map(|(n, p)| p.is_empty().then_some(n));
     let selected: Vec<_> = gaps.by_ref().take(PAGE_LIMIT).collect();
-    let native = || structure_messy_text(&raw.replace('\x0c', ""));
     if selected.is_empty() {
-        return native();
+        return native(raw);
     }
-    let deadline = Instant::now() + BUDGET;
+    let deadline = Instant::now() + budget;
     let mut tasks = stream::iter(selected.iter().copied())
         .map(|n| {
             let future = read(n);
@@ -95,7 +102,9 @@ pub(super) async fn recover<F: Future<Output = Option<String>>>(
         })
         .buffer_unordered(2);
     let mut scans = BTreeMap::new();
-    while let Ok(Some((n, result))) = timeout_at(deadline, tasks.next()).await {
+    while Instant::now() < deadline
+        && let Ok(Some((n, result))) = timeout_at(deadline, tasks.next()).await
+    {
         if let Some(text) = result {
             let cleaned = sanitize_external_text(&text, 128 * 1024);
             if !cleaned.trim().is_empty() {
@@ -130,7 +139,7 @@ pub(super) async fn recover<F: Future<Output = Option<String>>>(
         }),
     );
     if scans.is_empty() {
-        return native();
+        return native(raw);
     }
     meta.insert("pdf_engine".into(), "pdftotext+tesseract".into());
     output
@@ -174,16 +183,39 @@ mod tests {
     }
 
     #[test]
-    fn only_real_text_counts_toward_the_existing_native_threshold() {
+    fn even_short_mixed_documents_take_the_local_path() {
         assert!(!has_native_text(&"\n\x0c".repeat(60)));
-        for len in [0usize, 39, 40, 41] {
-            let raw = format!(
-                "{}\x0c\x0c{}\x0c",
-                "A".repeat(len / 2),
-                "b".repeat(len.div_ceil(2))
-            );
-            assert_eq!(has_native_text(&raw), len >= 40);
+        for len in [0, 1, 39, 40, 41] {
+            let cover = "X".repeat(len);
+            assert_eq!(has_native_text(&format!("{cover}\x0c")), len >= 40);
+            assert_eq!(has_native_text(&format!("{cover}\x0c\x0c")), len > 0);
+            assert_eq!(has_native_text(&format!("\x0c{cover}\x0c")), len > 0);
         }
+    }
+
+    #[tokio::test]
+    async fn deadline_retains_completed_pages_and_drops_pending_work() {
+        let mut meta = BTreeMap::new();
+        let active = std::rc::Rc::new(());
+        let input = "cover\x0c\x0c\x0c\x0c\x0c".to_owned();
+        let search = recover(input, Duration::from_millis(50), &mut meta, |n| {
+            assert!(n < 5, "queued page started after expiration");
+            let guard = active.clone();
+            async move {
+                let _guard = guard;
+                if n == 2 {
+                    Some("ready".into())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        });
+        let out = tokio::time::timeout(Duration::from_secs(3), search)
+            .await
+            .unwrap();
+        assert!(out.contains("ready"));
+        assert_eq!(std::rc::Rc::strong_count(&active), 1);
+        assert_eq!(meta["pdf_ocr"]["unread_pages"], json!([3, 4, 5]));
     }
 
     #[tokio::test]
@@ -191,14 +223,20 @@ mod tests {
         let mut meta = BTreeMap::new();
         let native =
             "A complete statement on the first page of this report.\n\n\x0cLast page.\n\x0c";
-        let output = recover(native, &mut meta, |_| async { panic!("unexpected OCR") }).await;
+        let output = recover(native.to_owned(), BUDGET, &mut meta, |_| async {
+            panic!("unexpected OCR")
+        })
+        .await;
         assert_eq!(
             output,
             "A complete statement on the first page of this report.\n\nLast page."
         );
         assert!(meta.is_empty());
         let mixed = format!("{native}\x0c");
-        assert_eq!(recover(&mixed, &mut meta, |_| async { None }).await, output);
+        assert_eq!(
+            recover(mixed, BUDGET, &mut meta, |_| async { None }).await,
+            output
+        );
         assert_eq!(meta["pdf_ocr"]["unread_pages"], json!([3]));
     }
 
@@ -208,7 +246,7 @@ mod tests {
         let raw = format!("{}{}tail", "native\n\x0c".repeat(9), "\x0c".repeat(10));
         let active = Cell::new(0);
         let peak = Cell::new(0);
-        let out = recover(&raw, &mut meta, |n| {
+        let out = recover(raw, BUDGET, &mut meta, |n| {
             assert!((10..=17).contains(&n));
             active.set(active.get() + 1);
             peak.set(peak.get().max(active.get()));
@@ -240,7 +278,7 @@ mod tests {
     async fn native_tail_wins_when_the_scan_would_exceed_the_text_limit() {
         let mut meta = BTreeMap::new();
         let raw = format!("\x0c{} findable tail\x0c", "a".repeat(MAX_TEXT_CHARS - 24));
-        let out = recover(&raw, &mut meta, |_| async {
+        let out = recover(raw, BUDGET, &mut meta, |_| async {
             Some("large supplement".into())
         })
         .await;

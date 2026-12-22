@@ -368,7 +368,7 @@ pub async fn ingest_bytes_with_ocr(
                 report["at_limit"] = true.into();
             }
         } else {
-            rank_chunks(q, &mut chunks, format == "pdf");
+            rank_chunks(q, &mut chunks, metadata.contains_key("pdf_ocr"));
         }
         true
     } else {
@@ -539,7 +539,7 @@ async fn extract_pdf(
             "pdf_engine".to_string(),
             serde_json::Value::from("pdftotext"),
         );
-        let text = mixed_pdf::recover(&poppler_text, &mut meta, |page| {
+        let text = mixed_pdf::recover(poppler_text, mixed_pdf::BUDGET, &mut meta, |page| {
             mixed_pdf::read_page(data, page)
         })
         .await;
@@ -1401,7 +1401,7 @@ pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
     rank_chunks(query, chunks, false);
 }
 
-fn rank_chunks(query: &str, chunks: &mut [AgentChunk], pdf: bool) {
+fn rank_chunks(query: &str, chunks: &mut [AgentChunk], mixed_pdf: bool) {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
     let q_terms = tokenize_bm25(query);
@@ -1414,7 +1414,7 @@ fn rank_chunks(query: &str, chunks: &mut [AgentChunk], pdf: bool) {
     let mut df: HashMap<String, usize> = HashMap::new();
 
     static WRAP: OnceLock<Regex> = OnceLock::new();
-    let wrap = pdf
+    let wrap = mixed_pdf
         .then(|| WRAP.get_or_init(|| Regex::new(r"\b([a-zA-Z]{2,40})-\n([a-z]{2,40})\b").unwrap()));
     for c in chunks.iter() {
         let mut tf: HashMap<String, usize> = HashMap::new();

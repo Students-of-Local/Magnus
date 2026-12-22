@@ -35,7 +35,7 @@ def main():
         cover, scan = args.cover.resolve(), args.scan.resolve()
         native = run("pdftotext", cover, "-")
         pixels = run("pdftotext", scan, "-")
-        require(native.count("\f") == 1 and len(native.strip().encode()) >= 40, "Need a text cover.")
+        require(native.count("\f") == 1 and native.strip(), "Need a text cover.")
         require(pixels.count("\f") == 1 and not pixels.strip(), "The scan must have no text layer.")
         query = " ".join(words(args.phrase))
         require(query and query not in " ".join(words(native)), "Choose a scan-only phrase.")
@@ -46,7 +46,11 @@ def main():
                "--query", args.phrase, "--top-chunks", "1", "--max-chars", "120000"]
         result = json.loads(run(*cmd))
         require(result["metadata"].get("pdf_ocr", {}).get("recovered_pages") == [2], "Missed page 2.")
-        require(query in " ".join(words(result["chunks"][0]["text"])), "Scan missed the top chunk.")
+        chunk = result["chunks"][0]
+        offset = result["markdown"].encode().index(b"## Page 2\n\n")
+        body = chunk["text"].removeprefix("## Page 2\n\n")
+        require(chunk["char_start"] >= offset and f" {query} " in " " + " ".join(words(body)) + " ",
+                "Scan missed the top chunk.")
         require(" ".join(words(native)) in " ".join(words(result["markdown"])), "Lost native text.")
 
         # Hide Tesseract while keeping Poppler. The original must still be searchable.
