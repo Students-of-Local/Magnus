@@ -33,6 +33,7 @@ const sources = {
   papers: ["arxiv", "openalex", "pmc"],
   images: ["wikimedia", "openverse"],
   video: ["builtin:youtube"],
+  recent: ["builtin:recent"], news: ["builtin:news"],
   audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
   archives: ["archive", "loc", "documentcloud"],
   uk_records: ["builtin:uk-records"],
@@ -90,19 +91,19 @@ export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "Public leads. Choose kind, editions or siteLanguage, or omit for broad search. uk_records: 1200-1299 Waleton Botle. Check failed sources and verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
-      fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
+      fast: z.boolean().optional().describe("Broad: 1.2s/source. Video: smaller pool without filters."),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
+        .describe("video: YouTube topic | creator=Name | min=60. news: UN week. recent: Europe PMC month. scans: Wikisource language then phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
-      if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
+      if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
-        const selected = siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast ? 1200 : kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -128,6 +129,7 @@ export function compactTools(server: McpServer, client: LssClient) {
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
           const details = book ? { scope, goodreads_url } : kind ? Object.fromEntries(
             ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
+              ...(kind === "news" ? ["publisher"] : kind === "recent" ? ["journal", "pmid", "first_indexed", "publication_types"] : []),
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
               .flatMap<[string, string | number]>(key => {
                 const value = h.meta?.[key];
