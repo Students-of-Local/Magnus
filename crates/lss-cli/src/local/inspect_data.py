@@ -31,6 +31,7 @@ def read_file(path, limit):
 def column(data, key):
     import numpy as np
 
+    csv.field_size_limit(32 << 20)
     rows = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
     header = next(rows)
     if not key or header.count(key) != 1:
@@ -64,7 +65,7 @@ def column(data, key):
     hits = np.flatnonzero(delta > 3.5 * scale)
     examples = [
         dict(record=int(positions[i]) + 1, value=float(y[i]),
-             robust_z=float((y[i] - median) / scale) if scale else None)
+             robust_z=float((y[i] - median) / scale) if scale and delta[i] / sys.float_info.max <= scale else None)
         for i in hits[np.argsort(-delta[hits], kind="stable")[:30]]
     ]
     return dict(n=len(y), missing=len(values) - len(y), median=median, mad=mad,
@@ -82,8 +83,8 @@ def mesh(data, point):
     vertices = np.vstack([solid["vertices"] for solid in solids])
     if not 0 < len(vertices) <= 1_200_000 or not (np.abs(vertices) <= 1e9).all():
         raise ValueError
-    m = trimesh.Trimesh(vertices, np.arange(len(vertices)).reshape(-1, 3), process=False)
-    m.merge_vertices()
+    unique, inverse = np.unique(vertices, axis=0, return_inverse=True)
+    m = trimesh.Trimesh(unique, inverse.reshape(-1, 3), process=False)
     edges, edge_ids, counts = np.unique(m.edges_sorted, axis=0, return_inverse=True, return_counts=True)
     bad = np.flatnonzero(counts != 2)
     issues = [dict(edge=m.vertices[edges[i]].tolist(), adjacent_faces=int(counts[i])) for i in bad[:20]]

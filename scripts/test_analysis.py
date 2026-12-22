@@ -27,6 +27,17 @@ def run(mode, *args, reject=False, embedded=True, prelude="", hard_stop=False):
     return report
 
 
+def test_distinct_planes(path):
+    vertices = [[x, y, z] for z in (0, 1e-9) for x, y in ((0, 0), (1, 0), (0, 1))]
+    trimesh.Trimesh(vertices, [[0, 1, 2], [3, 4, 5]], process=False).export(path)
+    report = run("stl", path, "--near", ".25", ".25", "1e-9")["result"]
+    assert report["components"] == 2 and report["duplicate_faces"] == 0
+    bounds = sorted(p["bounds"] for p in report["largest"])
+    assert bounds[0][1][2] == 0 and 0 < bounds[1][0][2] == bounds[1][1][2]
+    assert report["nearest"]["face_zero_based"] == 1
+    assert report["nearest"]["point"] == [.25, .25, bounds[1][0][2]]
+
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     src = root / "PRIVATE.csv"
@@ -55,6 +66,9 @@ with tempfile.TemporaryDirectory() as directory:
     shared = run("stl", path)["result"]
     assert shared["components"] == 1 and shared["largest"] == [{"faces": 3, "bounds": [[0, -1, 0], [1, 1, 1]]}]
     assert any(edge["adjacent_faces"] == 3 for edge in shared["edge_examples"])
+    test_distinct_planes(path)
+    src.write_text("x,note\n0,"+"n"*150000+"\n1e-300,a\n2e-300,b\n3e-300,c\n1e100,d\n")
+    assert run("csv", src, "x")["result"]["outliers"] == [dict(record=5, value=1e100, robust_z=None)]
     marker = root / "executed"
     src.write_text(f"open({str(marker)!r},'w')\ndef f(x=[]):\n return x\n return 2\ndef f(): pass\n")
     assert run("python", src)["result"]["issue_count"] == 3 and not marker.exists()
