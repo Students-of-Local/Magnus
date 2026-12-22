@@ -479,10 +479,11 @@ def stream_reply(path, raw):
 
 
 def stream(path):
-    require(not sys.stdin.isatty())
-    while raw := sys.stdin.buffer.readline(4097):
+    require(stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode))
+    path = path.absolute()
+    while raw := sys.stdin.buffer.readline(4096):
         # Stop on framing errors. A suffix must never become a separate query.
-        require(len(raw) <= 4096 and raw.endswith(b"\n"))
+        require(raw.endswith(b"\n"))
         sys.stdout.buffer.write(stream_reply(path, raw))
         del raw
         sys.stdout.buffer.flush()
@@ -512,7 +513,7 @@ def main():
     exact.add_argument("--follow", action="store_true", help="include linked families, citations and notes")
     actions.add_parser(
         "search-stream", help="query private records over a pipe, one JSON object per line",
-        description="Read one local query object per UTF-8 line (4096 bytes including newline). "
+        description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "
                     "Fields: query (required), batch, source, limit, phrase or near. "
                     "Each reply uses a fresh snapshot of the private index.",
         epilog='Example input: {"query":"Oak Street","source":"csv","near":1}',

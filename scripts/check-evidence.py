@@ -201,13 +201,16 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.cli("search", "--local", "piano", ok=False)
         self.cli("show", "a", "@I1@", ok=False)
 
+    def abort_on_fail(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("""CREATE TRIGGER fail_insert BEFORE INSERT ON evidence_content
+                          WHEN NEW.c3='fail' BEGIN SELECT RAISE(ABORT, 'secretvalue'); END""")
+
     def test_local_bounds_and_transaction_rollback(self):
         self.load("notes", b"old record")
         for bad in [b"", b"x\n", b"x,Y\nz", b"a,A\n1,2", b"x,\ny,z", b'x\n"open', b"\xff", b"x\n\0"]:
             self.load("csv", bad, ok=False)
-        with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("""CREATE TRIGGER fail_insert BEFORE INSERT ON evidence_content
-                          WHEN NEW.c3='fail' BEGIN SELECT RAISE(ABORT, 'secretvalue'); END""")
+        self.abort_on_fail()
         self.load("notes", b"inserted\nfail", ok=False)
         self.assertTrue(self.cli("search", "--local", "old")["hits"])
         self.assertFalse(self.cli("search", "--local", "inserted")["hits"])
@@ -525,8 +528,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 with closing(sqlite3.connect(self.db, timeout=0)) as writer:
                     writer.execute("BEGIN EXCLUSIVE")
                     writer.rollback()
-                self.load("notes", b"", "village", ok=False)
+                self.abort_on_fail()
+                self.load("notes", b"inserted\nfail", "village", ok=False)
                 self.assertEqual(len(ask(query)["hits"]), 1)
+                self.assertFalse(ask({"query":"inserted"})["hits"])
                 self.load("notes", b"Pine", "village")
                 self.assertEqual(ask(query)["hits"], [])
                 self.assertEqual(ask({"query":"Pine"}), self.cli("search", "--local", "Pine"))
@@ -540,8 +545,52 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 self.assertEqual(ask({"query":"piano"}), {"error":"index_unavailable"})
             finally:
                 proc.stdin.close()
-                self.assertEqual(proc.wait(timeout=5), 0, proc.stderr.read())
-            self.assertEqual(proc.stdout.read() + proc.stderr.read(), b"")
+                status = proc.wait(timeout=5)
+            self.assertEqual((status, proc.stdout.read(), proc.stderr.read()), (0, b"", b""))
+
+    def test_stream_requires_pipe(self):
+        self.load("notes", b"Oak")
+        cmd = [sys.executable, "-I", tool, "--db", self.db, "search-stream"]
+        with tempfile.TemporaryFile() as data:
+            data.write(b'{"query":"Oak"}\n')
+            data.seek(0)
+            result = subprocess.run(cmd, stdin=data, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertTrue(result.stderr.startswith(b"Check the LSS response"))
+
+    @unittest.skipUnless(os.name == "posix", "rename an open working directory")
+    def test_stream_pins_relative_path_at_startup(self):
+        original = self.db.parent / "records"
+        moved = self.db.parent / "moved"
+        original.mkdir()
+        self.db = original / self.db.name
+        self.load("notes", b"Oak")
+        cmd = [sys.executable, "-I", tool.absolute(), "--db", self.db.name, "search-stream"]
+        with subprocess.Popen(cmd, cwd=original, stdin=-1, stdout=-1, stderr=-1) as proc:
+            def probe():
+                proc.stdin.write(b'{"query":"Oak"}\n')
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+            self.assertTrue(probe()["hits"])
+            original.rename(moved)
+            self.assertEqual(probe(), {"error":"index_unavailable"})
+            moved.rename(original)
+            self.assertTrue(probe()["hits"])
+            self.assertEqual(proc.communicate(timeout=5), (b"", b""))
+            self.assertEqual(proc.returncode, 0)
+
+    def test_stream_rejects_full_line_without_waiting_for_eof(self):
+        cmd = [sys.executable, "-I", tool, "--db", self.db, "search-stream"]
+        with subprocess.Popen(cmd, stdin=-1, stdout=-1, stderr=-1) as proc:
+            proc.stdin.write(b'{"query":"secretvalue"}'.ljust(4096))
+            proc.stdin.flush()
+            try:
+                self.assertEqual(proc.wait(timeout=5), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.stdout.read(), b"")
+            self.assertNotIn(b"secretvalue", proc.stderr.read())
 
     def test_stream_invalid_input_and_frame_boundaries(self):
         self.load("notes", b"Oak Street")

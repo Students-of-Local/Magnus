@@ -555,7 +555,7 @@ Read one JSON line per query in order, including repeats and misses. Each line h
 
 ### Keep offline search open for an agent
 
-Use `search-stream` for interactive searches on an imported **local** records database. One process handles successive requests over a pipe. Each line reopens the same database path, checks access, reads a fresh snapshot and releases it before replying. A writer can refresh the index while the agent is idle. The command has no network listener. Use a trusted private directory and a local agent. The database is unencrypted and the calling program can record queries and results.
+Use `search-stream` for interactive searches on an imported **local** records database. One process handles successive requests through a pipe. It rejects terminals and regular files on stdin. Each line reopens the absolute database path set at startup, checks access, reads a fresh snapshot and releases it before replying. A writer can refresh the index while the agent is idle. The command has no network listener. Use a trusted private directory and a local agent. The database is unencrypted and the calling program can record queries and results.
 
 ```python
 import json
