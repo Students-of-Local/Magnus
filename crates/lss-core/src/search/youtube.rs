@@ -10,10 +10,11 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 
 const CANDIDATES: usize = 30;
+pub(super) const FAST: &str = "builtin:youtube-fast";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) fn route(key: &str, custom: bool) -> bool {
-    key == "builtin:youtube" || (key == "youtube" && !custom)
+    matches!(key, "builtin:youtube" | FAST) || (key == "youtube" && !custom)
 }
 
 pub(super) fn registered(custom: &[super::custom_sources::CustomSourceSpec]) -> bool {
@@ -83,6 +84,7 @@ fn id(s: &str, len: usize) -> bool {
 #[derive(Default)]
 struct Request<'a> {
     topic: &'a str,
+    candidates: usize,
     creator: Option<&'a str>,
     channel: Option<&'a str>,
     min: Option<u32>,
@@ -97,6 +99,7 @@ impl<'a> Request<'a> {
         }
         let mut req = Self {
             topic,
+            candidates: CANDIDATES,
             ..Self::default()
         };
         for item in parts {
@@ -120,10 +123,19 @@ impl<'a> Request<'a> {
         Ok(req)
     }
 
+    fn for_search(q: &'a str, fast: bool, limit: usize) -> Result<Self> {
+        let mut req = Self::parse(q)?;
+        // Narrow searches need the whole pool before applying local filters.
+        if fast && limit <= 5 && !q.contains('|') {
+            req.candidates = 12;
+        }
+        Ok(req)
+    }
+
     fn playlist(&self, raw: &[u8]) -> Result<Vec<SearchHit>> {
         let data: Value = serde_json::from_slice(raw).map_err(|_| failed())?;
         let rows = data["entries"].as_array().ok_or_else(failed)?;
-        if rows.len() > CANDIDATES {
+        if rows.len() > self.candidates {
             return Err(failed());
         }
         let mut hits = vec![];
@@ -232,7 +244,8 @@ fn command(bin: &str, req: &Request) -> Command {
         ])
         .arg(
             format!(
-                "ytsearch{CANDIDATES}:{} {}",
+                "ytsearch{}:{} {}",
+                req.candidates,
                 req.topic,
                 req.creator.unwrap_or("")
             )
@@ -300,14 +313,20 @@ impl Drop for Workers {
     }
 }
 
-pub(super) async fn search(q: &str, bin: &str, restricted: bool) -> Result<Vec<SearchHit>> {
+pub(super) async fn search(
+    q: &str,
+    bin: &str,
+    restricted: bool,
+    fast: bool,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
     if restricted {
         return Err(LssError::InvalidArgument {
             field: "youtube".into(),
             message: "This metadata subprocess cannot use private, Tor or proxy routing.".into(),
         });
     }
-    let req = Request::parse(q)?;
+    let req = Request::for_search(q, fast, limit)?;
     let mut child = command(bin, &req)
         .spawn()
         .map_err(|_| LssError::ToolMissing {
@@ -415,34 +434,90 @@ mod tests {
     #[tokio::test]
     async fn no_launch_when_restricted() {
         assert!(matches!(
-            search("topic", "nonexistent-ytdlp", true).await,
+            search("topic", "nonexistent-ytdlp", true, false, 5).await,
             Err(LssError::InvalidArgument { .. })
         ));
         assert!(matches!(
-            search("topic", "nonexistent-ytdlp", false).await,
+            search("topic", "nonexistent-ytdlp", false, false, 5).await,
             Err(LssError::ToolMissing { .. })
         ));
     }
 
     #[tokio::test]
     async fn blocked_transport_cannot_read_normal_results_or_launch_tools() {
-        for (private_mode, use_proxy, use_tor) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
+        for source in ["builtin:youtube", FAST] {
+            for (private_mode, use_proxy, use_tor) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let opts = super::super::SearchOptions {
+                    sources: vec![source.into()],
+                    private_mode,
+                    use_proxy,
+                    use_tor,
+                    ..Default::default()
+                };
+                let err = super::super::meta_search(
+                    "query",
+                    &crate::config::Config::default(),
+                    None,
+                    &opts,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err,LssError::InvalidArgument{ref field,..} if field=="youtube"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_mistakes_do_not_disable_fast_video_search() {
+        use crate::search::{SearchOptions, meta_search};
+        let mut cfg = crate::config::Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        cfg.media.ytdlp_bin = tmp.path().join("not-installed").to_string_lossy().into();
+        let opts = SearchOptions {
+            no_cache: true,
+            sources: vec![FAST.into()],
+            limit: 5,
+            ..Default::default()
+        };
+        for query in ["topic | min=x", "topic | max=-1", "topic | creator="] {
+            let response = meta_search(query, &cfg, None, &opts).await.unwrap();
+            assert!(!response.diagnostics[0].ok);
+        }
+        let response = meta_search("topic", &cfg, None, &opts).await.unwrap();
+        let error = response.diagnostics[0].error.as_deref().unwrap();
+        assert!(error.contains("yt-dlp"), "{error}");
+    }
+
+    #[test]
+    fn fast_is_separate_and_preserves_filtered_candidate_pools() {
+        assert!(selected(&[FAST.into()]));
+        let cfg = crate::config::Config::default();
+        assert_eq!(
+            super::super::expand_sources(&[FAST.into(), "youtube".into()], &cfg),
+            [FAST, "builtin:youtube"]
+        );
+        for (q, fast, limit, n) in [
+            ("topic", true, 5, 12),
+            ("topic", false, 5, 30),
+            ("topic", true, 6, 30),
+            ("topic | min=60", true, 1, 30),
+            ("topic | max=60", true, 1, 30),
+            ("topic | creator=Teacher", true, 5, 30),
+            ("topic | channel=UC1234567890123456789012", true, 5, 30),
         ] {
-            let opts = super::super::SearchOptions {
-                sources: vec!["builtin:youtube".into()],
-                private_mode,
-                use_proxy,
-                use_tor,
-                ..Default::default()
-            };
-            let err =
-                super::super::meta_search("query", &crate::config::Config::default(), None, &opts)
-                    .await
-                    .unwrap_err();
-            assert!(matches!(err,LssError::InvalidArgument{ref field,..} if field=="youtube"));
+            let req = Request::for_search(q, fast, limit).unwrap();
+            let cmd = command("yt-dlp", &req);
+            let arg = cmd.as_std().get_args().last().unwrap().to_str().unwrap();
+            assert!(arg.starts_with(&format!("ytsearch{n}:topic")));
+            let row = serde_json::json!({"ie_key":"Youtube","id":"Abcdefghijk","title":"topic"});
+            let mut body = serde_json::json!({"entries":vec![row.clone();n]});
+            assert!(req.playlist(body.to_string().as_bytes()).is_ok());
+            body["entries"].as_array_mut().unwrap().push(row);
+            assert!(req.playlist(body.to_string().as_bytes()).is_err());
         }
     }
 
@@ -511,7 +586,7 @@ wait
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(500),
-                search("topic", bin.to_str().unwrap(), false)
+                search("topic", bin.to_str().unwrap(), false, false, 5)
             )
             .await
             .is_err()
