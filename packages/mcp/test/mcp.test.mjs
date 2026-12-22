@@ -451,6 +451,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
             ...Array(8).fill(book)] }));
         return;
       }
+      if (body.query === "arxiv:1706.03762" || body.query === "legacy") {
+        const id = body.query === "legacy" ? "hep-th/9901001v1" : "1706.03762v2";
+        const pdf_url = "https://arxiv.org/pdf/" + id;
+        const abstract_url = "https://arxiv.org/abs/" + id;
+        const paper = { title: "Record", source: "arxiv", url: abstract_url, snippet: "", meta: { pdf_url } };
+        res.end(JSON.stringify({ diagnostics: [{ source: "arxiv", ok: true }], hits: [
+          paper, { ...paper, url: pdf_url, meta: { abstract_url } }, { ...paper, source: "unrelated" },
+          { ...paper, meta: { pdf_url: pdf_url + "0" } }, { ...paper, meta: { pdf_url: pdf_url + "?q" } }] }));
+        return;
+      }
       if (body.query === "Apollo 11") {
         assert.equal(body.limit, 12);
         const other = { title: "Podcast", source: "archive", url, snippet: "Apollo 11" };
@@ -624,6 +634,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       } else assert.equal(hit.papers, undefined);
     }
     await call("search", { query: "ignored", kind: "papers", editions: "en:ja" }, true);
+    const papers = (await call("search", { query: "arxiv:1706.03762" })).hits;
+    const legacy = (await call("search", { query: "legacy" })).hits;
+    assert.equal(legacy.length, 5);
+    assert.equal(legacy[0].pdf_url, "https://arxiv.org/pdf/hep-th/9901001v1");
+    assert.equal(legacy[1].abstract_url, legacy[0].url);
+    assert.equal(legacy[3].pdf_url, undefined);
+    assert.equal(papers.length, 5);
+    assert.equal(papers[0].pdf_url, "https://arxiv.org/pdf/1706.03762v2");
+    assert.equal(papers[1].abstract_url, papers[0].url);
+    assert.ok(papers.slice(2).every(p => !p.pdf_url && !p.abstract_url));
     const found = await call("read", { url, find: "a+b [c]." });
     assert.ok(found.more && found.atLimit);
     assert.equal(found.matches.length, 5);
