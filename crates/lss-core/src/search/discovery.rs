@@ -1,4 +1,5 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
+pub(super) mod audio;
 pub(super) mod books;
 mod hub;
 pub(super) mod phase;
@@ -29,6 +30,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
+            || audio::selected(&source)
             || source.starts_with(books::SOURCE)
             || source.starts_with(symbols::SOURCE)
     })
@@ -61,6 +63,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         });
     }
     if raw.len() != 1
+        || (audio::selected(&source) && audio::request(&source, query).is_none())
         || source
             .strip_prefix(hub::PREFIX)
             .is_some_and(|kind| !hub::valid(kind, query))
@@ -140,7 +143,9 @@ pub(super) async fn search(
         }
         return phase::parse(query, &body.bytes, limit).ok_or_else(invalid);
     }
-    let url = if source == scans::SOURCE {
+    let url = if audio::selected(source) {
+        audio::request(source, query).ok_or_else(invalid)?
+    } else if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
     } else if source == symbols::SOURCE {
         format!(
@@ -149,6 +154,11 @@ pub(super) async fn search(
         )
     } else {
         request(source, query, limit, now.date_naive())
+    };
+    let _slot = if source == audio::MUSIC {
+        Some(audio::reserve().await)
+    } else {
+        None
     };
     let _reservation = if source == books::SOURCE {
         Some(books::reserve().await)
@@ -192,6 +202,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::parse(source, kind, query, &data);
+    }
+    if audio::selected(source) {
+        return audio::parse(source, query, now, &data);
     }
     if source == records::SOURCE {
         return records::parse(query, &data);
