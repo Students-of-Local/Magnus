@@ -328,6 +328,20 @@ lss crawl "https://docs.rs/tokio" --depth 2 --max-pages 15 --include "/tokio" --
 lss map "https://example.org" --limit 100 --json
 ```
 
+### Find a detail in an owner's manual
+
+Start with the contents page for the right model, year and market. In compact MCP use `read` with `url` and `manual`. In full MCP use `ingest` with `target` and a query beginning with `manual: `.
+
+```sh
+lss ingest "https://techinfo.honda.com/rjanisis/pubs/om/ah/at202424iom/enu/index.html" --query "manual: my gas flap is stuck" --json
+```
+
+Inspect `metadata.manual.leads` (compact `leads`). Open a selected section with the same topic to check the passage. For a PDF or local file, use `ingest` and inspect the ranked chunks. Matching runs locally on extracted text with a small English vehicle vocabulary. For example, “fob” can match “remote”. Use `read.find` for literal text.
+
+The HTML search inspects up to 4,096 anchors and offers up to five HTTPS links in the same directory or below. It skips encoded targets and query values. It never opens those links automatically. The directory may include other editions. Check the source, trim and equipment before relying on a passage. `at_limit` (compact `atLimit`) flags capped results. A miss can also mean the content needs rendering or OCR.
+
+Some manuals load individual sections only when you expand them. A partial page can look complete. For example, in the US 2024 Mazda CX-5 manual, search [the Transmitter section](https://www.mazdausa.com/static/manuals/2024/cx-5/contents/04010201.html) for “turn off chirp when I lock with fob”. The parent page alone omits the setting. If you have a searchable PDF for the same edition, you can also search it locally.
+
 ### 4. Liquid AI `d1-Omni-2B` multimodal decision engine
 
 `lss decide` and `--rerank` speak Liquid AI's `/v1/systemone` endpoint directly over local `llama-server` (`llama.cpp` b11960 / v0.8.0+) to evaluate `noul`, `choice`, and `score` questions over text, JSON, images, audio clips, and video files in a single forward pass.
