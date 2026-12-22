@@ -322,7 +322,7 @@ def extract(args, folder, sound, sha, rows):
     tmp = folder/("clip"+suffix)
     if sound:
         import av
-        cut = f"asetpts=N/SR/TB,atrim=start={a/1000}:end={b/1000},asetpts=PTS-STARTPTS"
+        cut = f"asettb=1/sr,asetpts=N,atrim=start={a/1000}:end={b/1000},asetpts=PTS-STARTPTS"
         subprocess.run(["ffmpeg","-v","error","-nostdin","-n","-threads","2","-protocol_whitelist","file",
                         "-f",fmt,"-i",str(src),"-map_metadata","-1","-map_chapters","-1",
                         "-map","0:a:0","-af",cut,"-c:a","pcm_s16le",str(tmp)],
