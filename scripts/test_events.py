@@ -68,6 +68,24 @@ def test_index(root):
     call("find", "sample", "unusual", fail=True)
 
 
+def test_display_intervals(root, index):
+    for fps, start, end, expected in [(25, 100, 900, [(0, 800)]),
+                                      (1, 100, 1100, [(0, 900), (900, 100)])]:
+        src = root / f"delayed-{fps}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            f"nullsrc=s=48x48:r={fps}:d=5,geq=lum='if(eq(N,0),235,16)':cb=128:cr=128",
+            "-vf", f"select='eq(n,0)+eq(n,{fps})+eq(n,{fps+1})'", "-fps_mode", "vfr", src], check=True)
+        data = index("video", src, 10, root/f"index-{fps}")
+        out = root / f"clip-{fps}.mp4"
+        with tempfile.TemporaryDirectory(dir=root) as d:
+            lib["extract"](SimpleNamespace(file=src, out=out, start=start, end=end), Path(d), *data)
+        with av.open(str(out)) as file:
+            frames = list(file.decode(video=0))
+            assert [(round(f.time*1000), round(f.duration*f.time_base*1000)) for f in frames] == expected
+            assert frames[0].to_ndarray(format="gray").mean() > 220
+            assert all(f.to_ndarray(format="gray").mean() < 10 for f in frames[1:])
+
+
 def test_samples(root):
     class Network:
         def run(self, _, inputs):
@@ -94,6 +112,7 @@ def test_samples(root):
         query = SimpleNamespace(query="someone coughs", limit=2, gap=481)
         first, second = lib["find"](query, *data)["hits"]
         assert abs(first["start_ms"]-second["start_ms"]) == 960
+        test_display_intervals(root, index)
         for fps, hz, target in [(24, 5, 10), (30, 4, 8)]:
             src = root/f"{fps}.mp4"
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",

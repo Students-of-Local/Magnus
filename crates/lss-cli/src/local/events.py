@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+from fractions import Fraction
 import re
 import stat
 import struct
@@ -121,13 +122,10 @@ def audio(file, hz):
             n += 1
 
 
-def video(file, hz):
-    net = model("vision_model_quantized")
+def timeline(file):
     stream = file.streams.video[0]
     require(0 < stream.width * stream.height <= 16_000_000)
-    mean = np.array([.48145466, .4578275, .40821073], np.float32)
-    sd = np.array([.26862954, .26130258, .27577711], np.float32)
-    next_ms, first, last = 0, None, -1
+    first, last = None, -1
     pending = None
     size = stream.width, stream.height
     for k, frame in enumerate(file.decode(stream)):
@@ -141,7 +139,18 @@ def video(file, hz):
         last = ms
         if pending is not None:
             yield start, ms, k-1, pending
-            pending = None
+        start, pending = ms, frame
+    if pending is not None:
+        duration = float(frame.duration * frame.time_base) if frame.duration else 1/float(stream.average_rate or 30)
+        yield start, start+max(1, round(duration*1000)), k, pending
+
+
+def video(file, hz):
+    net = model("vision_model_quantized")
+    mean = np.array([.48145466, .4578275, .40821073], np.float32)
+    sd = np.array([.26862954, .26130258, .27577711], np.float32)
+    next_ms = 0
+    for ms, end, k, frame in timeline(file):
         if ms < next_ms:
             continue
         next_ms = (ms*hz//1000+1)*1000/hz
@@ -152,10 +161,7 @@ def video(file, hz):
         crop = rgb[y:y+224, x:x+224]
         pixels = ((crop.astype(np.float32)/255-mean)/sd).transpose(2, 0, 1)[None]
         vector = net.run(None, {"pixel_values": pixels})[0][0]
-        start, pending = ms, norm(vector)
-    if pending is not None:
-        duration = float(frame.duration * frame.time_base) if frame.duration else 1/float(stream.average_rate or 30)
-        yield start, start+max(1, round(duration*1000)), k, pending
+        yield ms, end, k, norm(vector)
 
 
 def layout(sound):
@@ -181,6 +187,7 @@ def build(args, folder):
         out.seek(0)
         out.write(HEADER.pack(b"LSSAV002", sound, sha, digest.digest()))
     require(count, "No samples in the selected stream")
+    tmp.chmod(0o600)
     os.link(tmp, args.index)
     return dict(kind=args.kind, windows=count, sha256=sha.hex(), last_start_ms=start)
 
@@ -264,6 +271,47 @@ def find(args, sound, sha, rows):
     return result
 
 
+def clip_video(src, fmt, tmp, a, b):
+    import av
+    clock = Fraction(1, 1000)
+    durations = {}
+    with av.open(str(src), format=fmt, options={"protocol_whitelist":"file"}) as file, av.open(str(tmp), "w") as out:
+        stream = out.add_stream("libx264", options={"bf":"0", "crf":"17", "preset":"veryfast"})
+        stream.codec_context.time_base = stream.time_base = clock
+        stream.thread_count = 2
+        stream.pix_fmt = "yuv420p"
+
+        def emit(frame):
+            for packet in stream.encode(frame):
+                packet.duration = durations[packet.pts]
+                out.mux(packet)
+
+        for start, end, _, frame in timeline(file):
+            if end <= a:
+                continue
+            if start >= b:
+                break
+            h, w = frame.height, frame.width
+            if not durations:
+                stream.width, stream.height = w+w%2, h+h%2
+            if w%2 or h%2:
+                pixels = np.zeros((h+h%2, w+w%2, 3), np.uint8)
+                pixels[:h,:w] = frame.to_ndarray(format="rgb24")
+                frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            # Keep the frame already visible at a, including its remaining display time.
+            frame.pts = max(start, a)-a
+            frame.time_base = clock
+            durations[frame.pts] = min(end, b)-max(start, a)
+            emit(frame)
+            if end >= b:
+                break
+        require(sum(durations.values()) == b-a)
+        emit(None)
+    with av.open(str(tmp)) as check:
+        actual = [(round(f.time*1000), round(f.duration*f.time_base*1000)) for f in check.decode(video=0)]
+        require(actual == list(durations.items()), "Video display times changed during export")
+
+
 def extract(args, folder, sound, sha, rows):
     src, fmt, actual = snapshot(args.file, folder)
     require(sha == actual, "Source differs from the indexed file")
@@ -272,35 +320,20 @@ def extract(args, folder, sound, sha, rows):
     suffix = ".wav" if sound else ".mp4"
     require(args.out.suffix.lower() == suffix, "Use WAV for sound or MP4 for silent video")
     tmp = folder/("clip"+suffix)
-    cut = f"trim=start={a/1000}:end={b/1000}"
-    # A search hit identifies one decoded frame, even for fractional or variable frame rates.
-    exact = rows[(rows["start"] == a) & (rows["end"] == b)]
-    if not sound and len(exact):
-        number = int(exact["frame"][0])
-        cut = f"trim=start_frame={number}:end_frame={number+1}"
-    codec = (["-map","0:a:0","-af",f"asetpts=N/SR/TB,a{cut},asetpts=PTS-STARTPTS","-c:a","pcm_s16le"] if sound else
-             ["-map","0:v:0","-vf",f"setpts=PTS-STARTPTS,{cut},setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2",
-              "-fps_mode","passthrough",
-              "-c:v","libx264","-threads","2","-crf","17","-pix_fmt","yuv420p","-an"])
-    subprocess.run(["ffmpeg","-v","error","-nostdin","-n","-threads","2","-protocol_whitelist","file",
-                    "-f",fmt,"-i",str(src),"-map_metadata","-1","-map_chapters","-1",*codec,str(tmp)],
-                   timeout=300, check=True, stderr=subprocess.DEVNULL)
-    import av
-    with av.open(str(tmp), options={"protocol_whitelist":"file"}) as file:
-        frames = file.decode()
-        first = next(frames, None)
-        require(first is not None, "No decodable samples")
-        if sound:
-            samples = first.samples + sum(f.samples for f in frames)
-            require(abs(samples-(b-a)*first.sample_rate/1000) <= 1+first.sample_rate/1000)
-        elif len(exact):
-            require(next(frames, None) is None)
-        else:
-            last = first
-            for last in frames:
-                pass
-            duration = float(last.duration * last.time_base) if last.duration else 0
-            require(abs(last.time+duration-(b-a)/1000) <= max(duration, .001)+.002)
+    if sound:
+        import av
+        cut = f"asetpts=N/SR/TB,atrim=start={a/1000}:end={b/1000},asetpts=PTS-STARTPTS"
+        subprocess.run(["ffmpeg","-v","error","-nostdin","-n","-threads","2","-protocol_whitelist","file",
+                        "-f",fmt,"-i",str(src),"-map_metadata","-1","-map_chapters","-1",
+                        "-map","0:a:0","-af",cut,"-c:a","pcm_s16le",str(tmp)],
+                       timeout=300, check=True, stderr=subprocess.DEVNULL)
+        with av.open(str(tmp)) as file:
+            samples = sum(f.samples for f in file.decode(audio=0))
+            rate = file.streams.audio[0].rate
+            require(samples and abs(samples-(b-a)*rate/1000) <= 1+rate/1000)
+    else:
+        clip_video(src, fmt, tmp, a, b)
+    tmp.chmod(0o600)
     with tmp.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     os.link(tmp, args.out)

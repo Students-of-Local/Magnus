@@ -1,6 +1,6 @@
 # Find scenes and sounds in a local recording
 
-Use Unix and Python 3.11+ with NumPy, PyAV, ONNX Runtime and tokenizers. Clip export uses FFmpeg with libx264 for video. No model download runs automatically. Run the first command below, choose the files you need, and save them with their listed names in a private directory. The tool verifies the listed SHA-256 values before inference.
+Use Unix and Python 3.11+ with NumPy, PyAV, ONNX Runtime and tokenizers. Clip export uses FFmpeg for audio and PyAV with libx264 for video. No model download runs automatically. Run the first command below, choose the files you need, and save them with their listed names in a private directory. The tool verifies the listed SHA-256 values before inference.
 
 ```bash
 events() { python3 -I crates/lss-cli/src/local/events.py "$@"; }
@@ -24,4 +24,4 @@ Use trusted local media and private directories. A file up to 1 GiB is copied te
 
 Times use milliseconds from the first decoded audio sample or video frame. Frame numbers start at zero. The gap separates candidate starts in milliseconds. Export checks the source digest and accepts intervals of up to two minutes within the indexed range. It creates a PCM WAV or silent MP4, with a separate output digest.
 
-Video hits use the decoded frame number for exact-hit export. Millisecond boundaries round down. Export pads an odd width or height with one black column or row. Use a constant frame size and increasing timestamps. Index checksums detect corruption. Keep the source and index in trusted storage.
+Video export retains the frame visible when the interval starts. It verifies each decoded timestamp and duration before publishing. Millisecond boundaries round down. Export pads an odd width or height with one black column or row. Use a constant frame size and increasing timestamps. Index checksums detect corruption. Keep the source and index in trusted storage.
