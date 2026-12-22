@@ -570,6 +570,34 @@ Send 1 to 32 strings in at most 64 KiB of UTF-8 JSON. Each query accepts up to 4
 
 Read one JSON line per query in order, including repeats and misses. Each line has the same safety notice, hits and `more` flag as a single search. The maximum reply is 512 KiB. For a small context, send fewer queries or lower `--limit`. If a query fails, the command exits without printing earlier results.
 
+### Keep offline search open for an agent
+
+Use `search-stream` for interactive searches on an imported **local** records database. One process handles successive requests through a pipe. It rejects terminals and regular files on stdin. Each line reopens the absolute database path set at startup, checks access, reads a fresh snapshot and releases it before replying. A writer can refresh the index while the agent is idle. The command has no network listener. Use a trusted private directory and a local agent. The database is unencrypted and the calling program can record queries and results.
+
+```python
+import json
+import subprocess
+import sys
+
+with subprocess.Popen(
+    [sys.executable, "-I", "scripts/lss-evidence", "--db", "records.db", "search-stream"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as search:
+    for request in [{"query": "Oak Street", "phrase": True},
+                    {"query": "Vega Oak", "near": 3, "source": "csv", "limit": 2}]:
+        print(json.dumps(request), file=search.stdin, flush=True)
+        reply = json.loads(search.stdout.readline())
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
+```
+
+Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. Only the string `query` is required. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv` or `gedcom`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
+
+Choose `"phrase": true` for consecutive words in order or `"near": 3` for SQLite FTS5 proximity within a single indexed field. For two terms this allows up to three intervening words in either order. With three or more terms the distance counts words between the first and last matches, including intervening search terms. Use 2 to 24 terms and a distance from 0 to 50. A CSV row is indexed as one body, so matches can span cells. The same options are available as `--phrase` and `--near 3` on `search` and `search-many`. Without either option all terms must occur in the record.
+
+When queries are known up front, `search-many` reuses identical expressions within its one snapshot and returns a line for every input, including repeats. The stream keeps no result cache between requests.
+
 ### Build a private file from notes, tables and family trees
 
 Use a separate database in a private directory. Pipe one authorized export at a time. A batch name identifies the file, so use different names for different trees. Import the same batch again to replace it. An empty or malformed import leaves the previous batch in place.
