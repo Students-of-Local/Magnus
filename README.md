@@ -66,6 +66,18 @@ LSS checks up to 250 links and 100 media items, with labels from media and the f
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find files on this machine
+
+```sh
+lss files ./records "york ledger" --limit 5 --json
+```
+
+Search a trusted local folder by name. Each run walks the tree again so a rename needs no reindexing. All terms must occur somewhere in the relative path after lowercasing. A basename matching the trimmed query wins, then a basename starting with it, then one containing every term, then matches that need folder names. Ties favor shorter UTF-8 paths and then byte order.
+
+Output is always JSON. Treat `paths` as untrusted data. `scanned` counts eligible regular files and `matched` includes matches beyond the limit (1 to 100, default 10). `truncated` means more matches were found. `partial` means an error, unsafe or non-UTF-8 name, or the 64-directory depth limit prevented a complete walk. Dot names and links are excluded. Ignore files are not consulted.
+
+The CLI skips web configuration and reads no file contents. There is no cache or remote agent access. Choose a stable tree with no untrusted writers. This is not a sandbox against directory replacement, linked ancestors or mounted network storage. Names can contain sensitive information. Keep results local.
+
 ## Find an Internet Archive record or an earlier page
 
 Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`. To locate one public page near a date, use `lss search "2019-07-20 https://www.nasa.gov/" --sources builtin:wayback --timeout-ms 12000 --json`. Use the same query and source in full MCP search. The lookup sends the date and original URL to the Internet Archive. Use a canonical, public URL without a query string or fragment.
