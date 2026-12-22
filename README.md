@@ -399,6 +399,33 @@ lss decide --file clip.mp4 --noul relevant="Does this video show the reported in
 lss search "edge decision models" --sources gems --hidden-gems --rerank --json
 ```
 
+### Find a picture or a detail in a book
+
+Use a reference image, screenshot or crop to find the same illustration across indexed books.
+This optional offline tool needs Unix, Python 3.10+, NumPy and OpenCV with SIFT.
+PDFs also need Poppler's `pdfinfo` and `pdftoppm`. It uses pixels alone, even on pages without captions or OCR.
+
+```bash
+mkdir -m 700 book-index
+python3 -I scripts/lss-figures --db book-index/library.db add atlas plates.pdf
+python3 -I scripts/lss-figures --db book-index/library.db add craft weaving.epub
+python3 -I scripts/lss-figures --db book-index/library.db find detail.jpg --limit 3
+```
+
+Each JSON hit gives the book ID, source SHA-256, one-based physical PDF page or exact EPUB
+image member, and `box_1000` as left, top, right, bottom from the upper left. Divide by 1,000
+and multiply by the displayed page or member's width and height, ignoring EXIF orientation.
+More `inliers` means more features agreed on the location. Verify the crop in the original.
+The best 20 candidates get a geometry check. Repeated motifs may give false hits. Tiny details,
+simple line art and heavily changed pictures can return no hits. This requires a visual example.
+
+Keep the index private in a directory others cannot write. Use trusted local files and an up-to-date
+decoder. Reuse an ID to replace a book atomically. Check `featureless` for skipped images.
+Limits per book are 96 MiB and 800 pages or images. EPUB scans JPEG, PNG and WebP members
+in stored or deflated archives with up to 4,096 entries and 256 MiB total image data.
+Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages render at
+1,400 pixels on the long side. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
+
 ### Find an edit in local media
 
 ```bash
