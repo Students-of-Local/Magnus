@@ -861,7 +861,10 @@ if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8
 else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
 else if (q === "noisy") { process.stderr.write("a".repeat(65537)); console.log("{}"); }
-else if (q === "both") { process.stderr.write("a".repeat(65536)); process.stdout.write('{"ok":true}'.padEnd(65536)); }
+else if (q === "both") {
+  const data = "a".repeat(65536);
+  process.stderr.write(data, () => process.stdout.write(JSON.stringify({ stderrBytes: data.length }).padEnd(65536)));
+}
 else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }));
 else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
     const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
@@ -892,7 +895,7 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     }
     for (const query of ["over", "noisy", "large", "err"])
       await assert.rejects(sdk.localFind({ ...input, query }), /Local search failed/);
-    assert.deepEqual((await sdk.localFind({ ...input, query: "both" })).result, { ok: true });
+    assert.deepEqual((await sdk.localFind({ ...input, query: "both" })).result, { stderrBytes: 65536 });
     const fast = new LssClient({ binaryPath, env, timeoutMs: 1500 });
     const slow = [1, 2].map(() => assert.rejects(fast.localFind({ ...input, query: "delay" }), /failed/));
     await assert.rejects(sdk.localFind(input), /busy/);
