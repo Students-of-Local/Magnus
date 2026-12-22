@@ -937,6 +937,18 @@ test("copied CLI runs offline tools without a checkout", { skip: process.platfor
   assert.equal(run.status, 0, run.stderr);
 });
 
+test("private command refuses malformed requests without echoing arguments", async () => {
+  const { spawnSync } = await import("node:child_process");
+  for (const args of [["SENTINEL"], ["--source","SENTINEL"], ["--limit","SENTINEL"], []]) {
+    const r = spawnSync(resolveLssBinary(), ["private-search", ...args], {
+      env: {...process.env, LSS_PRIVATE_TOR_PORT:"SENTINEL"}, input:"SENTINEL", encoding:"utf8"
+    });
+    assert.equal(r.status, 1);
+    assert.equal(JSON.parse(r.stdout).error, "configuration error: Check private-search options and pipe one UTF-8 query of at most 1024 bytes.");
+    assert.doesNotMatch(r.stdout + r.stderr, /SENTINEL/);
+  }
+});
+
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
   const { execFileSync, spawnSync } = await import("node:child_process");
   const { privateLookup } = await import("../dist/private.js");
@@ -956,12 +968,14 @@ test("private profile accepts only piped queries and never falls back to the dae
     assert.equal(spawnSync(process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
     writeFileSync(binary, `#!${process.execPath}
 const q = require("node:fs").readFileSync(0, "utf8");
+require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
+const output = JSON.stringify({route:"loopback_socks5h",provider:"duckduckgo",hits:[]});
 if (q === "hang") setInterval(() => {}, 200);
-else if (q === "huge") process.stdout.write("SENTINEL".repeat(10000));
-else if (q !== "SENTINEL 雪" || process.argv.slice(2).join(" ") !== "private-search --source web --limit 5" ||
+else if (q === "huge") process.stdout.write(output.padEnd(65537));
+else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "private-search --source web --limit 5" ||
   process.env.LSS_SERVER_TOKEN || process.env.LSS_SERVER_URL || process.env.LSS_CONFIG || process.env.LSS_PRIVATE_TOR_PORT !== "9150") {
   console.error("SENTINEL"); process.exit(1);
-} else console.log(JSON.stringify({route:"loopback_socks5h",provider:"duckduckgo",hits:[]}));`, { mode: 0o700 });
+} else process.stdout.write(output.padEnd(65536));`, { mode: 0o700 });
     await client.connect(new StdioClientTransport({ ...entry, env }));
     assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["private_search"]);
     const call = args => client.callTool({ name: "private_search", arguments: args });
@@ -971,7 +985,11 @@ else if (q !== "SENTINEL 雪" || process.argv.slice(2).join(" ") !== "private-se
       assert.doesNotMatch(JSON.stringify(r), /SENTINEL/);
     }
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
-    const ok = await call({query:"SENTINEL 雪"});
+    const count = () => readFileSync(binary + ".calls", "utf8").length;
+    const before = count();
+    assert.ok((await call({query:"\ud800"})).isError);
+    assert.equal(count(), before);
+    const ok = await call({query:"SENTINEL 雪🐾"});
     assert.match(ok.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
     assert.match(ok.content[0].text, /loopback_socks5h/);
     assert.equal(requests, 0);

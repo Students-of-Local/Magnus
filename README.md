@@ -98,7 +98,7 @@ node packages/mcp/dist/cli.js --private-search --print-config
 
 The first command reads one UTF-8 query of up to 1024 bytes from stdin and returns JSON. Choose `web` for DuckDuckGo or `arxiv` for papers. The second prints an MCP configuration with only the `private_search` tool. Use a trusted local `LSS_BIN`. Restart the agent with this profile instead of the standard or compact server. Call with `{"query":"orbital mechanics","source":"arxiv","limit":3}`. The limit is 1 to 10. Other tools installed in the agent remain outside this profile.
 
-Only the selected provider receives the request over HTTPS. The client delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Never retry a private query in ordinary search without explicit permission.
+Only the selected provider receives the request over HTTPS. The client delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Web pages without recognizable hits return an error because they may be block pages. Never retry a private query in ordinary search without explicit permission.
 
 The provider sees the query. The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
 

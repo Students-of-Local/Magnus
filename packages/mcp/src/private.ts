@@ -6,7 +6,7 @@ import { wrapUntrustedPayload } from "./types.js";
 
 const cap = 65536;
 const fields = {
-  query: z.string().min(1).max(1024).refine(q => Buffer.byteLength(q) <= 1024 && !/[\x00-\x1f\x7f]/.test(q)),
+  query: z.string().min(1).max(1024).refine(q => Buffer.byteLength(q) <= 1024 && Buffer.from(q).toString() === q && !/[\x00-\x1f\x7f]/.test(q)),
   source: z.enum(["web", "arxiv"], { errorMap: () => ({ message: "Choose web or arxiv" }) }).optional(),
   limit: z.number().int().min(1).max(10).optional(),
 };

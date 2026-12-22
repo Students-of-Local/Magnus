@@ -88,7 +88,8 @@ async fn web_hits(mut response: reqwest::Response, limit: usize) -> Result<Vec<S
     }
     let html = std::str::from_utf8(&body).map_err(|_| unavailable())?;
     let hits = web::parse_ddg_html(html, limit);
-    if hits.is_empty() && !html.contains("no-results") {
+    // Without a recognized result, a block page can look like an empty search.
+    if hits.is_empty() {
         return Err(unavailable());
     }
     Ok(hits)
@@ -168,7 +169,11 @@ mod tests {
         let out = report("duckduckgo", hits).unwrap();
         assert_eq!(out["hits"][0]["title"], "Evidence");
         assert!(!out.to_string().contains("utm_source"));
-        assert!(web_hits(response("challenge".into()), 1).await.is_err());
+        assert!(
+            web_hits(response("<style>.no-results{}</style>".into()), 1)
+                .await
+                .is_err()
+        );
         assert!(
             web_hits(response(format!("{html}{}", "x".repeat(2_000_000))), 1)
                 .await
