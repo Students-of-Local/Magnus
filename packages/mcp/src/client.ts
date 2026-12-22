@@ -1,3 +1,4 @@
+import { localFind, type LocalRequest } from "./local.js";
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
@@ -78,6 +79,11 @@ export class LssClient {
   private readonly configPath?: string;
   private readonly timeoutMs: number;
   private readonly env?: NodeJS.ProcessEnv;
+
+  /** Read only explicitly configured local inputs, even when a daemon is configured. */
+  localFind(input: LocalRequest) {
+    return localFind(this.binary, { ...process.env, ...this.env }, this.timeoutMs, input);
+  }
 
   constructor(options: LssClientOptions = {}) {
     this.binary = resolveLssBinary(options.binaryPath);

@@ -837,3 +837,64 @@ test("renderer samples the article with a bounded clock", async () => {
   for (const text of [() => "", () => "Please wait...", t => String(t)])
     assert.equal((await capture(text)).now, 2500);
 });
+
+test("local lookups require approved IDs and keep files off the daemon", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "offline-"));
+  const binaryPath = path.join(dir, "client");
+  const allowed = path.join(dir, "PRIVATE");
+  const hidden = path.join(dir, "other");
+  const serverUrl = "http://127.0.0.1:1";
+  const mcp = new Client({ name: "offline-test", version: "1" });
+  try {
+    for (const file of [allowed, hidden]) writeFileSync(file, "data");
+    writeFileSync(binaryPath, `#!${process.execPath}
+const [json, mode, tool, op, file, q] = process.argv.slice(2);
+if (json !== "--json" || mode !== "local" || tool !== "events" || op !== "find" ||
+    file !== ${JSON.stringify(allowed)} || process.env.LSS_SERVER_TOKEN) process.exit(2);
+if (q === "delay") setTimeout(() => {}, 30000);
+else if (q === "err") { console.error(file); process.exitCode = 2; }
+else if (q === "noisy") { process.stderr.write("a".repeat(65537)); console.log("{}"); }
+else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }));
+else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
+    const env = { LSS_LOCAL_LIBRARY: JSON.stringify({ clips: { kind: "events", path: allowed } }),
+      LSS_SERVER_TOKEN: "fixture" };
+    const sdk = new LssClient({ binaryPath, serverUrl, env });
+    const input = { operation: "events", resource: "clips", query: "a cough" };
+    const disabled = new LssClient({ binaryPath, env: { LSS_LOCAL_LIBRARY: "" } });
+    await assert.rejects(disabled.localFind(input));
+    for (const change of [{ query: "--help" }, { query: "x".repeat(513) }, { resource: hidden },
+      { resource: "other" }, { operation: "csv" }, { operation: "extract" }, { path: hidden },
+      { query: "over" }, { query: "noisy" }, { query: "large" }, { query: "err" }]) {
+      await assert.rejects(sdk.localFind({ ...input, ...change }),
+        e => e.message.startsWith("Local search failed") && !e.message.includes(dir));
+    }
+    const fast = new LssClient({ binaryPath, env, timeoutMs: 350 });
+    const slow = [1, 2].map(() => assert.rejects(fast.localFind({ ...input, query: "delay" }), /failed/));
+    await assert.rejects(sdk.localFind(input), /busy/);
+    await Promise.all(slow);
+    assert.deepEqual((await sdk.localFind(input)).result, { ok: true });
+    await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
+      env: { ...process.env, ...env, LSS_BIN: binaryPath, LSS_SERVER_URL: serverUrl } }));
+    const call = args => mcp.callTool({ name: "local_find", arguments: args });
+    for (const change of [{ resource: "other" }, { query: "err" }, { operation: "csv" }]) {
+      const failure = await call({ ...input, ...change });
+      assert.equal(failure.isError, true);
+      assert.doesNotMatch(JSON.stringify(failure), /PRIVATE/);
+    }
+    const response = await call(input);
+    assert.match(response.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+    assert.match(response.content[0].text, /"ok": true/);
+  } finally {
+    await mcp.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("copied CLI runs offline tools without a checkout", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
+  if (python.stdout?.toString().trim() !== "1") return t.skip("Requires Python 3.11+");
+  const run = spawnSync("python3", ["-I", path.resolve(here, "../../../scripts/test_local.py"), resolveLssBinary()],
+    { timeout: 30000, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+});

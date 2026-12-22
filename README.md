@@ -16,6 +16,7 @@ Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/
 | A question | `lss answer "How is a leap second announced?"` | Passages with numbered citations |
 | A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
 | A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
+| A scan, picture or recording | [`lss local --help`](docs/local.md) | Page regions, searchable PDFs, tables and time-coded clips |
 
 For JSON output, try one of these searches without an API key.
 
