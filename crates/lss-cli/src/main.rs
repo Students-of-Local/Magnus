@@ -824,6 +824,8 @@ enum ArchiveAction {
 
 #[derive(Subcommand)]
 enum ProxyAction {
+    /// Offline route counts and provider capabilities, without endpoint addresses
+    Routes,
     List,
     Refresh {
         #[arg(long, default_value_t = 120)]
@@ -1009,15 +1011,53 @@ fn finish(result: Result<()>, json_mode: bool) -> i32 {
     0
 }
 
+fn command_config(cli: &Cli) -> Result<Config> {
+    Config::load(cli.config.as_deref()).map_err(|error| {
+        if matches!(
+            cli.command,
+            Commands::Proxy {
+                action: ProxyAction::Routes
+            }
+        ) {
+            LssError::Config("route configuration unavailable".into())
+        } else {
+            error
+        }
+    })
+}
+
+#[test]
+fn route_config_errors_omit_paths_and_input() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("private-marker-{}.toml", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(b"private-marker = [").unwrap();
+    drop(file);
+    let mut cli = Cli::try_parse_from(["lss", "proxy", "routes", "--json"]).unwrap();
+    cli.config = Some(path.clone());
+    let result = command_config(&cli);
+    std::fs::remove_file(path).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("private-marker"));
+    assert!(error.contains("route configuration unavailable"));
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let mut cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = command_config(&cli)?;
     if cli.private_mode || cli.use_tor {
         cfg.network.private_mode = true;
     }
     let global_private = cli.private_mode || cfg.network.private_mode;
     let global_tor = cli.use_tor;
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
-    let _ = proxies.load_cache().await;
+    if !matches!(
+        cli.command,
+        Commands::Proxy {
+            action: ProxyAction::Routes
+        }
+    ) {
+        let _ = proxies.load_cache().await;
+    }
 
     match cli.command {
         Commands::Files { .. } => unreachable!(),
@@ -2066,6 +2106,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Proxy { action } => match action {
+            ProxyAction::Routes => {
+                println!("{}", ProxyPool::routes(cfg.proxy, cfg.network).await);
+            }
             ProxyAction::List => {
                 let list = proxies.list().await;
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
