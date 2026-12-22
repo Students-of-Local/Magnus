@@ -944,3 +944,66 @@ test("copied CLI runs offline tools without a checkout", { skip: process.platfor
     { timeout: 30000, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
 });
+
+test("private command refuses malformed requests without echoing arguments", async () => {
+  const { spawnSync } = await import("node:child_process");
+  for (const args of [["SENTINEL"], ["--source","SENTINEL"], ["--limit","SENTINEL"], []]) {
+    const r = spawnSync(resolveLssBinary(), ["private-search", ...args], {
+      env: {...process.env, LSS_PRIVATE_TOR_PORT:"SENTINEL"}, input:"SENTINEL", encoding:"utf8"
+    });
+    assert.equal(r.status, 1);
+    assert.equal(JSON.parse(r.stdout).error, "configuration error: Check private-search options and pipe one UTF-8 query of at most 1024 bytes.");
+    assert.doesNotMatch(r.stdout + r.stderr, /SENTINEL/);
+  }
+});
+
+test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { privateLookup } = await import("../dist/private.js");
+  const dir = mkdtempSync(path.join(tmpdir(), "private-profile-"));
+  const binary = path.join(dir, "fixture");
+  const client = new Client({ name: "profile-test", version: "1" });
+  let requests = 0;
+  const daemon = http.createServer((_, res) => { requests++; res.end("{}"); });
+  try {
+    await new Promise(resolve => daemon.listen(0, "127.0.0.1", resolve));
+    const env = { ...process.env, LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150", LSS_CONFIG: "SENTINEL",
+      LSS_SERVER_TOKEN: "SENTINEL", LSS_SERVER_URL: "http://127.0.0.1:" + daemon.address().port };
+    const config = JSON.parse(execFileSync(process.execPath, [cliEntry, "--private-search", "--print-config"], {env}));
+    const entry = config.mcpServers["local-studio-search"];
+    assert.deepEqual(entry.args, [cliEntry, "--private-search"]);
+    assert.deepEqual(entry.env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
+    assert.equal(spawnSync(process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
+    writeFileSync(binary, `#!${process.execPath}
+const q = require("node:fs").readFileSync(0, "utf8");
+require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
+const output = JSON.stringify({route:"loopback_socks5h",provider:"duckduckgo",hits:[]});
+if (q === "hang") setInterval(() => {}, 200);
+else if (q === "huge") process.stdout.write(output.padEnd(65537));
+else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "private-search --source web --limit 5" ||
+  process.env.LSS_SERVER_TOKEN || process.env.LSS_SERVER_URL || process.env.LSS_CONFIG || process.env.LSS_PRIVATE_TOR_PORT !== "9150") {
+  console.error("SENTINEL"); process.exit(1);
+} else process.stdout.write(output.padEnd(65536));`, { mode: 0o700 });
+    await client.connect(new StdioClientTransport({ ...entry, env }));
+    assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["private_search"]);
+    const call = args => client.callTool({ name: "private_search", arguments: args });
+    for (const args of [{query:"SENTINEL"}, {query:"huge"}, {query:"SENTINEL",source:"SENTINEL"}]) {
+      const r = await call(args);
+      assert.ok(r.isError);
+      assert.doesNotMatch(JSON.stringify(r), /SENTINEL/);
+    }
+    await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
+    const count = () => readFileSync(binary + ".calls", "utf8").length;
+    const before = count();
+    assert.ok((await call({query:"\ud800"})).isError);
+    assert.equal(count(), before);
+    const ok = await call({query:"SENTINEL 雪🐾"});
+    assert.match(ok.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+    assert.match(ok.content[0].text, /loopback_socks5h/);
+    assert.equal(requests, 0);
+  } finally {
+    await client.close();
+    daemon.close();
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
