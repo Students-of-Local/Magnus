@@ -1,4 +1,6 @@
 mod manual;
+mod mixed_pdf;
+
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ use crate::proxy::ProxyPool;
 use crate::scanner::{self, ScanReport, ThreatSeverity};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 
+const MAX_TEXT_CHARS: usize = 2_000_000;
 const MAX_ZIP_UNCOMPRESSED_TOTAL: usize = 48 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -341,7 +344,7 @@ pub async fn ingest_bytes_with_ocr(
         }
     };
 
-    let clean_full = sanitize_external_text(&raw_markdown, 2_000_000);
+    let clean_full = sanitize_external_text(&raw_markdown, MAX_TEXT_CHARS);
     let total_chars = clean_full.len();
     let approx_total_tokens = total_chars.div_ceil(4);
 
@@ -365,7 +368,11 @@ pub async fn ingest_bytes_with_ocr(
                 report["at_limit"] = true.into();
             }
         } else {
-            bm25_rank_chunks(q, &mut chunks);
+            rank_chunks(
+                q,
+                &mut chunks,
+                metadata.get("pdf_engine").and_then(|v| v.as_str()) == Some("pdftotext+tesseract"),
+            );
         }
         true
     } else {
@@ -513,7 +520,7 @@ pub fn detect_ingest_format(data: &[u8], source_name: &str, content_type: Option
 }
 
 /// Extract text & metadata from PDF bytes:
-/// Fast path: streams bytes straight into Poppler `pdftotext -nopgbrk - -` (~15-30ms, full Unicode/CID).
+/// Fast path: streams bytes straight into Poppler `pdftotext - -` (~15-30ms, full Unicode/CID).
 /// Pure-Rust fallback: decompresses FlateDecode streams via `flate2` and decodes PDF text operators.
 /// Scanned PDF fallback: delegates to `crate::ocr` (LightOnOCR-3 / GLM-OCR VLM -> local tesseract).
 async fn extract_pdf(
@@ -529,19 +536,28 @@ async fn extract_pdf(
         meta.insert("author".to_string(), serde_json::Value::from(a));
     }
 
-    if let Ok(poppler_text) = run_pdftotext_stdin(data).await
-        && poppler_text.trim().len() >= 40
+    let poppler = run_pdftotext_stdin(data).await.ok();
+    if let Some(poppler_text) = poppler.as_ref()
+        && mixed_pdf::has_native_text(poppler_text)
     {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("pdftotext"),
         );
-        return Ok((structure_messy_text(&poppler_text), meta));
+        let text = mixed_pdf::recover(poppler.unwrap(), mixed_pdf::BUDGET, &mut meta, |page| {
+            mixed_pdf::read_page(data, page)
+        })
+        .await;
+        return Ok((text, meta));
     }
 
     // Pure-Rust FlateDecode stream fallback first.
     let pure = extract_pdf_pure_rust(data);
-    if pure.trim().len() >= 40 {
+    let mapped = poppler.as_deref();
+    if mapped.is_none() {
+        meta.insert("pdf_page_map_unavailable".into(), true.into());
+    }
+    if !pure.trim().is_empty() && (mapped.is_none() || pure.trim().len() >= 40) {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("rust_flate_stream"),
@@ -549,9 +565,10 @@ async fn extract_pdf(
         return Ok((structure_messy_text(&pure), meta));
     }
 
-    // Scanned image-only PDF fallback: VLM OCR (LightOnOCR-3 / GLM-OCR) -> tesseract.
+    // Failure to classify pages is not evidence that the document is image-only.
+    let ocr_cfg = mixed_pdf::fallback_config(mapped, &pure, ocr_cfg);
     if let Ok(ocr_res) =
-        crate::ocr::ocr_pdf_bytes(data, ocr_cfg, &crate::ocr::OcrOptions::default()).await
+        crate::ocr::ocr_pdf_bytes(data, &ocr_cfg, &crate::ocr::OcrOptions::default()).await
         && !ocr_res.markdown.trim().is_empty()
     {
         meta.insert(
@@ -591,7 +608,9 @@ fn detect_image_mime(data: &[u8], source_name: &str) -> &'static str {
 
 async fn run_pdftotext_stdin(pdf_bytes: &[u8]) -> Result<String> {
     let mut child = Command::new("pdftotext")
-        .args(["-nopgbrk", "-enc", "UTF-8", "-", "-"])
+        // Poppler separates physical pages with form feeds, even when a scan has no text.
+        .args(["-enc", "UTF-8", "-", "-"])
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1389,6 +1408,10 @@ fn push_chunk(
 
 /// Real Okapi BM25 (`k1 = 1.5, b = 0.75`) chunk ranker in pure Rust (<2ms over 1,000 chunks).
 pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
+    rank_chunks(query, chunks, false);
+}
+
+fn rank_chunks(query: &str, chunks: &mut [AgentChunk], mixed_pdf: bool) {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
     let q_terms = tokenize_bm25(query);
@@ -1400,12 +1423,25 @@ pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
     let mut doc_lens: Vec<f64> = Vec::with_capacity(chunks.len());
     let mut df: HashMap<String, usize> = HashMap::new();
 
+    static WRAP: OnceLock<Regex> = OnceLock::new();
+    let wrap = mixed_pdf
+        .then(|| WRAP.get_or_init(|| Regex::new(r"\b([a-zA-Z]{2,40})-\n([a-z]{2,40})\b").unwrap()));
     for c in chunks.iter() {
         let mut tf: HashMap<String, usize> = HashMap::new();
         let toks = tokenize_bm25(&c.text);
         let len = toks.len().max(1) as f64;
         for t in toks {
             *tf.entry(t).or_insert(0) += 1;
+        }
+        // A printed line ending can split a word. Index the joined reading
+        // as an alternative without changing excerpts, token counts or offsets.
+        if let Some(wrap) = wrap
+            && c.text.contains("-\n")
+        {
+            for m in wrap.captures_iter(&c.text) {
+                let joined = m[1].to_ascii_lowercase() + &m[2];
+                *tf.entry(joined).or_default() += 1;
+            }
         }
         for k in tf.keys() {
             *df.entry(k.clone()).or_insert(0) += 1;
