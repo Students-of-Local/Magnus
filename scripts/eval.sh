@@ -39,7 +39,7 @@ echo "[4/9] Live Amazon + WikiLeaks + Gutenberg EPUB"
 "$LSS" archive gutenberg "moby dick" --limit 2 --json | jq '{gutenberg_hits: .total_hits, epub: .hits[0].meta.epub_url}'
 
 echo ""
-echo "[5/9] Local Exa-class grounded answer (lss answer) + Firecrawl-class extract (lss extract)"
+echo "[5/9] Cited passages (lss answer) and structured fields (lss extract)"
 "$LSS" answer "attention is all you need transformer architecture" --sources arxiv,wikipedia,hn --max-sources 3 --max-passages 3 --json \
   | jq '{elapsed_ms, pages_fetched, citations: (.citations | length), top_citation: (.citations[0] | {title, bm25_score, url})}'
 "$LSS" extract "https://arxiv.org/abs/1706.03762" --fields "title,author,date,summary" --json \

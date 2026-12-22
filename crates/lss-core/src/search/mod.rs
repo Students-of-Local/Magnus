@@ -49,9 +49,9 @@ pub struct SearchOptions {
     pub private_mode: bool,
     /// Require Tor SOCKS5h routing (implies private_mode).
     pub use_tor: bool,
-    /// Optional domain allowlist (Exa-style `includeDomains`, merged with `site:` operators).
+    /// Optional domain allowlist merged with `site:` operators.
     pub include_domains: Vec<String>,
-    /// Optional domain blocklist (Exa-style `excludeDomains`, merged with `-site:` operators).
+    /// Optional domain blocklist merged with `-site:` operators.
     pub exclude_domains: Vec<String>,
     /// Optional filetype filter (merged with `filetype:` / `ext:` operators).
     pub filetype: Option<String>,
@@ -131,7 +131,11 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
             &key,
             key == "youtube" && youtube::registered(&custom_registry),
         ) {
-            out.push("builtin:youtube".into());
+            out.push(if key == youtube::FAST {
+                key
+            } else {
+                "builtin:youtube".into()
+            });
             continue;
         }
         // Append any user/agent-registered custom sources subscribed to this preset.
@@ -365,7 +369,7 @@ pub async fn meta_search(
     };
     let restricted_video =
         opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
-    if restricted_video && sources.iter().any(|s| s == "builtin:youtube") {
+    if restricted_video && sources.iter().any(|s| youtube::route(s, true)) {
         return Err(crate::error::LssError::InvalidArgument {
             field: "youtube".into(),
             message: "YouTube search requires direct public access.".into(),
@@ -724,7 +728,7 @@ pub async fn meta_search(
                                 .collect()
                         })
                     }
-                    "builtin:youtube"=>youtube::search(&q,&cfg_clone.media.ytdlp_bin,priv_flag||via_tor_flag||proxy_clone.is_some()).await,
+                    "builtin:youtube" | youtube::FAST => youtube::search(&q, &cfg_clone.media.ytdlp_bin, priv_flag || via_tor_flag || proxy_clone.is_some(), src_name == youtube::FAST, per_source).await,
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await
@@ -828,7 +832,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    let caller_error = (src_name.starts_with("local:") || src_name == "builtin:youtube")
+                    let caller_error = (src_name.starts_with("local:") || youtube::route(&src_name, true))
                         && matches!(e, crate::error::LssError::InvalidArgument { .. });
                     let skip_penalty = reading_archive || src_name.starts_with("law:") || caller_error
                         || matches!(&e, crate::error::LssError::Upstream { provider, .. } if provider == "reddit_archive");
@@ -896,7 +900,7 @@ pub async fn meta_search(
 
     fused.truncate(opts.limit.max(1));
 
-    // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
+    // Optional live BM25 passage highlights on top results (fetched concurrently).
     if opts.with_highlights && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {
