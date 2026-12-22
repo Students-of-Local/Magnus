@@ -200,6 +200,21 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
+### Look up a phase temperature
+
+Use the [NIST Chemistry WebBook, SRD 69](https://webbook.nist.gov/chemistry/) to identify a species first. For example, “deuterium” can refer to an atom or a molecule. Check the formula and CAS number.
+
+```sh
+lss search "deuterium" --sources builtin:nist --json
+lss search "7782-39-0 triple equilibrium" --sources builtin:nist --json
+```
+
+Compact MCP accepts `kind: "nist"` with the same queries. For temperatures, enter a hyphenated CAS number followed by `triple`, `boil`, `fusion` or `critical`. Optional words must all appear as whole words in the same comment. Remove them to see other measurements. The source gets only the public name or CAS identifier.
+
+Each matching row keeps its kelvin value, method, reference and comment together. Compare `matching_rows` (in `meta` on the CLI) with the number returned. Check the original table for conditions, uncertainties and earlier measurements. The lookup covers a subset of phase data and never estimates other temperatures. Missing rows can mean missing data or different wording. Check failed sources separately.
+
+Use this source alone. Each lookup reads one page, with a five-second gap between requests in the same process. Space separate CLI calls at least five seconds apart.
+
 ## Check what research actually read
 
 ```sh
