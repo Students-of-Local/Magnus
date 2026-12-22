@@ -63,6 +63,47 @@ function passages(markdown: string, find: string, url: string, warnings: number)
   return fits(reply) ? reply : failure("Page metadata too large.");
 }
 
+async function manual(client: LssClient, url: string, topic: string) {
+  try {
+    const valid = (s: string) => {
+      const u = new URL(s);
+      return s.startsWith("https://") && !u.username && !u.password && !s.includes("\\")
+        && /^\??[A-Za-z0-9]{0,12}$/.test(u.search);
+    };
+    if (!valid(url)) return failure("Use a public HTTPS manual link without credentials or query values.");
+    const page = await client.ingest({ target: url, query: "manual: " + topic, chunkTokens: 300, topChunks: 4, maxChars: 500 });
+    const info = z.object({ at_limit: z.boolean(), check_edition: z.literal(true),
+      leads: z.array(z.object({ label: z.string().min(1).max(360), url: z.string().max(1536) })).max(5)
+    }).parse(page.metadata?.manual);
+    const dir = new URL(".", page.source);
+    if (!valid(page.source) || dir.origin !== new URL(url).origin || !Array.isArray(page.chunks)
+        || page.chunks.length > 4 || info.leads.some(l => !valid(l.url) || l.url.includes("%")
+          || l.url.includes("..") || /[?=&@]/.test(new URL(l.url).hash) || !new URL(l.url).href.startsWith(dir.href)))
+      return failure("Unexpected manual location or content. Check the original.");
+    const data = { url: page.source, title: short(page.title, 240), warnings: page.scan.findings.length,
+      checkEdition: true, atLimit: info.at_limit, leads: [] as typeof info.leads, passages: [] as object[] };
+    for (const [i, link] of info.leads.entries()) {
+      if (fits(result({ ...data, leads: [...data.leads, link] }))) data.leads.push(link);
+      else { data.atLimit = true; break; }
+      if (i === 2 && page.chunks.length) { data.atLimit ||= info.leads.length > 3; break; }
+    }
+    for (const c of page.chunks) {
+      if (!Number.isSafeInteger(c.index) || c.index < 0 || !Number.isFinite(c.score) || c.score <= 0 || !c.text.trim())
+        return failure("Invalid manual passage.");
+      const item = { index: c.index, heading: c.heading && short(c.heading, 180), text: c.text };
+      if (!fits(result({ ...data, passages: [...data.passages, item] }))) { data.atLimit = true; break; }
+      data.passages.push(item);
+    }
+    const out = result(data);
+    return fits(out) && (data.leads.length || data.passages.length || (!info.leads.length && !page.chunks.length))
+      ? out : failure("Manual result too large or incomplete. Try a section URL.");
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Manual still loading"))
+      return failure("Manual still loading. Try a public text version.");
+    return failure("Manual lookup failed. Check the URL and installed CLI version.");
+  }
+}
+
 async function captions(client: LssClient, url: string, language: string, find: string) {
   if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(url))
     return failure("Use a canonical YouTube watch URL for captions.");
@@ -161,12 +202,13 @@ export function compactTools(server: McpServer, client: LssClient) {
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
   let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
-  server.tool("read", "Public URL. Use find for text (+captions for timed YouTube). Use links for files and links by words or * for all. Page with next as cursor.",
+  server.tool("read", "Public URL. Use manual for vehicle topics, find for text (+captions for YouTube), links for names or * for all. Use next as cursor.",
     { url: readUrl, cursor: z.string().max(60).optional(),
       links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
-      find: z.string().trim().min(1).max(240).optional(),
+      find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
       captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
-    async ({ url, cursor, links, find, captions: language }) => {
+    async ({ url, cursor, links, find, manual: topic, captions: language }) => {
+      if (topic) return cursor !== undefined || links || find || language ? failure("Use manual alone with the URL.") : manual(client, url, topic);
       if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");
       if (cursor !== undefined && (find || language)) return failure("Use cursor alone with the URL.");
       if (language) {
