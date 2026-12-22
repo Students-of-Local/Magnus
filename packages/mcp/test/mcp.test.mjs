@@ -434,6 +434,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       }));
     } else if (req.url === "/v1/ingest") {
       assert.equal(body.target, url);
+      if (body.query === "manual: loading") {
+        res.writeHead(422);
+        return res.end(JSON.stringify({ error: "Manual still loading" }));
+      }
+      if (body.query === "manual: encoded" || body.query === "manual: fragment")
+        return res.end(JSON.stringify({ source: url, title: "Manual", scan: { findings: [] }, chunks: [],
+          metadata: { manual: { at_limit: false, check_edition: true,
+            leads: [{ label: "Fuel door", url: url + (body.query.endsWith("encoded") ? "%5cdoor" : "#id=door") }] } } }));
       if (body.query === "manual: absent" || body.query === "manual: oversize")
         return res.end(JSON.stringify({ source: url, title: "Manual", scan: { findings: [] },
           metadata: { manual: { at_limit: true, check_edition: true, leads: [] } },
@@ -484,6 +492,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    assert.match((await call("read", {url, manual: "loading"}, true)).error, /still loading/);
+    for (const manual of ["encoded", "fragment"]) await call("read", { url, manual }, true);
     const empty = await call("read", { url, manual: "absent" });
     assert.ok(empty.atLimit && empty.title === "Manual" && !empty.passages.length && !empty.leads.length);
     await call("read", { url, manual: "oversize" }, true);

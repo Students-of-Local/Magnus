@@ -76,7 +76,8 @@ async function manual(client: LssClient, url: string, topic: string) {
     }).parse(page.metadata?.manual);
     const dir = new URL(".", page.source);
     if (!valid(page.source) || dir.origin !== new URL(url).origin || !Array.isArray(page.chunks)
-        || page.chunks.length > 4 || info.leads.some(l => !valid(l.url) || !new URL(l.url).href.startsWith(dir.href)))
+        || page.chunks.length > 4 || info.leads.some(l => !valid(l.url) || l.url.includes("%")
+          || l.url.includes("..") || /[?=&@]/.test(new URL(l.url).hash) || !new URL(l.url).href.startsWith(dir.href)))
       return failure("Unexpected manual location or content. Check the original.");
     const data = { url: page.source, title: short(page.title, 240), warnings: page.scan.findings.length,
       checkEdition: true, atLimit: info.at_limit, leads: [] as typeof info.leads, passages: [] as object[] };
@@ -95,7 +96,9 @@ async function manual(client: LssClient, url: string, topic: string) {
     const out = result(data);
     return fits(out) && (data.leads.length || data.passages.length || (!info.leads.length && !page.chunks.length))
       ? out : failure("Manual result too large or incomplete. Try a section URL.");
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Manual still loading"))
+      return failure("Manual still loading. Try a public text version.");
     return failure("Manual lookup failed. Check the URL and installed CLI version.");
   }
 }

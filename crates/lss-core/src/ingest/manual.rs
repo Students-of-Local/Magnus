@@ -82,31 +82,46 @@ impl Topic {
         8 * all.len() + 2 * titles.len().min(2) + 3 * usize::from(exact)
     }
 
-    pub fn rank(&self, chunks: &mut Vec<AgentChunk>) {
-        let links = regex::Regex::new(r"\]\((?:[^()\n]|\([^()\n]*\))*\)").unwrap();
+    pub fn rank(&self, chunks: &mut Vec<AgentChunk>, full: &str, size: usize) {
+        // Mask destinations before chunking. Keep whitespace and UTF-8 widths
+        // identical so overlaps and long URLs split at the same byte offsets.
+        let scoring = full.contains("](").then(|| {
+            let (mut depth, mut label) = (0usize, false);
+            let masked: String = full
+                .chars()
+                .map(|c| {
+                    if c == '(' && (depth > 0 || label) {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth = depth.saturating_sub(1);
+                    } else if c == '\n' {
+                        depth = 0;
+                    }
+                    label = c == ']';
+                    if depth == 0 || c.is_whitespace() {
+                        c
+                    } else {
+                        ['.', '·', '•', '🔗'][c.len_utf8() - 1]
+                    }
+                })
+                .collect();
+            super::chunk_markdown(&masked, size, 160)
+        });
         for chunk in chunks.iter_mut() {
-            let visible = links.replace_all(&chunk.text, "]");
-            let title = links.replace_all(chunk.heading.as_deref().unwrap_or(""), "]");
-            chunk.score = self.score(&visible, &title) as f64;
+            let view = scoring.as_ref().map_or(&*chunk, |v| &v[chunk.index]);
+            chunk.score = self.score(&view.text, view.heading.as_deref().unwrap_or("")) as f64;
         }
         chunks.retain(|c| c.score > 0.0);
         chunks.sort_by_key(|c| std::cmp::Reverse(c.score as usize));
     }
 
-    pub fn leads(&self, doc: &Html, source: &str) -> Value {
+    pub fn leads(&self, doc: &Html, source: &str, base: Option<&Url>) -> Value {
         let mut rows = Vec::new();
         let mut at_limit = false;
         if let Ok(source) = validate_url_syntax(source, false)
             && source.scheme() == "https"
             && let Ok(dir) = source.join(".")
-            && let Some(base) = doc
-                .select(&Selector::parse("base[href]").unwrap())
-                .next()
-                .and_then(|e| e.value().attr("href"))
-                .map_or_else(
-                    || Some(source.clone()),
-                    |h| destination(&source, &dir, h.trim()),
-                )
+            && let Some(base) = base
         {
             let selector = Selector::parse("a[href]").unwrap();
             for (i, a) in doc.select(&selector).enumerate() {
@@ -115,13 +130,13 @@ impl Topic {
                     break;
                 }
                 let href = a.value().attr("href").unwrap_or("").trim();
-                let Some(url) = destination(&base, &dir, href) else {
+                let Some(url) = destination(base, &dir, href) else {
                     continue;
                 };
                 if url == source {
                     continue;
                 }
-                let label = sanitize_external_text(&inline_text(a, true), 180);
+                let label = sanitize_external_text(&inline_text(a, Some(&mut at_limit)), 180);
                 let score = self.score(&label, "");
                 if score > 0 {
                     rows.push((score, url, label));
@@ -140,6 +155,14 @@ impl Topic {
         leads.truncate(5);
         json!({"leads":leads,"at_limit":at_limit,"check_edition":true})
     }
+}
+
+pub(super) fn document_base(doc: &Html, source: &str) -> Option<Url> {
+    let url = validate_url_syntax(source, false).ok()?;
+    let Some(el) = doc.select(&Selector::parse("base[href]").unwrap()).next() else {
+        return Some(url);
+    };
+    destination(&url, &url.join(".").ok()?, el.value().attr("href")?.trim())
 }
 
 fn destination(base: &Url, dir: &Url, href: &str) -> Option<Url> {
@@ -277,6 +300,59 @@ mod manual_tests {
         );
     }
 
+    #[tokio::test]
+    async fn manual_rejects_loading_shells_even_when_the_placeholder_matches() {
+        for query in ["manual: gas flap", "manual: loading"] {
+            let opts = IngestOptions {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            let result = ingest_bytes(
+                b"<main>Loading article...</main>",
+                "civic.html",
+                Some("text/html"),
+                &opts,
+            )
+            .await;
+            assert!(result.unwrap_err().to_string().contains("still loading"));
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_ignores_nested_destinations_across_chunks() {
+        for prefix in [String::new(), "x".repeat(18000)] {
+            let html = format!(
+                r#"<p><a href="details(({prefix}/fuel-door)).html">Contact support</a></p>"#
+            );
+            assert!(lookup(&html, "manual: gas flap").await.chunks.is_empty());
+            let found = lookup(&html, "manual: contact").await;
+            assert!(found.chunks[0].text.contains("Contact support"));
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_labels_keep_block_boundaries_and_nested_bases() {
+        let html = r#"<base href="detail/"><nav><a href="x"><div>Fu<span>el</span></div><div>Door</div></a></nav>
+            <p><a href="other">Fuel door</a></p>"#;
+        let data = lookup(html, "manual: gas flap").await;
+        assert_eq!(data.metadata["manual"]["leads"][0]["label"], "Fuel Door");
+        assert!(
+            data.chunks[0]
+                .text
+                .contains("https://example.org/2024/detail/other")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_reports_truncated_contents_labels() {
+        for label in ["x".repeat(6000), "<span></span>".repeat(520)] {
+            let html = format!(r#"<nav><a href="x">{label} Fuel door</a></nav>"#);
+            let data = lookup(&html, "manual: gas flap").await;
+            assert_eq!(data.metadata["manual"]["at_limit"], true);
+            assert_eq!(data.metadata["manual"]["leads"], serde_json::json!([]));
+        }
+    }
+
     #[test]
     fn manual_coverage_and_specificity() {
         let topic = super::Topic::parse(Some("manual: tire")).unwrap().unwrap();
@@ -294,6 +370,7 @@ mod manual_tests {
             let info = topic.leads(
                 &scraper::Html::parse_document(&html),
                 "https://example.org/index.html",
+                Some(&url::Url::parse("https://example.org/index.html").unwrap()),
             );
             assert_eq!(info["leads"].as_array().unwrap().len(), 5);
             assert_eq!(info["leads"][4]["url"], "https://example.org/p4");

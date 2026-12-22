@@ -300,8 +300,12 @@ pub async fn ingest_bytes_with_ocr(
         "html" => {
             let html = String::from_utf8_lossy(data);
             let doc = scraper::Html::parse_document(&html);
+            let base = topic
+                .as_ref()
+                .and_then(|_| manual::document_base(&doc, source_name));
+            let render_base = base.as_ref().map_or(source_name, |url| url.as_str());
             let extracted =
-                crate::crawl::markdown::extract_document(&html, &doc, source_name, 2_000_000);
+                crate::crawl::markdown::extract_document(&html, &doc, render_base, 2_000_000);
             if let Some(topic) = &topic {
                 if let Some(reason) = extracted.challenge_detected {
                     return Err(LssError::ChallengeBlocked {
@@ -309,7 +313,16 @@ pub async fn ingest_bytes_with_ocr(
                         reason,
                     });
                 }
-                metadata.insert("manual".into(), topic.leads(&doc, source_name));
+                if extracted.js_heavy_detected {
+                    return Err(LssError::Parse {
+                        source_name: source_name.into(),
+                        message: "Manual still loading. Try a public text version.".into(),
+                    });
+                }
+                metadata.insert(
+                    "manual".into(),
+                    topic.leads(&doc, source_name, base.as_ref()),
+                );
             }
             if !extracted.title.is_empty() {
                 title = extracted.title;
@@ -342,7 +355,7 @@ pub async fn ingest_bytes_with_ocr(
 
     let query_ranked = if let Some(q) = opts.query.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Some(topic) = topic {
-            topic.rank(&mut chunks);
+            topic.rank(&mut chunks, &clean_full, chunk_chars);
             let report = metadata.entry("manual".into()).or_insert_with(|| {
                 serde_json::json!({
                     "check_edition":true, "leads":[], "at_limit":false

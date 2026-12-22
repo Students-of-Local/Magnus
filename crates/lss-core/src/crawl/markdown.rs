@@ -739,10 +739,11 @@ fn render_element(
 }
 
 fn collect_inline_text(el: ElementRef<'_>) -> String {
-    inline_text(el, false)
+    inline_text(el, None)
 }
 
-pub(crate) fn inline_text(el: ElementRef<'_>, contents: bool) -> String {
+pub(crate) fn inline_text(el: ElementRef<'_>, mut limit: Option<&mut bool>) -> String {
+    let contents = limit.is_some();
     let omit = |e: ElementRef<'_>| {
         let tag = e.value().name();
         (should_skip_tag(tag) && !(contents && matches!(tag, "nav" | "aside")))
@@ -753,7 +754,14 @@ pub(crate) fn inline_text(el: ElementRef<'_>, contents: bool) -> String {
                     .is_some_and(|s| s.eq_ignore_ascii_case("true")))
     };
     let mut acc = String::new();
-    for node in el.descendants() {
+    let mut block = None;
+    for (i, node) in el.descendants().enumerate() {
+        if let Some(capped) = limit.as_deref_mut()
+            && (i >= 512 || acc.len() > 4096 || node.ancestors().nth(96).is_some())
+        {
+            *capped = true;
+            break;
+        }
         let text = match node.value() {
             Node::Text(t) => t.as_ref(),
             Node::Element(e) if contents && e.name() == "br" => " ",
@@ -762,7 +770,22 @@ pub(crate) fn inline_text(el: ElementRef<'_>, contents: bool) -> String {
         if node.ancestors().filter_map(ElementRef::wrap).any(omit) {
             continue;
         }
-        if contents {
+        if let Some(capped) = limit.as_deref_mut() {
+            let parent = node.ancestors().filter_map(ElementRef::wrap).find(|e| {
+                matches!(
+                    e.value().name(),
+                    "div" | "p" | "li" | "section" | "td" | "h1" | "h2" | "h3"
+                )
+            });
+            if block != parent {
+                acc.push(' ');
+                block = parent;
+            }
+            if text.len() > 4096 {
+                *capped = true;
+                acc.extend(text.chars().take(1024));
+                break;
+            }
             acc.push_str(text);
         } else {
             let piece = normalize_inline_ws(text);
