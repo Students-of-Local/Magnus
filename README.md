@@ -166,6 +166,8 @@ lss search --sources builtin:docs --json -- "NumPy linalg.solve"
 lss search --sources builtin:docs --json -- "SciPy optimize minimize"
 ```
 
+Direct public lookups can reuse a publisher's compressed index for up to one hour, including exact API lookups in broad search. Each search matches the name again. A hit with `meta.index_cached` used an earlier download. The index cache stores neither your query nor its results. To fetch the latest index, use `--no-cache` or set `LSS_NO_CACHE=1`. Run `lss cache clear` to remove saved indexes along with other cached data. Private, proxy and Tor searches skip index reuse.
+
 The fixed indexes are [Python 3](https://docs.python.org/3/), [NumPy stable](https://numpy.org/doc/stable/), [SciPy](https://docs.scipy.org/doc/scipy/) and [pandas](https://pandas.pydata.org/docs/). Check the version in the snippet and open the definition at its anchor before citing it. The index covers named objects, not all prose. If you get no match, shorten the name or use broad search. The `read` tool searches the page as a whole.
 
 ## Find a Goodreads book link

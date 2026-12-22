@@ -391,6 +391,7 @@ pub async fn meta_search(
         proxy_pool,
     )
     .await?;
+    let index_budget = discovery::inventory::budget(opts, &cfg.network, &transport);
     let effective_no_cache = sources
         .iter()
         .any(|s| matches!(s.as_str(), "x" | "twitter"))
@@ -525,7 +526,7 @@ pub async fn meta_search(
                     net.max_redirects = 0;
                     net.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
                     let client = build_client_with_privacy(&net, proxy_clone.as_deref(), priv_flag)?;
-                    return primary.search(async |url| {
+                    return primary.search_with_index(index_budget,async |url| {
                         crate::http::fetch_bounded_with_transport(&client, &url, &net, None, via_tor_flag, priv_flag).await
                     }).await;
                 }
@@ -587,7 +588,7 @@ pub async fn meta_search(
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                         }).await
                     }
-                    _ if discovery => discovery::search(&src_name,&q,per_source,async |url|{
+                    _ if discovery => discovery::search_with_index(index_budget,&src_name,&q,per_source,async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,webbook.unwrap_or(&cfg_clone.network),None,via_tor_flag,priv_flag).await
                     }).await,
                     _ if pair.is_some() => {
