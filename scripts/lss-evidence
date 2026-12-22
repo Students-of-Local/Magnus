@@ -149,8 +149,8 @@ def open_db(path, write, local=False):
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
-        if write:
-            db.execute("BEGIN IMMEDIATE")
+        # Verify the index type inside the same snapshot as every lookup.
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         check_id(db, local, initialize=write and not info.st_size)
         yield db
 
@@ -332,7 +332,6 @@ def show(path, batch, key, follow=False):
     require(safe_id(key))
     with open_db(path, False, True) as db:
         # A concurrent batch replacement must not mix two versions of a tree.
-        db.execute("BEGIN")
         result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=record_by_id(db, batch, key))
         if follow:
             follow_links(db, result)
@@ -366,11 +365,15 @@ def replace(path, label, fmt=None):
     return {"indexed": len(records)}
 
 
-def match_query(text, exact):
+def match_query(text, exact, near=None):
     require(isinstance(text, str) and len(text) <= 480)
     text.encode("utf-8")  # Reject unpaired surrogates in JSON strings.
     terms = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", text))
     require(1 <= len(terms) <= 24)
+    if near is not None:
+        require(not exact and len(terms) >= 2 and 0 <= near <= 50)
+        words = " ".join(f'"{w}"' for w in terms)
+        return f"NEAR({words}, {near})"
     phrase = '"' + " ".join(terms) + '"'
     return phrase if exact else " AND ".join(f'"{w}"' for w in terms)
 
@@ -426,22 +429,63 @@ def search(args):
     queries = []
     for position, text in enumerate(texts, 1):
         try:
-            queries.append(match_query(text, args.phrase))
+            queries.append(match_query(text, args.phrase, args.near))
         except ValueError:
+            if args.near is not None:
+                raise SystemExit("Check the LSS response proximity. Use 2 to 24 words and --near 0 to 50.") from None
             raise SystemExit(
                 f"Check the LSS response query {position}. Use a string of up to 480 characters and 1 to 24 words."
             ) from None
 
-    # A replaced batch must never supply two versions to the same reply.
-    # Buffer the bounded set so a bad final query emits no earlier records.
-    lines = []
+    return b"".join(replies(args, queries))
+
+
+def replies(args, queries):
+    # Each call closes the snapshot before writing any output. A repeated
+    # expression within this one batch has identical filters and ranking.
+    answers = {}
     with open_db(args.db, False, args.local) as db:
-        db.execute("BEGIN")
         for query in queries:
-            line = encode(lookup(db, args, query))
-            require(len(line) <= MAX_OUTPUT)
-            lines.append(line)
-    return b"".join(lines)
+            if query not in answers:
+                line = encode(lookup(db, args, query))
+                require(len(line) <= MAX_OUTPUT)
+                answers[query] = line
+    return [answers[q] for q in queries]
+
+
+def stream_reply(path, raw):
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+        require(isinstance(data, dict) and "query" in data)
+        require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit"})
+        if "source" in data:
+            require(data["source"] in LOCAL)
+        if "batch" in data:
+            label = data["batch"]
+            require(isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label) and clean(label) == label)
+        limit, phrase = data.get("limit", 4), data.get("phrase", False)
+        require(type(limit) is int and 1 <= limit <= 20 and type(phrase) is bool)
+        if "near" in data:
+            require(type(data["near"]) is int)
+        query = match_query(data["query"], phrase, data.get("near"))
+    except (ValueError, RecursionError):
+        return encode({"error": "invalid_request"})
+
+    args = argparse.Namespace(db=path, local=True, source=data.get("source"), batch=data.get("batch"), limit=limit)
+    try:
+        return replies(args, [query])[0]
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, OverflowError):
+        return encode({"error": "index_unavailable"})
+
+
+def stream(path):
+    require(not sys.stdin.isatty())
+    while raw := sys.stdin.buffer.readline(4097):
+        # Stop on framing errors. A suffix must never become a separate query.
+        require(len(raw) <= 4096 and raw.endswith(b"\n"))
+        sys.stdout.buffer.write(stream_reply(path, raw))
+        del raw
+        sys.stdout.buffer.flush()
 
 
 def encode(data):
@@ -466,6 +510,13 @@ def main():
     exact.add_argument("batch")
     exact.add_argument("id")
     exact.add_argument("--follow", action="store_true", help="include linked families, citations and notes")
+    actions.add_parser(
+        "search-stream", help="query private records over a pipe, one JSON object per line",
+        description="Read one local query object per UTF-8 line (4096 bytes including newline). "
+                    "Fields: query (required), batch, source, limit, phrase or near. "
+                    "Each reply uses a fresh snapshot of the private index.",
+        epilog='Example input: {"query":"Oak Street","source":"csv","near":1}',
+    )
     single = actions.add_parser("search")
     single.add_argument("query")
     many = actions.add_parser(
@@ -479,10 +530,14 @@ def main():
         find.add_argument("--local", action="store_true")
         find.add_argument("--batch")
         find.add_argument("--source", choices=PUBLIC + LOCAL)
-        find.add_argument("--phrase", action="store_true")
+        mode = find.add_mutually_exclusive_group()
+        mode.add_argument("--phrase", action="store_true")
+        mode.add_argument("--near", type=int, help="FTS5 proximity in either order, 0 to 50 tokens")
         find.add_argument("--limit", "--l", type=int, default=4)
     a = parser.parse_args()
     try:
+        if a.action == "search-stream":
+            return stream(a.db)
         if a.action in ("search", "search-many"):
             sys.stdout.buffer.write(search(a))
             return

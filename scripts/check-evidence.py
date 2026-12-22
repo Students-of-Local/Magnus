@@ -473,6 +473,117 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertTrue(all("LIMIT 5" in q for q in selects))
         self.assertFalse(self.cli("search", "--local", "melrose")["hits"])
 
+    def test_near_respects_gap_order_field_and_filters(self):
+        self.load("notes", "Éva Oak\nOak Éva\nOak near Éva\nÉva one two Oak".encode(), "village")
+
+        def lines(*flags):
+            found = self.cli("search", "--local", "Eva Oak", *flags)
+            return {h["locator"] for h in found["hits"]}
+        self.assertEqual(lines("--phrase"), {"line 1"})
+        self.assertEqual(lines("--near", "0"), {"line 1", "line 2"})
+        self.assertEqual(lines("--near", "1"), {"line 1", "line 2", "line 3"})
+        self.assertEqual(lines("--near", "2"), {f"line {n}" for n in range(1, 5)})
+        result = self.cli("search-many", "--local", "--near", "1", doc=["Eva Oak"])
+        self.assertEqual(result, [self.cli("search", "--local", "Eva Oak", "--near", "1")])
+        self.cli("search", "--local", "Eva", "--near", "0", ok=False)
+        for options in [["--near", "0", "--phrase"], ["--near", "51"], ["--near", "-1"]]:
+            self.cli("search-many", "--local", *options, doc=["Eva Oak"], ok=False)
+
+    def test_near_never_crosses_title_and_body(self):
+        self.cli("add", "sample", doc={"hits": [
+            dict(url="https://example.org/register", title="Eva", snippet="Oak")]})
+        self.assertEqual(len(self.cli("search", "Eva Oak")["hits"]), 1)
+        self.assertFalse(self.cli("search", "Eva Oak", "--near", "50")["hits"])
+
+    def test_stream_observes_refresh_and_rechecks_index(self):
+        self.load("notes", b"Oak near Eva", "village")
+        self.load("csv", b"entry\n\"Oak near\nEva\"\n", "register")
+        self.load("gedcom", "0 HEAD\n0 @I9666@ INDI\n1 NAME Léonore Miraflores\n0 TRLR".encode())
+        code = """import runpy,sys,signal
+if hasattr(signal, "alarm"): signal.alarm(15)
+def audit(event, args):
+    if event.startswith('socket.'): raise AssertionError(event)
+sys.addaudithook(audit)
+sys.argv=sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')"""
+        with subprocess.Popen([sys.executable, "-I", "-c", code, tool, "--db", self.db, "search-stream"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def ask(data):
+                proc.stdin.write((data if isinstance(data, bytes) else json.dumps(data).encode()) + b"\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                self.assertTrue(line.endswith(b"\n") and len(line) <= 16384)
+                return json.loads(line)
+            try:
+                query = dict(query="Eva Oak", near=1, batch="village", source="notes", limit=1)
+                self.assertEqual(ask(query)["hits"][0]["locator"], "line 1")
+                self.assertFalse(ask(dict(query, near=0))["hits"])
+                for raw in (b'{"query":"secretvalue","phrase":1}', b'{"query":"secretvalue","near":1}'):
+                    self.assertEqual(ask(raw), {"error":"invalid_request"})
+                self.assertEqual(ask(dict(query="Oak Eva", source="csv", near=1))["hits"][0]["locator"], "lines 2-3")
+                self.assertEqual(ask(dict(query="Léonore Miraflores", phrase=True))["hits"][0]["locator"], "@I9666@")
+                with closing(sqlite3.connect(self.db, timeout=0)) as writer:
+                    writer.execute("BEGIN EXCLUSIVE")
+                    writer.rollback()
+                self.load("notes", b"", "village", ok=False)
+                self.assertEqual(len(ask(query)["hits"]), 1)
+                self.load("notes", b"Pine", "village")
+                self.assertEqual(ask(query)["hits"], [])
+                self.assertEqual(ask({"query":"Pine"}), self.cli("search", "--local", "Pine"))
+                if os.name == "posix":
+                    self.db.chmod(0o644)
+                    self.assertEqual(ask({"query":"Pine"}), {"error":"index_unavailable"})
+                    self.db.chmod(0o600)
+                self.assertTrue(ask({"query":"Pine"})["hits"])
+                self.db.rename(self.db.with_name("saved.db"))
+                self.cli("add", "sample", doc=clip)
+                self.assertEqual(ask({"query":"piano"}), {"error":"index_unavailable"})
+            finally:
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0, proc.stderr.read())
+            self.assertEqual(proc.stdout.read() + proc.stderr.read(), b"")
+
+    def test_stream_invalid_input_and_frame_boundaries(self):
+        self.load("notes", b"Oak Street")
+        cmd = [sys.executable, "-I", tool, "--db", self.db, "search-stream"]
+        bad = [b'\xff', b'{"query":"first","query":"secretvalue"}', b'{"query":NaN}', b'',
+               b'['*1500 + b']'*1500, b'{"query":"\\ud800"}', b"null", b"{}"]
+        for opt in [dict(batch=False), dict(batch=""), dict(query=[]), dict(query=""), dict(limit=True),
+                    dict(phrase=1), dict(near=True), dict(near=0, phrase=True), dict(source="web"),
+                    dict(source=None), dict(near=None), dict(batch="../secretvalue"), dict(db="secretvalue")]:
+            bad.append(json.dumps({"query":"Oak Street", **opt}).encode())
+        final = b'{"query":"Oak"}'.ljust(4095) + b'\n'
+        def run(data):
+            return subprocess.run(cmd, input=data, capture_output=True, timeout=5)
+        response = run(b"\n".join(bad) + b"\n" + final)
+        self.assertEqual((response.returncode, response.stderr), (0, b""))
+        replies = list(map(json.loads, response.stdout.splitlines()))
+        self.assertEqual(replies[:-1], [{"error":"invalid_request"}] * len(bad))
+        self.assertEqual(len(replies[-1]["hits"]), 1)
+        for bad_frame in (final[:-1], b' ' + final + final, b'x'*5000 + final):
+            r = run(bad_frame)
+            self.assertEqual((r.returncode, r.stdout), (1, b""))
+            self.assertTrue(r.stderr.startswith(b"Check the LSS response"))
+
+    def test_many_runs_identical_expressions_once(self):
+        import io
+        import runpy
+        from unittest.mock import Mock, patch
+        self.load("notes", b"oak tree")
+        main = runpy.run_path(str(tool))["main"]
+        spy = Mock(wraps=main.__globals__["lookup"])
+        with (
+            patch.object(sys, "argv", [str(tool), "--db", str(self.db), "search-many", "--local"]),
+            patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'["oak","pine","oak!","pine"]'))),
+            patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as output,
+            patch.dict(main.__globals__, lookup=spy),
+        ):
+            main()
+            lines = output.buffer.getvalue().splitlines()
+        self.assertEqual(spy.call_count, 2)
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[:2], lines[2:])
+
     def test_ranking(self):
         self.cli(
             "add",
