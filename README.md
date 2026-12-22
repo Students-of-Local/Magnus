@@ -68,6 +68,12 @@ Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`
 
 Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
 
+## Check routes before sending a query
+
+Run `lss proxy routes --json` for an offline summary. It counts configured and cached candidates without printing endpoints, querying providers or probing Tor. Positive recorded latencies are historical. The median averages both middle values for an even sample. A healthy label can come from configuration alone. It cannot establish speed, confidentiality, uptime or access.
+
+For private web or official X keyword search, use `--private`. LSS stops if it cannot select a route. Ordinary web `--proxy` can fall back to direct access. Built-in YouTube metadata requires direct access and refuses proxy or private requests. Keep the privacy requirement and skip that source if necessary. The command cannot determine whether a system VPN or tunnel carries the traffic. Use a service you trust and are authorized to use. A free endpoint can observe traffic metadata. Never use a route to bypass a provider block.
+
 ## Find the page that mentions a name
 
 Use compact search with `{"kind":"scans","query":"en William of Malmesbury"}` or the CLI.
