@@ -33,12 +33,13 @@ def png(im):
     return b.getvalue()
 
 
-def epub(path, rows):
+def epub(path, rows, *, nested=False):
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as book:
         book.writestr("mimetype", "application/epub+zip")
-        book.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
-        items = "".join(f'<item media-type="image/{("jpeg" if n.endswith(".jpg") else Path(n).suffix[1:]) or "png"}" href="{n}"/>' for n, _ in rows)
-        book.writestr("book.opf", f"<package><manifest>{items}</manifest></package>")
+        opf, prefix = ("pkg/content/book.opf", "../../") if nested else ("book.opf", "")
+        book.writestr("META-INF/container.xml", f'<container><rootfiles><rootfile full-path="{opf}"/></rootfiles></container>')
+        items = "".join(f'<item media-type="image/{("jpeg" if n.endswith(".jpg") else Path(n).suffix[1:]) or "png"}" href="{prefix}{n}"/>' for n, _ in rows)
+        book.writestr(opf, f"<package><manifest>{items}</manifest></package>")
         for name, data in rows:
             book.writestr(name, data)
 
@@ -48,6 +49,22 @@ def iou(a, b):
         return max(0, r[2]-r[0]) * max(0, r[3]-r[1])
     common = area([max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])])
     return common / (area(a)+area(b)-common)
+
+
+def test_displayed_page_and_nested_plate(run, find, pdf, book, b, d, crop):
+    # Both ../../ references resolve within the EPUB, including a portrait fragment.
+    stats = run("add", "pictures", book)
+    assert stats["images"] == 3 and stats["featureless"] == 1
+    detail = find(d.crop(crop))[0]
+    assert detail["member"] == "img/leaf.png" and iou(detail["box_1000"], [200, 250, 650, 630]) > .90
+    # Replace an optional resource hint with a page box without moving PDF object offsets.
+    block = b"/Resources <<\n/ProcSet [ /PDF /ImageB ]"
+    cropped = b"/CropBox[100 100 700 900] /Resources <<"
+    assert block in pdf.read_bytes() and len(cropped) <= len(block)
+    pdf.write_bytes(pdf.read_bytes().replace(block, cropped.ljust(len(block))))
+    assert run("add", "scans", pdf)["indexed"] == 2
+    hit = find(b.crop(crop))[0]
+    assert hit["page"] == 2 and iou(hit["box_1000"], [100, 188, 700, 662]) > .90
 
 
 def check(root):
@@ -67,7 +84,8 @@ def check(root):
     pdf, book = root/"plates.pdf", root/"tales.epub"
     a, b, c, d = map(plate, range(4))
     a.save(pdf, "PDF", save_all=True, append_images=[b], quality=95)
-    epub(book, [("p1.png", png(c)), ("img/leaf.png", png(d))])
+    epub(book, [("p1.png", png(c)), ("img/leaf.png", png(d)),
+                ("rule.png", png(Image.new("L", (1, 4000))))], nested=True)
     assert run("add", "scans", pdf)["indexed"] == 2
     assert run("add", "pictures", book)["indexed"] == 2
     assert not (root/"book.db").stat().st_mode & 0o077
@@ -79,6 +97,7 @@ def check(root):
         hit = find(image.crop(crop).resize((450, 475)))[0]
         assert hit[key] == loc and hit["sha256"] == sha
         assert iou(hit["box_1000"], [200, 250, 650, 630]) > 0.90
+    test_displayed_page_and_nested_plate(run, find, pdf, book, b, d, crop)
     assert not find(plate(43)) and not find(Image.new("L", (200, 200)))
     link = root/"alias"
     link.symlink_to(pdf)
@@ -97,7 +116,7 @@ def check(root):
     epub(book, [("new", png(plate(43)))])
     assert run("add", "pictures", book)["indexed"] == 1
     assert not find(c) and find(plate(43))[0]["member"] == "new"
-    assert find(b)[0]["page"] == 2
+    assert find(b.crop(crop))[0]["page"] == 2
     invalid = root/"other"
     invalid.write_bytes(b"other data")
     invalid.chmod(0o600)
@@ -108,7 +127,15 @@ def check(root):
         before = db.execute("SELECT book,sha,locator FROM images").fetchall()
     run("add", "scans", pdf, fail=True)
     assert db.execute("SELECT book,sha,locator FROM images").fetchall() == before
+    db.execute("DROP TRIGGER stray")
+    db.execute("UPDATE images SET locator='/local/path' WHERE book='pictures'")
+    db.commit()
+    plate(43).save(root/"query.png")
+    run("find", "query.png", fail=True)
+    db.execute("UPDATE images SET locator='new' WHERE book='pictures'")
+    db.commit()
     db.close()
+    assert find(plate(43))
     (root/"book.db").chmod(0o644)
     run("find", "query.png", fail=True)
     print("Full image, two resized crops, overlap, distractors, rollback and permissions passed.")

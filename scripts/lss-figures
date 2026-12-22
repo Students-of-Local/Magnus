@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import posixpath
 import sqlite3
 import stat
 import struct
@@ -97,9 +98,15 @@ def pages(data):
         count = re.search(rb"(?m)^Pages:\s+(\d+)", run("pdfinfo", pdf))
         require(count and 1 <= int(count[1]) <= MAX_IMAGES)
         for i in range(1, int(count[1]) + 1):
-            raster = run("pdftoppm", "-singlefile", "-gray", "-scale-to", "1400",
+            raster = run("pdftoppm", "-singlefile", "-cropbox", "-gray", "-scale-to", "1400",
                          "-f", str(i), "-l", str(i), pdf)
             yield i, decode(raster, pgm=True)
+
+
+def safe_member(name):
+    return (isinstance(name, str) and 0 < len(name) <= 240 and name.isprintable()
+            and not name.startswith("/") and "\\" not in name and ":" not in name
+            and ".." not in name.split("/"))
 
 
 def manifest(book):
@@ -111,6 +118,7 @@ def manifest(book):
 
     package, = xml("META-INF/container.xml").findall(".//{*}rootfile")
     opf = package.attrib["full-path"]
+    require(safe_member(opf))
     names = set()
     for item in xml(opf).findall("./{*}manifest/{*}item"):
         kind = item.attrib["media-type"].lower()
@@ -118,7 +126,9 @@ def manifest(book):
             require(kind in ("image/jpeg", "image/png", "image/webp"))
             href = unquote(item.attrib["href"], errors="strict")
             require(":" not in href and not href.startswith("/"))
-            names.add((Path(opf).parent / href).as_posix())
+            name = posixpath.normpath(posixpath.join(posixpath.dirname(opf), href))
+            require(safe_member(name))
+            names.add(name)
     require(names and names.issubset(book.namelist()))
     return names
 
@@ -140,14 +150,14 @@ def pictures(data):
         images = [e for e in entries if e.filename in names]
         require(1 <= len(images) <= MAX_IMAGES and sum(e.file_size for e in images) <= 256 * MIB)
         for entry in images:
-            name = entry.filename
-            require(0 < entry.file_size <= 16 * MIB and len(name) <= 240 and name.isprintable())
-            require(not name.startswith("/") and "\\" not in name and ".." not in name.split("/"))
-            yield name, decode(book.read(entry))
+            require(0 < entry.file_size <= 16 * MIB)
+            yield entry.filename, decode(book.read(entry))
 
 
 def features(image):
     h, w = image.shape
+    if min(w, h) < 4 or min(w, h) * 1400 < 4 * max(w, h):
+        return None
     if max(w, h) > 1400:
         scale = 1400 / max(w, h)
         image = cv.resize(image, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
@@ -237,6 +247,8 @@ def add(db, book, data):
 
 def locate(query, row):
     book, digest, locator, h, w, points, descriptors = row
+    require(re.fullmatch("[a-zA-Z0-9_-]{1,48}", book) and re.fullmatch("[0-9a-f]{64}", digest))
+    require((isinstance(locator, int) and 1 <= locator <= MAX_IMAGES) or safe_member(locator))
     (qh, qw), xy, desc = query
     page_xy = np.frombuffer(points, "<f4").reshape(-1, 2)
     page = np.frombuffer(descriptors, np.uint8).reshape(-1, 128)

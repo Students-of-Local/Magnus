@@ -424,7 +424,7 @@ decoder. Reuse an ID to replace a book atomically. Check `featureless` for skipp
 Limits per book are 96 MiB and 800 pages or images. EPUB uses one UTF-8 package manifest listing only JPEG, PNG and WebP images.
 Use stored or deflated archives with up to 4,096 entries and 256 MiB total image data.
 Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages render at
-1,400 pixels on the long side. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
+1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
 ### Find an edit in local media
 
