@@ -378,12 +378,23 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     "a?chapter=4%26x", "x".repeat(32), "x".repeat(33) + ".pdf"].map(s => url + "/" + s)];
   const allowed = ["?page=12", "?doc=42&chapter=3", "#Section-2", "/" + "x".repeat(31)].map(s => url + s);
   const budgets = [];
+  let requests = 0;
   const server = http.createServer(async (req, res) => {
+    requests++;
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query.startsWith("7782-39-0")) {
+        assert.deepEqual(body.sources, ["builtin:nist"]);
+        const record = { title:"D2 (7782-39-0)", source:"builtin:nist",
+          url:"https://webbook.nist.gov/cgi/cbook.cgi?ID=C7782390&Mask=4#Thermo-Phase",
+          snippet:"Ttriple 18.69 K " + "x".repeat(255) + " equilibrium", meta:{ matching_rows: 6 } };
+        res.end(JSON.stringify({ diagnostics:[{ source:record.source, ok:true }], hits:[record,
+          {...record, url:"https://other.org/"}, {...record, snippet:"x".repeat(9000)}] }));
+        return;
+      }
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
@@ -469,6 +480,24 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         diagnostics: [{ source: "ddg", ok: false }, { source: "archive", ok: body.query !== "failed" }],
         hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x") }] : [],
       }));
+    } else if (req.url === "/v1/ingest") {
+      assert.equal(body.target, url);
+      if (body.query === "manual: loading") {
+        res.writeHead(422);
+        return res.end(JSON.stringify({ error: "Manual still loading" }));
+      }
+      if (body.query === "manual: encoded" || body.query === "manual: fragment")
+        return res.end(JSON.stringify({ source: url, title: "Manual", scan: { findings: [] }, chunks: [],
+          metadata: { manual: { at_limit: false, check_edition: true,
+            leads: [{ label: "Fuel door", url: url + (body.query.endsWith("encoded") ? "%5cdoor" : "#id=door") }] } } }));
+      if (body.query === "manual: absent" || body.query === "manual: oversize")
+        return res.end(JSON.stringify({ source: url, title: "Manual", scan: { findings: [] },
+          metadata: { manual: { at_limit: true, check_edition: true, leads: [] } },
+          chunks: body.query.endsWith("absent") ? [] : [{ index: 0, score: 2, text: "x".repeat(9000) }] }));
+      assert.equal(body.query, "manual: gas flap");
+      res.end(JSON.stringify({ source: url, title: "Example 2024", scan: { findings: [] },
+        metadata: { manual: { at_limit: false, check_edition: true, leads: [{ label: "Fuel door", url: url + "#door" }] } },
+        chunks: [0,1,2,3].map(index => ({ index, score: 1, heading: "Fuel", text: "🔑".repeat(900) })) }));
     } else if (req.url === "/v1/media/transcript") {
       if (body.query === "missing") return res.end("{}");
       if (body.query === "empty") return res.end('{"cues":[]}');
@@ -532,6 +561,20 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(text.split("[END UNTRUSTED EXTERNAL DATA").length, 2);
       return JSON.parse(text.split("\n")[1]);
     };
+    assert.match((await call("read", {url, manual: "loading"}, true)).error, /still loading/);
+    for (const manual of ["encoded", "fragment"]) await call("read", { url, manual }, true);
+    const empty = await call("read", { url, manual: "absent" });
+    assert.ok(empty.atLimit && empty.title === "Manual" && !empty.passages.length && !empty.leads.length);
+    await call("read", { url, manual: "oversize" }, true);
+    const topics = await call("read", { url, manual: "gas flap" });
+    assert.equal(topics.leads[0].url, url + "#door");
+    assert.equal(topics.passages[0].heading, "Fuel");
+    assert.ok(topics.atLimit && topics.checkEdition);
+    assert.deepEqual((await call("read", { url, find: "manual: gas flap" })).matches, []);
+    const beforeInvalid = requests;
+    for (const options of [{ links: "*" }, { find: "gas" }, { cursor: "" }, { captions: "en" }, { url: "https://name@example.org/" }])
+      await call("read", { url, manual: "gas flap", ...options }, true);
+    assert.equal(requests, beforeInvalid);
     assert.match((await call("read", {url: url + "?shell"}, true)).error, /still loading/);
     assert.match((await call("read", {url: url + "?shell", find: "Folio Seven"}, true)).error, /still loading/);
     for (const options of [{ fast: true }, {}, { fast: false }]) {
@@ -600,6 +643,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    const nist = await call("search", { query: "7782-39-0 triple equilibrium", kind: "nist" });
+    assert.equal(nist.omitted, 2);
+    assert.equal(nist.hits[0].matching_rows, 6);
+    assert.ok(nist.hits[0].snippet.endsWith(" equilibrium"));
     const scan = (await call("search", { query: "en William of Malmesbury", kind: "scans" })).hits[0];
     assert.ok(scan.title.endsWith(".djvu/43"));
     assert.equal(scan.language, "en");
