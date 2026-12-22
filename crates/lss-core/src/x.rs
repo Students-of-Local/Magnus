@@ -384,6 +384,15 @@ pub async fn fetch_article_with_client(
 // Tier 1: Official X API v2 (BYOK)
 // ---------------------------------------------------------------------------
 
+fn official_headers(token: &str) -> Result<HeaderMap> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| LssError::Config("invalid X authorization".into()))?;
+    value.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, value);
+    Ok(headers)
+}
+
 async fn search_x_api_v2(
     client: &reqwest::Client,
     query: &str,
@@ -393,12 +402,7 @@ async fn search_x_api_v2(
     let limit = opts.limit.clamp(1, 100);
     let max_pages = opts.max_pages.clamp(1, 10);
     let sort_order = if opts.latest { "recency" } else { "relevancy" };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {bearer_token}"))
-            .map_err(|e| LssError::Config(format!("invalid X API v2 bearer token: {e}")))?,
-    );
+    let headers = official_headers(bearer_token)?;
 
     let mut all_posts = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -504,12 +508,7 @@ async fn fetch_tweet_api_v2(
     bearer_token: &str,
 ) -> Result<XLookupOutcome> {
     pace_host("api.x.com", X_PACING_INTERVAL, X_MAX_WAIT).await?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {bearer_token}"))
-            .map_err(|e| LssError::Config(format!("invalid X API v2 bearer token: {e}")))?,
-    );
+    let headers = official_headers(bearer_token)?;
     let url = format!(
         "{X_API_V2_BASE}/tweets/{tweet_id}?expansions=author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id,in_reply_to_user_id&tweet.fields=created_at,lang,public_metrics,entities,note_tweet,referenced_tweets,conversation_id&user.fields=username,name,verified&media.fields=type,url,preview_image_url,alt_text,variants"
     );
@@ -1889,6 +1888,65 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn redact_official_header_debug_output() {
+        let headers = official_headers("synthetic").unwrap();
+        assert!(headers[AUTHORIZATION].is_sensitive());
+        assert!(!format!("{headers:?}").contains("synthetic"));
+    }
+
+    #[tokio::test]
+    async fn explicit_proxy_rejection_never_retries_direct() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        cfg.network.timeout_secs = 3;
+        cfg.proxy.static_proxies = vec![format!("http://{}", proxy.local_addr().unwrap())];
+        let pool = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
+        let route = crate::http::resolve_transport(false, false, true, None, &cfg, Some(&pool))
+            .await
+            .unwrap();
+        assert!(route.proxy_url.is_some());
+        let client = build_client(&cfg.network, route.proxy_url.as_deref()).unwrap();
+        let target = direct.local_addr().unwrap();
+        let request = client
+            .get(format!("https://{target}/"))
+            .headers(official_headers("synthetic").unwrap())
+            .send();
+        let reject = async {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                buf.push(socket.read_u8().await.unwrap());
+            }
+            let text = String::from_utf8(buf).unwrap();
+            assert!(text.starts_with(&format!("CONNECT {target} ")));
+            assert!(!text.contains("synthetic"));
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, reject)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        for listener in [&proxy, &direct] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn official_empty_and_error_are_distinct() {
