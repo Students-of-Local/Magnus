@@ -117,6 +117,18 @@ Use one inclusive year range between 1000 and 1899, then public names or places.
 
 LSS takes the first 30 results and keeps dated records at catalogue levels 6, 7 and 9 with a reference and holding institution. It ranks records inside the range (`within`) before those extending outside it (`overlap`), then prefers narrower intervals. Check the original date label for uncertainty. Open the linked catalogue data and use the reference to request the original. Records can be missing, undigitized or catalogued only at collection level. Names alone cannot establish kinship. Check each generation against the source.
 
+## Find a recording or a radio station
+
+```sh
+lss search --sources builtin:music --json -- "Blue in Green | Miles Davis"
+lss search --sources builtin:radio --json -- "KEXP | US"
+lss search --sources builtin:radio --json -- "tag:scanner | US"
+```
+
+Compact agents can use `kind: music` for [MusicBrainz](https://musicbrainz.org/) recording credits and durations in milliseconds. Supply a title, optionally followed by a pipe and the exact credited artist. Each process waits one second after a request ends. Space separate CLI runs at least one second apart. A busy service can return a failed source.
+
+Use `kind: radio` for [Radio Browser](https://www.radio-browser.info/) station names or `tag:genre`. The two-letter country after the pipe is optional. Results link to directory entries checked successfully within seven days. Scanner tags can include music and compilations. A directory check cannot establish that a stream is live or official. Search never connects to the streams, listens to calls or transcribes incidents.
+
 ## Find a topic in another language
 
 Ask compact search for `{"query":"Tokyo National Museum","editions":"en:ja"}`. Use `title` as a local search term, `url` to read the Japanese article and `origin` to check the English match. Leave out `editions` when searching other indexes with the local title.

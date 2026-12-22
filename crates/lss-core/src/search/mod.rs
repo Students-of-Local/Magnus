@@ -433,6 +433,15 @@ pub async fn meta_search(
     }
 
     let mut network = cfg.network.clone();
+    if discovery && discovery::audio::selected(&sources[0]) {
+        network.allow_private_urls = false;
+        network.max_redirects = 0;
+        network.user_agent = format!(
+            "lss/{} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_REPOSITORY")
+        );
+    }
     let scans = discovery && sources[0] == discovery::scans::SOURCE;
     if scans {
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
@@ -483,7 +492,8 @@ pub async fn meta_search(
             parsed_q.clean_query.clone()
         };
         let c = client.clone();
-        let cfg_clone = cfg.clone();
+        let mut cfg_clone = cfg.clone();
+        if discovery { cfg_clone.network.clone_from(&network); }
         let webbook = nist.then_some(&network);
         let tr = opts.time_range.clone();
         let pool_clone = proxy_pool.cloned();

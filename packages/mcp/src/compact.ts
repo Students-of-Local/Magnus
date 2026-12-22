@@ -25,6 +25,7 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 const sources = {
+  music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
   goodreads: ["builtin:goodreads"],
@@ -161,6 +162,19 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const audio = kind === "radio" || kind === "music";
+          if (audio) {
+            if (kind === "radio") {
+              const checked = z.string().datetime().safeParse(h.meta?.checked_at).data;
+              const age = checked ? Date.now() - Date.parse(checked) : NaN;
+              if (!Number.isFinite(age) || age < 0 || age > 7 * 86400000) continue;
+            }
+            const prefix = kind === "music" ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/";
+            if (h.published_at != null || h.source !== selected[0] || !h.url.startsWith(prefix) ||
+              !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
+              [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
+                /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
+          }
           const nist = kind === "nist";
           if (nist && (h.source !== "builtin:nist" ||
               !/^https:\/\/webbook\.nist\.gov\/cgi\/cbook\.cgi\?ID=C[1-9]\d{4,9}&Mask=4(?:#Thermo-Phase)?$/.test(h.url))) continue;
@@ -171,7 +185,13 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = book ? { scope, goodreads_url } : kind ? Object.fromEntries(
+          const details = kind === "music" ? {
+            duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,
+          } : kind === "radio" ? {
+            country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
+            codec: z.string().regex(/^[A-Za-z0-9+]{1,16}$/).safeParse(h.meta?.codec).data,
+            checked_at: z.string().datetime().safeParse(h.meta?.checked_at).data,
+          } : book ? { scope, goodreads_url } : kind ? Object.fromEntries(
             [...(nist ? ["matching_rows"] : []), "stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
               ...(kind === "news" ? ["publisher"] : kind === "recent" ? ["journal", "pmid", "first_indexed", "publication_types"] : []),
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
