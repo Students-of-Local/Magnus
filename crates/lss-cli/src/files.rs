@@ -2,6 +2,7 @@
 use crate::{LssError, Result, UNTRUSTED_DATA_NOTICE};
 use serde::Serialize;
 use std::collections::BinaryHeap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -85,6 +86,14 @@ fn network_path(root: &Path) -> bool {
 }
 
 impl Scan {
+    fn checked_name<'a>(&mut self, raw: &'a OsStr) -> Option<&'a str> {
+        let name = raw.to_str().filter(|s| displayable(s));
+        if name.is_none() {
+            self.partial = true;
+        }
+        name
+    }
+
     fn consider(&mut self, q: &Query, path: &str, name: &str) {
         self.scanned += 1;
         self.folded.clear();
@@ -141,8 +150,7 @@ impl Scan {
                 continue;
             };
             let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|s| displayable(s)) else {
-                self.partial = true;
+            let Some(name) = self.checked_name(&name) else {
                 continue;
             };
             if name.starts_with('.') {
@@ -390,8 +398,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn invalid_utf8_marks_the_scan_partial_without_lossy_conversion() {
+        use std::os::unix::ffi::OsStrExt;
+        // Some filesystems reject the byte sequence before read_dir can see it.
+        let mut scan = Scan::default();
+        let raw = OsStr::from_bytes(b"file\xff");
+        assert_eq!(scan.checked_name(raw), None);
+        assert_eq!(scan.checked_name(OsStr::new("file")), Some("file"));
+        assert!(scan.partial);
+        #[cfg(target_os = "linux")]
+        fixture("raw", |root| {
+            fs::write(root.join(raw), "").unwrap();
+            let r = search(root, "file", 1).unwrap();
+            assert!(r.partial);
+            assert_eq!((r.scanned, r.matched), (0, 0));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn refuses_root_links_skips_inner_links_and_reports_unsafe_names() {
-        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use std::os::unix::fs::symlink;
         fixture("links", |root| {
             let link = root.join("link");
             symlink(root, &link).unwrap();
@@ -399,11 +426,12 @@ mod tests {
             fs::write(root.join("file"), "").unwrap();
             symlink(root.join("file"), root.join("file-link")).unwrap();
             assert_eq!(search(root, "file", 10).unwrap().paths, ["file"]);
-            for name in [b"file\xff".as_slice(), b"file\n", "file\u{202e}".as_bytes()] {
-                fs::write(root.join(std::ffi::OsStr::from_bytes(name)), "").unwrap();
+            for name in ["file\n", "file\u{202e}"] {
+                fs::write(root.join(name), "").unwrap();
             }
             let r = search(root, "file", 10).unwrap();
             assert!(r.partial);
+            assert_eq!((r.scanned, r.matched), (1, 1));
             assert_eq!(r.paths, ["file"]);
         });
     }
