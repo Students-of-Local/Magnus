@@ -68,7 +68,7 @@ fn client(port: NonZeroU16) -> Result<Client> {
         .https_only(true)
         .redirect(redirect::Policy::none())
         .referer(false)
-        .user_agent("Magnus/1.0")
+        .user_agent("local-studio-search/1.0")
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(8))
         .build()

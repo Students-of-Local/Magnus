@@ -49,7 +49,7 @@ export async function privateLookup(binary: string, input: z.infer<typeof reques
 }
 
 export async function runPrivateSearch(binary: string) {
-  const server = new McpServer({name:"magnus-private", version:"1.0.0"});
+  const server = new McpServer({name: "local-studio-search-private", version: "1.0.0"});
   server.tool("private_search", "Search one provider via a trusted local Tor listener. The provider sees the query. Never send secrets.",
     fields, async input => ({ content: [{ type: "text", text: await privateLookup(binary, input) }] }));
   await server.connect(new StdioServerTransport());

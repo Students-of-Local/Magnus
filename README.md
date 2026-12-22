@@ -89,7 +89,7 @@ Check `meta.captured_at` against `meta.requested_date`. The nearest available ca
 
 For terms that must stay on this computer, use [offline evidence search](#search-saved-evidence-offline) with a local client. A hosted agent can see anything you send it.
 
-For a web search, first confirm you trust the local Tor SOCKS listener on `127.0.0.1:9050`. Set `LSS_PRIVATE_TOR_PORT` if your listener uses a different port. Magnus cannot authenticate the listener or guarantee anonymity. Use a hidden prompt to keep terms out of shell history and process arguments.
+For a web search, first confirm you trust the local Tor SOCKS listener on `127.0.0.1:9050`. Set `LSS_PRIVATE_TOR_PORT` if your listener uses a different port. The command cannot authenticate the listener or guarantee anonymity. Use a hidden prompt to keep terms out of shell history and process arguments.
 
 ```sh
 python3 -c 'import getpass, sys; sys.stdout.write(getpass.getpass("Query "))' | lss private-search --source web --limit 5
@@ -98,7 +98,7 @@ node packages/mcp/dist/cli.js --private-search --print-config
 
 The first command reads one UTF-8 query of up to 1024 bytes from stdin and returns JSON. Choose `web` for DuckDuckGo or `arxiv` for papers. The second prints an MCP configuration with only the `private_search` tool. Use a trusted local `LSS_BIN`. Restart the agent with this profile instead of the standard or compact server. Call with `{"query":"orbital mechanics","source":"arxiv","limit":3}`. The limit is 1 to 10. Other tools installed in the agent remain outside this profile.
 
-Only the selected provider receives the request over HTTPS. Magnus delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Never retry a private query in ordinary search without explicit permission.
+Only the selected provider receives the request over HTTPS. The client delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Never retry a private query in ordinary search without explicit permission.
 
 The provider sees the query. The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
 
