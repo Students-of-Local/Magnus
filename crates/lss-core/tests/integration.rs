@@ -251,15 +251,16 @@ async fn liquid_d1_systemone_multimodal_and_rerank() {
                     .is_some_and(|a| !a.is_empty());
                 let is_primary = state_str.contains("PRIMARY_PAPER");
                 let is_injection = state_str.contains("INJECTION_PAYLOAD");
-                Json(json!({
-                    "answers": {
-                        "relevance": { "probabilities": if is_primary { [0.01, 0.04, 0.15, 0.80] } else { [0.60, 0.20, 0.15, 0.05] } },
-                        "primary_source": { "probability": if is_primary { 0.95 } else { 0.10 } },
-                        "hidden_gem": { "probability": if is_primary { 0.90 } else { 0.05 } },
-                        "prompt_injection": { "probability": if is_injection { 0.98 } else { 0.01 } },
-                        "has_cat": { "probability": if has_image { 0.93 } else { 0.02 } }
-                    }
-                }))
+                if state_str.contains("BROKEN") {
+                    return Json(json!({"answers":{"relevance":{"type":"score","score":3}}}));
+                }
+                Json(json!({"answers": {
+                    "relevance":{"type":"score","score":1,"legend":{"0":"none","1":"some","2":"most","3":"all"}},
+                    "primary_source":{"type":"noul","noul":if is_primary {0.95} else {0.1}},
+                    "hidden_gem":{"type":"noul","noul":if is_primary {0.9} else {0.05}},
+                    "prompt_injection":{"type":"noul","noul":if is_injection {0.98} else {0.01}},
+                    "has_cat":{"type":"noul","noul":if has_image {0.93} else {0.02}}
+                }}))
             }),
         );
 
@@ -329,11 +330,24 @@ async fn liquid_d1_systemone_multimodal_and_rerank() {
             meta: BTreeMap::new(),
         },
     ];
+    let mut bad = hits[0].clone();
+    bad.snippet = "BROKEN".into();
+    hits.push(bad);
     liquid::rerank_hits_with_d1("benchmark", &mut hits, &cfg.liquid, true)
         .await
         .unwrap();
     assert!(hits[1].score > hits[0].score);
     assert!(hits[1].decisions.contains_key("liquid_d1"));
+    assert_eq!(hits[0].score, 0.2);
+    let expected = 0.1 + 0.55 / 3.0 + 0.25 * 0.95 + 0.25 * 0.9 - 0.80 * 0.01;
+    assert!((hits[1].score - expected).abs() < 1e-9);
+    assert_eq!(hits[2].score, 0.2);
+    assert!(hits[2].decisions.is_empty());
+    assert!(
+        liquid::rerank_hits_with_d1("benchmark", &mut hits[2..], &cfg.liquid, false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
