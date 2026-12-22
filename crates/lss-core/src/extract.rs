@@ -18,7 +18,7 @@ pub struct ExtractedFieldProvenance {
     pub confidence: f64,
 }
 
-/// Firecrawl `/extract`-class structured extraction running 100% locally in milliseconds (zero paid LLM cost).
+/// Extract fields from a fetched document and retain evidence for each match.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractResponse {
     pub safety_notice: String,
