@@ -98,6 +98,17 @@ def spreadsheet(text):
     return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
 
 
+def write_words(path):
+    lines = path.read_text(encoding="utf8").splitlines()
+    with path.open("w", newline="", encoding="utf8") as f:
+        writer = csv.writer(f, delimiter="\t")
+        for line in lines:
+            fields = line.split("\t", 11)
+            if len(fields) != 12:
+                raise Failure("Malformed OCR word coordinates.")
+            writer.writerow([*fields[:-1], spreadsheet(fields[-1])])
+
+
 def cells(image, dest, lang):
     import cv2 as cv
     import numpy as np
@@ -172,6 +183,8 @@ def export(a, work):
                 raise Failure("Use a single frame up to 24 MP and at most 144 MP per export.")
             view = ImageOps.exif_transpose(im)
             if im.mode.startswith("I;16") or (im.mode == "I" and im.format == "PNG"):
+                if "transparency" in im.info:
+                    raise Failure("Flatten transparency in 16-bit scans before export.")
                 view = view.convert("I").point(lambda value: value * (1 / 257) + 0.5)
             elif im.mode in ("I", "F"):
                 raise Failure("Convert signed or floating point scans to unsigned 8 or 16 bit first.")
@@ -195,8 +208,7 @@ def export(a, work):
             tsv = stem.with_suffix(".tsv")
             if tsv.stat().st_size > 8 * MIB or stem.with_suffix(".txt").stat().st_size > MIB:
                 raise Failure("Too much text. Choose a smaller box.")
-            lines = [row.rpartition("\t") for row in tsv.read_text(encoding="utf8").splitlines()]
-            tsv.write_text("".join(head + sep + spreadsheet(word) + "\n" for head, sep, word in lines), encoding="utf8")
+            write_words(tsv)
             parts.append(stem.with_suffix(".pdf"))
             texts.append(stem.with_suffix(".txt").read_text(encoding="utf8"))
             if not texts[-1].strip():
@@ -214,10 +226,10 @@ def export(a, work):
     if not os.path.samestat(now, info) or now.st_mtime_ns != info.st_mtime_ns or now.st_size != info.st_size:
         raise Failure("Input changed during export.")
     files = sorted(dest.iterdir())
-    if sum(f.stat().st_size for f in files) > 512 * MIB:
-        raise Failure("Export exceeds 512 MiB. Choose fewer pages.")
     report["outputs"] = {f.name: sha(f) for f in files}
     (dest / "provenance.json").write_text(json.dumps(report, indent=2) + "\n")
+    if sum(f.stat().st_size for f in dest.iterdir()) > 512 * MIB:
+        raise Failure("Export exceeds 512 MiB. Choose fewer pages.")
     if time.monotonic() >= DEADLINE:
         timeout()
     if hasattr(signal, "SIGALRM"):

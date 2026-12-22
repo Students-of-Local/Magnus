@@ -34,6 +34,15 @@ def scan(word):
     return page
 
 
+def test_quoted_word(root):
+    path = root / "words.tsv"
+    path.write_text('1\t'*11 + '"=1+1"\n' + '2\t'*11 + '=1+1\n')
+    runpy.run_path(str(SCRIPT))["write_words"](path)
+    with path.open(newline="") as f:
+        quoted, formula = csv.reader(f, delimiter="\t")
+    assert quoted[-1] == '"=1+1"' and formula[-1] == "'=1+1"
+
+
 def check_rollback(root):
     publish = runpy.run_path(str(SCRIPT))["publish"]
     work, output = root / "staged", root / "published"
@@ -68,7 +77,9 @@ def check(root):
     proof = json.loads((out / "provenance.json").read_text())
     assert proof["source_sha256"] == hashlib.sha256(original).hexdigest()
     assert [p["page"] for p in proof["pages"]] == [1, 2, 3]
-    assert b"ORANGE" in (out / "page-1.tsv").read_bytes()
+    with (out / "page-1.tsv").open(newline="") as f:
+        word = next(r for r in csv.DictReader(f, delimiter="\t") if r["text"] == "ORANGE")
+    assert 420 < int(word["left"]) < 520 and 300 <= int(word["top"]) < 420
     assert b"PLANET" in (out / "transcript.txt").read_bytes()
     capture(src, out, fails=True)
     artifacts = {p.name for p in out.iterdir()} - {"provenance.json"}
@@ -134,4 +145,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
         check_rollback(Path(tmp))
+        test_quoted_word(Path(tmp))
     print("Capture passed on synthetic pages, crops, ruled cells, invalid inputs and retry.")
