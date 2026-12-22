@@ -60,6 +60,10 @@ To jump to a passage, call `read` with `{"url":"https://docs.python.org/3/librar
 
 For timed words, supply a canonical YouTube watch URL, `find` and a caption language such as `"captions":"en"`. This uses local yt-dlp and requires available captions. Results include millisecond times and a playback link. Leave out `cursor` for both kinds of lookup.
 
+To find files and sections, call compact `read` with `{"url":"https://www.irs.gov/forms-instructions","links":"1040"}`. Try `epub`, `chapter mp3`, `mp4`, `diagram svg`, `step` or `*` to browse. Use 1 to 120 characters. All words must occur across the host, decoded path or short labels. Exact filenames come first, then filename matches, then other links in extraction order. Media follows ordinary links in a tie. Follow `next` with the same URL and `cursor` alone. Paging reuses one in-memory link list, separate from text paging. A new link search replaces it.
+
+LSS checks up to 250 links and 100 media items, with labels from media and the first 32,000 Markdown characters. It never opens those targets during discovery. Check `atLimit` for possible truncation, `skipped` for rejected links and `omitted` for oversized entries. The filter skips IP hosts, suspicious paths, opaque segments of 32 or more letters, digits, underscores or hyphens before an extension, and most queries except simple document and page selectors. Use only public, nonsensitive pages. A URL or label can still contain private information. Verify the destination before using it.
+
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
 ## Find an Internet Archive record or an earlier page
@@ -67,6 +71,12 @@ For shell agents, use `target/release/lss search --sources builtin:frontier --li
 Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`. To locate one public page near a date, use `lss search "2019-07-20 https://www.nasa.gov/" --sources builtin:wayback --timeout-ms 12000 --json`. Use the same query and source in full MCP search. The lookup sends the date and original URL to the Internet Archive. Use a canonical, public URL without a query string or fragment.
 
 Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
+
+## Check routes before sending a query
+
+Run `lss proxy routes --json` for an offline summary. It counts configured and cached candidates without printing endpoints, querying providers or probing Tor. Positive recorded latencies are historical. The median averages both middle values for an even sample. A healthy label can come from configuration alone. It cannot establish speed, confidentiality, uptime or access.
+
+For private web or official X keyword search, use `--private`. LSS stops if it cannot select a route. Ordinary web `--proxy` can fall back to direct access. Built-in YouTube metadata requires direct access and refuses proxy or private requests. Keep the privacy requirement and skip that source if necessary. The command cannot determine whether a system VPN or tunnel carries the traffic. Use a service you trust and are authorized to use. A free endpoint can observe traffic metadata. Never use a route to bypass a provider block.
 
 ## Find the page that mentions a name
 
