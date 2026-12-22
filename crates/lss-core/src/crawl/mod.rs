@@ -92,7 +92,7 @@ fn browser_profile_headers() -> HeaderMap {
     h
 }
 
-/// Firecrawl-class multi-tier scraper:
+/// Fetch one page with optional rendering and archive recovery.
 /// Tier 1: Direct ultralightweight Rust HTTP with realistic headers + optional rotating proxy.
 /// Tier 2: Optional Browserless CDP / Local Studio Use escalation for JS-only SPAs.
 /// Tier 3: Optional Wayback Machine latest-snapshot recovery for previously unreachable or blocked pages.
@@ -134,7 +134,7 @@ pub async fn scrape_url(
         )
         .await?
     {
-        return Ok(build_scrape_result(
+        return build_scrape_result(
             validated.as_str(),
             validated.as_str(),
             200,
@@ -146,7 +146,7 @@ pub async fn scrape_url(
             opts.max_markdown_chars,
             opts.include_raw_html,
             started,
-        ));
+        );
     }
 
     let fetch_res = fetch_bounded_with_transport(
@@ -314,7 +314,7 @@ pub async fn scrape_url(
         )
         .await
     {
-        return Ok(build_scrape_result(
+        return build_scrape_result(
             validated.as_str(),
             &fetched.final_url,
             200,
@@ -326,7 +326,7 @@ pub async fn scrape_url(
             opts.max_markdown_chars,
             opts.include_raw_html,
             started,
-        ));
+        );
     }
 
     if (fetched.status == 403
@@ -391,9 +391,15 @@ fn build_scrape_result(
     max_chars: usize,
     include_raw_html: bool,
     started: Instant,
-) -> ScrapeResult {
+) -> Result<ScrapeResult> {
     let extracted = markdown::extract_html(html, final_url, max_chars);
-    ScrapeResult {
+    if let Some(kind) = extracted.challenge_detected {
+        return Err(LssError::ChallengeBlocked {
+            url: final_url.into(),
+            reason: format!("detected {kind}"),
+        });
+    }
+    Ok(ScrapeResult {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         url: url.to_string(),
         final_url: final_url.to_string(),
@@ -414,7 +420,7 @@ fn build_scrape_result(
         elapsed_ms: started.elapsed().as_millis() as u64,
         untrusted_source: true,
         raw_html: include_raw_html.then(|| html.to_string()),
-    }
+    })
 }
 
 /// Recover previously unreachable, deleted, or blocked pages via Internet Archive Wayback Machine CDX.
@@ -484,7 +490,7 @@ async fn try_wayback_recovery(
         max_chars,
         include_raw_html,
         started,
-    )))
+    )?))
 }
 
 /// Return one result per input URL in request order, including failures.
@@ -513,7 +519,7 @@ pub async fn scrape_batch(
     pages.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Bounded BFS site crawler modeled after Firecrawl `/crawl`.
+/// Crawl a site breadth first within the requested limits.
 pub async fn crawl_site(
     start_url: &str,
     cfg: &Config,
@@ -611,7 +617,7 @@ pub async fn crawl_site(
     })
 }
 
-/// Fast Firecrawl-style site URL mapper probing `/sitemap.xml`, `/robots.txt` Sitemaps,
+/// Discover URLs from `/sitemap.xml`, sitemaps listed in `/robots.txt`,
 /// `/llms.txt` (AI agent index), and root page links concurrently.
 pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<MapResponse> {
     let started = Instant::now();
@@ -801,6 +807,50 @@ mod tests {
         response::{Html, Redirect},
         routing::get,
     };
+
+    #[test]
+    fn rendered_gates_never_become_articles() {
+        let page = |html: &str| {
+            build_scrape_result(
+                "https://example.org",
+                "https://example.org",
+                200,
+                "text/html",
+                html,
+                "local_studio_computer",
+                true,
+                false,
+                4096,
+                false,
+                Instant::now(),
+            )
+        };
+        assert!(matches!(
+            page("<title>Just a moment...</title>"),
+            Err(LssError::ChallengeBlocked { .. })
+        ));
+        let gate = build_scrape_result(
+            "https://example.org",
+            "https://example.org",
+            200,
+            "text/html",
+            "<main>Enter the characters you see below</main>",
+            "lsc",
+            true,
+            false,
+            5,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(gate, Err(LssError::ChallengeBlocked { .. })));
+        let article =
+            page("<main id=app><h1>Ledger</h1><p>Folio Seven</p><p hidden>discard me</p></main>")
+                .unwrap();
+        assert!(
+            article.markdown.contains("Folio Seven") && !article.markdown.contains("discard me")
+        );
+        assert!(!article.js_heavy_detected);
+    }
 
     #[tokio::test]
     async fn failed_targets_consume_the_crawl_budget() {

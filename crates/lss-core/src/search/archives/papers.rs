@@ -283,6 +283,7 @@ mod tests {
         let mut other = official.clone();
         other.source = "web".into();
         other.meta.clear();
+        other.snippet = "A much longer third-party excerpt about a different revision. ".repeat(4);
         for order in [[&official, &other], [&other, &official]] {
             let mut by_key = std::collections::HashMap::new();
             for h in order {
@@ -294,6 +295,26 @@ mod tests {
                 frontier::order(q, &mut hits);
                 assert_eq!(hits[0].source, "arxiv+web");
                 assert_eq!(hits[0].meta, official.meta);
+                assert_eq!(hits[0].snippet, official.snippet);
+            }
+        }
+    }
+
+    #[test]
+    fn paper_duplicates_do_not_displace_scoped_records() {
+        let paper = parse(&feed("1706.03762v1", ""), 1, None).unwrap().remove(0);
+        for source in ["law:us", "local:notes"] {
+            let mut scoped = paper.clone();
+            scoped.source = source.into();
+            scoped.snippet = "Scoped excerpt".into();
+            scoped.meta.clear();
+            for order in [[&paper, &scoped], [&scoped, &paper]] {
+                let lists = order.map(|h| vec![h.clone()]).to_vec();
+                let hits = crate::search::fuse_rrf_for_query("earth", lists, false);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].source, format!("{source}+arxiv"));
+                assert_eq!(hits[0].snippet, scoped.snippet);
+                assert_eq!(hits[0].meta, scoped.meta);
             }
         }
     }

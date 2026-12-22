@@ -85,7 +85,7 @@ fn chromium(cfg: &BrowserConfig) -> Option<String> {
         })
 }
 
-/// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH or standard OS install paths.
+/// Find a clean headless-capable Chromium-based browser on PATH or standard OS install paths.
 /// Explicitly avoids touching Helium or user-specific default profiles.
 pub fn find_local_chromium_binary() -> Option<String> {
     #[allow(unused_mut)]
@@ -441,9 +441,17 @@ async fn fetch_via_local_studio_use(
         // The extractor expects the rendered DOM, including links, structure and metadata.
         // Keep the URL out of the script even when it contains quotes or newlines.
         let budget = timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
-        command.env("LSS_RENDER_TARGET", target_url)
-            .args(["repl", "--timeout", &budget.to_string(), "-e",
-                r#"return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval("document.documentElement.outerHTML"))"#]);
+        let script = format!(
+            "return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval({}))",
+            serde_json::to_string(include_str!("settle.js")).unwrap()
+        );
+        command.env("LSS_RENDER_TARGET", target_url).args([
+            "repl",
+            "--timeout",
+            &budget.to_string(),
+            "-e",
+            &script,
+        ]);
     } else if base == "ardia" || base == "ardia.exe" {
         command.args(["browse", target_url]);
     } else {
@@ -590,6 +598,7 @@ echo '<main>LSC</main>'"#,
 set -eu
 test "$1" = repl && test "$2" = --timeout && test "$4" = -e || exit 1
 case "$5" in *unique-marker*) exit 2;; *document.documentElement.outerHTML*) :;; *) exit 3;; esac
+printf '%s' "$5" > "$0.script"
 test "$LSS_RENDER_TARGET" = "https://example.org/unique-marker?x='"
 printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
 "#,
@@ -603,6 +612,8 @@ printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
         )
         .await
         .unwrap();
+        let script = std::fs::read_to_string(bin.with_extension("script")).unwrap();
+        assert!(script.contains(&serde_json::to_string(include_str!("settle.js")).unwrap()));
         assert!(html.contains("<h1>Title</h1>") && html.contains("href="));
     }
 }
