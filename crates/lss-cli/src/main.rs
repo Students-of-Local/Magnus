@@ -1,6 +1,7 @@
 mod doctor;
 mod extra_cmds;
 mod files;
+mod local;
 mod server;
 
 mod onair;
@@ -63,6 +64,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Offline tools in isolated Python 3.11+. See docs/local.md for optional packages.
+    #[command(after_help = "Examples:
+  lss local book --db books.db find detail.jpg
+  lss local capture scan.pdf pages --ocr --pages 4
+  lss local events index video launch.mp4 scenes.idx
+  lss local events find scenes.idx 'engine nozzles firing'
+  lss local events extract scenes.idx launch.mp4 11000 16500 clip.mp4
+  lss local motion launch.mp4 11000 16500
+  lss local inspect csv log.csv temperature
+  lss local math diff 'sin(x**2)'
+
+Choose a trusted Python executable with LSS_LOCAL_PYTHON. Use LSS_MEDIA_PYTHON for events and math.
+Use lss local events models to see the offline model files and their checksums.")]
+    Local {
+        #[arg(value_enum)]
+        tool: local::Tool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Rank file names under a trusted local directory. JSON output, no content reads
     Files {
         root: PathBuf,
@@ -924,12 +944,12 @@ fn plain_research_reports_missing_evidence() {
     assert!(summary.contains("## Crawled Pages") && !summary.contains("Primary Extracts"));
 }
 
-fn files_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     while let Some(arg) = args.next() {
         if arg == "--config" {
             args.next();
         } else if !arg.as_encoded_bytes().starts_with(b"-") {
-            return arg == "files";
+            return arg == name;
         }
     }
     false
@@ -944,7 +964,7 @@ fn only_file_command_redacts_parse_errors() {
         ("search files --bad", false),
     ] {
         assert_eq!(
-            files_command(args.split_whitespace().map(Into::into)),
+            is_command("files", args.split_whitespace().map(Into::into)),
             expected
         );
     }
@@ -960,7 +980,7 @@ fn main() {
         .spawn(|| {
             let cli = match Cli::try_parse() {
                 Ok(cli) => cli,
-                Err(e) if e.use_stderr() && files_command(std::env::args_os().skip(1)) => {
+                Err(e) if e.use_stderr() && is_command("files", std::env::args_os().skip(1)) => {
                     return finish(
                         Err(LssError::Config(
                             "invalid arguments, see lss files --help".into(),
@@ -968,8 +988,14 @@ fn main() {
                         true,
                     );
                 }
+                Err(e) if e.use_stderr() && is_command("local", std::env::args_os().skip(1)) => {
+                    return local::error();
+                }
                 Err(e) => e.exit(),
             };
+            if let Commands::Local { tool, args } = &cli.command {
+                return local::run(tool, args);
+            }
             let json_mode = cli.json;
             if let Commands::Files { root, query, limit } = &cli.command {
                 return finish(
@@ -1060,7 +1086,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Files { .. } => unreachable!(),
+        Commands::Files { .. } | Commands::Local { .. } => unreachable!(),
         Commands::Search {
             query,
             sources,

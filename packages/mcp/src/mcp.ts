@@ -1,3 +1,4 @@
+import { localFields, localLibrary } from "./local.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { compactTools } from "./compact.js";
@@ -20,6 +21,13 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
   });
 
   if (options.compact) return compactTools(server, client);
+  if (localLibrary({ ...process.env, ...options.env })) {
+    server.tool("local_find", "Read an operator-approved local resource by ID. Never provide a file path.",
+      localFields, async (input) => {
+        const result = await client.localFind(input);
+        return { content: [{ type: "text", text: wrapUntrustedPayload("local", result) }] };
+      });
+  }
 
   server.tool(
     "search",
