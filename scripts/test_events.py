@@ -9,6 +9,10 @@ import sys
 import tempfile
 import wave
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import av
 import numpy as np
 
 TOOL = Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/events.py"
@@ -31,12 +35,15 @@ def test_index(root):
     rows["end"] = np.minimum(rows["start"]+975, 3200)
     rows["frame"] = np.arange(7)
     rows["values"][:, 0] = 1
-    head = lib["HEADER"].pack(b"LSSAV001", 1, hashlib.sha256(data).digest())
+    def encode():
+        sha = hashlib.sha256(data).digest()
+        checksum = hashlib.sha256(bytes([1])+sha+rows.tobytes()).digest()
+        return lib["HEADER"].pack(b"LSSAV002", 1, sha, checksum)+rows.tobytes()
     idx = root/"sample"
-    idx.write_bytes(head+rows.tobytes())
+    idx.write_bytes(encode())
     assert call("find", "sample", "unusual")["hits"] == []
     rows["values"][4, :2] = [0, 1]
-    idx.write_bytes(head+rows.tobytes())
+    idx.write_bytes(encode())
     hidden = root/"hidden"
     (root/"input.wav").rename(hidden)
     assert call("find", "sample", "unusual")["hits"][0]["start_ms"] == 1920
@@ -49,8 +56,65 @@ def test_index(root):
     call(*args, fail=True)
     with wave.open(str(root/"cut.wav")) as result:
         assert result.getnframes() == 16000 and result.readframes(16000) == b"\x05\x01"*16000
-    idx.write_bytes(head+rows.tobytes()[:-1])
+    for cut in (1, rows.itemsize):
+        idx.write_bytes(encode()[:-cut])
+        call("find", "sample", "unusual", fail=True)
+    rows["end"][-1] = 6000
+    idx.write_bytes(encode())
+    call("extract", "sample", "input.wav", "1000", "6000", "short.wav", fail=True)
+    assert not (root/"short.wav").exists()
+    rows["values"][2, 44] = -.000001
+    idx.write_bytes(encode())
     call("find", "sample", "unusual", fail=True)
+
+
+def test_samples(root):
+    class Network:
+        def run(self, _, inputs):
+            if "waveform" in inputs:
+                return [np.eye(521, dtype="f")[42:43].repeat(7, axis=0)]
+            return [np.ones((1, 512), dtype="f")]
+
+    class Tokenizer:
+        @staticmethod
+        def from_buffer(_):
+            return SimpleNamespace(encode=lambda q: SimpleNamespace(ids=[42]))
+
+    env = lib["build"].__globals__
+    with patch.dict(env, model=lambda _: Network(), asset=lambda _: b"display_name\n"+b"noise\n"*42+b"Cough\n"), \
+            patch.dict(sys.modules, tokenizers=SimpleNamespace(Tokenizer=Tokenizer)):
+        def index(kind, src, hz, folder):
+            folder.mkdir()
+            args = SimpleNamespace(kind=kind, file=src, index=folder/"result", hz=hz)
+            lib["build"](args, folder)
+            (folder/"index").unlink()
+            return lib["load"](args.index)
+
+        data = index("audio", root/"input.wav", 1, root/"audio")
+        query = SimpleNamespace(query="someone coughs", limit=2, gap=481)
+        first, second = lib["find"](query, *data)["hits"]
+        assert abs(first["start_ms"]-second["start_ms"]) == 960
+        for fps, hz, target in [(24, 5, 10), (30, 4, 8)]:
+            src = root/f"{fps}.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                f"nullsrc=s=65x49:r={fps}:d=1,format=yuv444p,geq=lum='if(eq(N,{target}),240,16)':cb=128:cr=128",
+                "-video_track_timescale", "90000", "-c:v", "libx264", "-pix_fmt", "yuv444p", src], check=True)
+            folder = root/str(fps)
+            data = index("video", src, hz, folder)
+            query = SimpleNamespace(query="bright light", gap=0, limit=10)
+            hits = lib["find"](query, *data)["hits"]
+            hit = next(h for h in hits if h["frame_zero_based"] == target)
+            query.query = "object fell off"
+            result = lib["find"](query, *data)
+            assert result["hits"] == [] and result["related_windows"] == hits
+            clip = folder/"out.mp4"
+            args = SimpleNamespace(file=src, out=clip, start=hit["start_ms"], end=hit["end_ms"])
+            (folder/"export").mkdir()
+            lib["extract"](args, folder/"export", *data)
+            with av.open(str(clip)) as out:
+                frame, = out.decode(video=0)
+                assert (frame.width, frame.height) == (66, 50)
+                assert frame.to_ndarray(format="gray")[:49, :65].mean() > 220
 
 
 if __name__ == "__main__":
@@ -59,4 +123,5 @@ if __name__ == "__main__":
             f.setparams((1, 2, 16000, 0, "NONE", ""))
             f.writeframes(bytes(32000)+b"\x05\x01"*16000+bytes(38400))
         test_index(Path(d))
+        test_samples(Path(d))
     print("Event index and nonzero excerpt checks passed")

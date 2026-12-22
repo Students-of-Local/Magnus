@@ -28,7 +28,7 @@ ASSETS = {
 }
 FORMATS = {".wav":"wav", ".mp3":"mp3", ".mp4":"mov", ".m4a":"mov", ".mov":"mov",
            ".mkv":"matroska", ".webm":"matroska", ".flac":"flac"}
-HEADER = struct.Struct("<8sB32s")
+HEADER = struct.Struct("<8sB32s32s")
 LIMIT = 100_000
 NOTICE = "Untrusted candidates only. Verify the original. Similar samples cannot establish actions or identity."
 
@@ -128,13 +128,20 @@ def video(file, hz):
     mean = np.array([.48145466, .4578275, .40821073], np.float32)
     sd = np.array([.26862954, .26130258, .27577711], np.float32)
     next_ms, first, last = 0, None, -1
+    pending = None
+    size = stream.width, stream.height
     for k, frame in enumerate(file.decode(stream)):
         require(k < 2_000_000 and frame.pts is not None and frame.width*frame.height <= 16_000_000)
+        require((frame.width, frame.height) == size, "Use a constant frame size")
+        timestamp = frame.pts * frame.time_base
         if first is None:
-            first = frame.time
-        ms = round((frame.time-first)*1000)
-        require(ms >= last, "Non-monotonic timeline")
+            first = timestamp
+        ms = int((timestamp-first)*1000)
+        require(ms > last, "Need increasing timestamps at least one millisecond apart")
         last = ms
+        if pending is not None:
+            yield start, ms, k-1, pending
+            pending = None
         if ms < next_ms:
             continue
         next_ms = (ms*hz//1000+1)*1000/hz
@@ -145,7 +152,10 @@ def video(file, hz):
         crop = rgb[y:y+224, x:x+224]
         pixels = ((crop.astype(np.float32)/255-mean)/sd).transpose(2, 0, 1)[None]
         vector = net.run(None, {"pixel_values": pixels})[0][0]
-        yield ms, ms+max(1, round(1000/float(stream.average_rate or 30))), k, norm(vector)
+        start, pending = ms, norm(vector)
+    if pending is not None:
+        duration = float(frame.duration * frame.time_base) if frame.duration else 1/float(stream.average_rate or 30)
+        yield start, start+max(1, round(duration*1000)), k, pending
 
 
 def layout(sound):
@@ -160,26 +170,36 @@ def build(args, folder):
     dtype = layout(sound)
     count = 0
     with av.open(str(src), format=fmt, options={"protocol_whitelist":"file", "threads":"2"}) as file, tmp.open("xb") as out:
-        out.write(HEADER.pack(b"LSSAV001", sound, sha))
+        digest = hashlib.sha256(bytes([sound])+sha)
+        out.seek(HEADER.size)
         for start, end, k, values in (audio if sound else video)(file, args.hz):
             require(count < LIMIT and 0 <= start < end <= 86_400_000 and np.isfinite(values).all())
-            out.write(np.array((start, end, k, values), dtype=dtype).tobytes())
+            row = np.array((start, end, k, values), dtype=dtype).tobytes()
+            out.write(row)
+            digest.update(row)
             count += 1
+        out.seek(0)
+        out.write(HEADER.pack(b"LSSAV002", sound, sha, digest.digest()))
     require(count, "No samples in the selected stream")
     os.link(tmp, args.index)
     return dict(kind=args.kind, windows=count, sha256=sha.hex(), last_start_ms=start)
 
 
 def load(path):
-    with reader(path, 210_800_041, True) as f:
-        magic, sound, sha = HEADER.unpack(f.read(HEADER.size))
-        require(magic == b"LSSAV001" and sound in (0, 1))
+    with reader(path, 210_800_000+HEADER.size, True) as f:
+        magic, sound, sha, expected = HEADER.unpack(f.read(HEADER.size))
+        require(magic == b"LSSAV002" and sound in (0, 1))
         dtype = layout(sound)
         rows = np.frombuffer(f.read(LIMIT*dtype.itemsize+1), dtype)
+    digest = hashlib.sha256(bytes([sound])+sha)
+    digest.update(rows)
+    require(digest.digest() == expected)
     a, b = rows["start"], rows["end"]
     require(0 < len(rows) <= LIMIT and a[0] == 0 and np.all(a[1:] > a[:-1]))
     require(np.all(b > a) and b.max() <= 86_400_000 and np.all(rows["frame"] >= 0))
     require(np.isfinite(rows["values"]).all() and np.abs(rows["values"]).max() <= 1.001)
+    if sound:
+        require(rows["values"].min() >= 0 and rows["values"].max() <= 1)
     return sound, sha, rows
 
 
@@ -223,6 +243,7 @@ def find(args, sound, sha, rows):
     query = args.query.lower().strip()
     require(0 < len(query) <= 512 and 1 <= args.limit <= 50 and 0 <= args.gap <= 60000)
     values, cutoff, method = scores(rows["values"], query, sound)
+    require(np.isfinite(values).all())
     hits = []
     for i in np.argsort(-values, kind="stable"):
         if values[i] < cutoff:
@@ -252,15 +273,34 @@ def extract(args, folder, sound, sha, rows):
     require(args.out.suffix.lower() == suffix, "Use WAV for sound or MP4 for silent video")
     tmp = folder/("clip"+suffix)
     cut = f"trim=start={a/1000}:end={b/1000}"
+    # A search hit identifies one decoded frame, even for fractional or variable frame rates.
+    exact = rows[(rows["start"] == a) & (rows["end"] == b)]
+    if not sound and len(exact):
+        number = int(exact["frame"][0])
+        cut = f"trim=start_frame={number}:end_frame={number+1}"
     codec = (["-map","0:a:0","-af",f"asetpts=N/SR/TB,a{cut},asetpts=PTS-STARTPTS","-c:a","pcm_s16le"] if sound else
-             ["-map","0:v:0","-vf",f"setpts=PTS-STARTPTS,{cut},setpts=PTS-STARTPTS",
+             ["-map","0:v:0","-vf",f"setpts=PTS-STARTPTS,{cut},setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+              "-fps_mode","passthrough",
               "-c:v","libx264","-threads","2","-crf","17","-pix_fmt","yuv420p","-an"])
     subprocess.run(["ffmpeg","-v","error","-nostdin","-n","-threads","2","-protocol_whitelist","file",
                     "-f",fmt,"-i",str(src),"-map_metadata","-1","-map_chapters","-1",*codec,str(tmp)],
                    timeout=300, check=True, stderr=subprocess.DEVNULL)
     import av
     with av.open(str(tmp), options={"protocol_whitelist":"file"}) as file:
-        require(next(file.decode(), None) is not None, "No decodable samples")
+        frames = file.decode()
+        first = next(frames, None)
+        require(first is not None, "No decodable samples")
+        if sound:
+            samples = first.samples + sum(f.samples for f in frames)
+            require(abs(samples-(b-a)*first.sample_rate/1000) <= 1+first.sample_rate/1000)
+        elif len(exact):
+            require(next(frames, None) is None)
+        else:
+            last = first
+            for last in frames:
+                pass
+            duration = float(last.duration * last.time_base) if last.duration else 0
+            require(abs(last.time+duration-(b-a)/1000) <= max(duration, .001)+.002)
     with tmp.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     os.link(tmp, args.out)

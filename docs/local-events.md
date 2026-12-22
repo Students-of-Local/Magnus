@@ -23,3 +23,5 @@ Video uses the [CLIP conversion](https://huggingface.co/Xenova/clip-vit-base-pat
 Use trusted local media and private directories. A file up to 1 GiB is copied temporarily beside each new index or clip. The first stream of the selected type is used. Limits include 100,000 windows, two million decoded frames, 16 megapixels per frame and a 30-minute processing budget. Reuse indexes offline. Choose fresh output names. Validate the original before citing any result.
 
 Times use milliseconds from the first decoded audio sample or video frame. Frame numbers start at zero. The gap separates candidate starts in milliseconds. Export checks the source digest and accepts intervals of up to two minutes within the indexed range. It creates a PCM WAV or silent MP4, with a separate output digest.
+
+Video hits use the decoded frame number for exact-hit export. Millisecond boundaries round down. Export pads an odd width or height with one black column or row. Use a constant frame size and increasing timestamps. Index checksums detect corruption. Keep the source and index in trusted storage.
