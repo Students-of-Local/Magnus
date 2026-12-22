@@ -49,9 +49,9 @@ pub struct SearchOptions {
     pub private_mode: bool,
     /// Require Tor SOCKS5h routing (implies private_mode).
     pub use_tor: bool,
-    /// Optional domain allowlist (Exa-style `includeDomains`, merged with `site:` operators).
+    /// Optional domain allowlist merged with `site:` operators.
     pub include_domains: Vec<String>,
-    /// Optional domain blocklist (Exa-style `excludeDomains`, merged with `-site:` operators).
+    /// Optional domain blocklist merged with `-site:` operators.
     pub exclude_domains: Vec<String>,
     /// Optional filetype filter (merged with `filetype:` / `ext:` operators).
     pub filetype: Option<String>,
@@ -131,7 +131,11 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
             &key,
             key == "youtube" && youtube::registered(&custom_registry),
         ) {
-            out.push("builtin:youtube".into());
+            out.push(if key == youtube::FAST {
+                key
+            } else {
+                "builtin:youtube".into()
+            });
             continue;
         }
         // Append any user/agent-registered custom sources subscribed to this preset.
@@ -365,7 +369,7 @@ pub async fn meta_search(
     };
     let restricted_video =
         opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
-    if restricted_video && sources.iter().any(|s| s == "builtin:youtube") {
+    if restricted_video && sources.iter().any(|s| youtube::route(s, true)) {
         return Err(crate::error::LssError::InvalidArgument {
             field: "youtube".into(),
             message: "YouTube search requires direct public access.".into(),
@@ -439,21 +443,21 @@ pub async fn meta_search(
     }
     let scans = discovery && sources[0] == discovery::scans::SOURCE;
     if scans {
-        network.user_agent =
-            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
-                .into();
+        network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
     }
     if capture.is_some() || scans {
         network.max_redirects = 0;
         network.allow_private_urls = false;
     }
     let books = discovery && sources[0] == discovery::books::SOURCE;
-    if books {
+    let nist = discovery && sources[0] == discovery::phase::SOURCE;
+    if books || nist {
         network.max_redirects = 0;
         network.allow_private_urls = false;
-        network.user_agent =
-            "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)"
-                .into();
+        network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
+    }
+    if nist {
+        network.max_body_bytes = network.max_body_bytes.min(1_000_000);
     }
     let client = build_client_with_privacy(
         &network,
@@ -489,6 +493,7 @@ pub async fn meta_search(
         let c = client.clone();
         let mut cfg_clone = cfg.clone();
         if discovery { cfg_clone.network.clone_from(&network); }
+        let webbook = nist.then_some(&network);
         let tr = opts.time_range.clone();
         let pool_clone = proxy_pool.cloned();
         let proxy_clone = transport.proxy_url.clone();
@@ -518,7 +523,7 @@ pub async fn meta_search(
                     let mut net = cfg_clone.network.clone();
                     net.allow_private_urls = false;
                     net.max_redirects = 0;
-                    net.user_agent = "LocalStudioSearch/1.0 (https://github.com/Students-of-Local/local-studio-search)".into();
+                    net.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
                     let client = build_client_with_privacy(&net, proxy_clone.as_deref(), priv_flag)?;
                     return primary.search(async |url| {
                         crate::http::fetch_bounded_with_transport(&client, &url, &net, None, via_tor_flag, priv_flag).await
@@ -583,7 +588,7 @@ pub async fn meta_search(
                         }).await
                     }
                     _ if discovery => discovery::search(&src_name,&q,per_source,async |url|{
-                        crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
+                        crate::http::fetch_bounded_with_transport(&c,&url,webbook.unwrap_or(&cfg_clone.network),None,via_tor_flag,priv_flag).await
                     }).await,
                     _ if pair.is_some() => {
                         let route = pair.expect("validated language pair");
@@ -737,7 +742,7 @@ pub async fn meta_search(
                                 .collect()
                         })
                     }
-                    "builtin:youtube"=>youtube::search(&q,&cfg_clone.media.ytdlp_bin,priv_flag||via_tor_flag||proxy_clone.is_some()).await,
+                    "builtin:youtube" | youtube::FAST => youtube::search(&q, &cfg_clone.media.ytdlp_bin, priv_flag || via_tor_flag || proxy_clone.is_some(), src_name == youtube::FAST, per_source).await,
                     "media" | "video" => {
                         media::search_media(&q, per_source.min(8), &cfg_clone.media)
                             .await
@@ -841,7 +846,7 @@ pub async fn meta_search(
                     )
                 }
                 Err(e) => {
-                    let caller_error = (src_name.starts_with("local:") || src_name == "builtin:youtube")
+                    let caller_error = (src_name.starts_with("local:") || youtube::route(&src_name, true))
                         && matches!(e, crate::error::LssError::InvalidArgument { .. });
                     let skip_penalty = reading_archive || src_name.starts_with("law:") || caller_error
                         || matches!(&e, crate::error::LssError::Upstream { provider, .. } if provider == "reddit_archive");
@@ -909,8 +914,8 @@ pub async fn meta_search(
 
     fused.truncate(opts.limit.max(1));
 
-    // Optional Exa-style live BM25 passage highlights on top results (fetched concurrently).
-    if opts.with_highlights && !fused.is_empty() {
+    // Optional live BM25 passage highlights on top results (fetched concurrently).
+    if opts.with_highlights && !nist && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {
             use_proxy: opts.use_proxy,
@@ -1087,7 +1092,11 @@ fn add_source_hits(
             if existing.source.split('+').any(|name| name == hit.source) {
                 continue;
             }
-            if jurisdiction(&hit.source) {
+            if jurisdiction(&hit.source) || (is_video_hit(&hit) && !jurisdiction(&existing.source))
+            {
+                if !jurisdiction(&hit.source) && existing.snippet.len() > hit.snippet.len() {
+                    hit.snippet = std::mem::take(&mut existing.snippet);
+                }
                 hit.score = existing.score + rrf_delta;
                 hit.source = format!("{}+{}", hit.source, existing.source);
                 *existing = hit;
@@ -1103,38 +1112,37 @@ fn add_source_hits(
     }
 }
 
+fn is_video_hit(hit: &SearchHit) -> bool {
+    hit.meta.contains_key("video_id") && hit.source.split('+').any(|s| s == "youtube")
+}
+
 fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool) -> Vec<SearchHit> {
     let mut domain_counts: HashMap<String, usize> = HashMap::new();
 
     let query_lower = query.trim().to_lowercase();
-    let query_tokens: Vec<String> = query_lower
+    let query_tokens: Vec<_> = query_lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2 && !is_stopword(t))
-        .map(String::from)
         .collect();
-
+    let mut video_query = None;
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
 
-    // Apply fast lexical relevance multiplier so exact query matches always outrank tangential hits.
-    if !query_tokens.is_empty() {
-        for hit in &mut merged {
-            let lex = if hit.source == "youtube"
-                && let Some((topic, _)) = query_lower.split_once('|')
-            {
-                let tokens = topic
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| s.len() >= 2 && !is_stopword(s))
-                    .map(String::from)
-                    .collect::<Vec<_>>();
-                if tokens.is_empty() {
-                    0.
-                } else {
-                    lexical_relevance_boost(topic.trim(), &tokens, hit)
-                }
-            } else {
-                lexical_relevance_boost(&query_lower, &query_tokens, hit)
-            };
-            hit.score *= 0.45 + (1.35 * lex);
+    for hit in &mut merged {
+        let (phrase, tokens) = if is_video_hit(hit) {
+            // Filters affect eligibility only. Score the distinct terms used
+            // to admit videos, even when the user repeats a word.
+            let (topic, terms) = video_query.get_or_insert_with(|| {
+                let topic = query_lower.split('|').next().unwrap_or_default().trim();
+                let mut terms: Vec<_> = youtube::topical(topic).into_iter().collect();
+                terms.sort_unstable();
+                (topic, terms)
+            });
+            (*topic, terms.as_slice())
+        } else {
+            (query_lower.as_str(), query_tokens.as_slice())
+        };
+        if !tokens.is_empty() {
+            hit.score *= 0.45 + 1.35 * lexical_relevance_boost(phrase, tokens, hit);
         }
     }
 
@@ -1171,8 +1179,11 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
 
 // Match words rather than substrings ("rust" in "trust"). Allow scripts
 // without whitespace to match a term embedded in a longer run.
+fn unsegmented(c: char) -> bool {
+    matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛')
+}
+
 fn contains_term(text: &str, term: &str) -> bool {
-    let unsegmented = |c| matches!(c, 'ぁ'..='ヿ' | '一'..='鿿' | 'ก'..='๛');
     let left = term.starts_with(unsegmented);
     let right = term.ends_with(unsegmented);
     text.match_indices(term).any(|(i, _)| {
@@ -1182,24 +1193,28 @@ fn contains_term(text: &str, term: &str) -> bool {
 }
 
 /// Fast pure-Rust lexical relevance score in [0.0, 1.25]: weighted title/URL/snippet token coverage + exact phrase bonus.
-fn lexical_relevance_boost(query_lower: &str, tokens: &[String], hit: &SearchHit) -> f64 {
+fn lexical_relevance_boost(query_lower: &str, tokens: &[&str], hit: &SearchHit) -> f64 {
     let mut title_low = hit.title.to_lowercase();
-    if hit.source == "youtube"
-        && let Some(name) = &hit.author
-    {
+    let video = is_video_hit(hit);
+    if video && let Some(name) = &hit.author {
         title_low.push(' ');
         title_low.push_str(&name.to_lowercase());
     }
-    let url_low = hit.url.to_lowercase();
+    // The watch URL contains a fixed ?v= parameter and an opaque ID.
+    let url_low = if video {
+        String::new()
+    } else {
+        hit.url.to_lowercase()
+    };
     let snip_low = hit.snippet.to_lowercase();
 
     let mut matched = 0.0f64;
     for tok in tokens {
-        if contains_term(&title_low, tok.as_str()) {
+        if contains_term(&title_low, tok) {
             matched += 1.0;
-        } else if contains_term(&url_low, tok.as_str()) {
+        } else if contains_term(&url_low, tok) {
             matched += 0.85;
-        } else if contains_term(&snip_low, tok.as_str()) {
+        } else if contains_term(&snip_low, tok) {
             matched += 0.60;
         }
     }
@@ -1749,6 +1764,16 @@ mod tests {
     }
 
     #[test]
+    fn video_terms_do_not_override_a_custom_source_named_youtube() {
+        let mut hit = mk_hit("Rust", "https://example.org/production", "youtube", "web");
+        hit.author = Some("custom".into());
+        let score = |h| fuse_rrf_for_query("rust in production", vec![vec![h]], false)[0].score;
+        let custom = score(hit.clone());
+        hit.source = "web".into();
+        assert_eq!(custom, score(hit));
+    }
+
+    #[test]
     fn creator_terms_count_when_ranking_youtube() {
         let mut original = mk_hit(
             "surface grinding setup",
@@ -1756,6 +1781,9 @@ mod tests {
             "youtube",
             "media",
         );
+        original
+            .meta
+            .insert("video_id".into(), "original123".into());
         original.author = Some("Ivy Machines".into());
         let recap = mk_hit(
             "Ivy surface grinding",
@@ -1779,12 +1807,14 @@ mod tests {
             "youtube",
             "media",
         );
-        let other = mk_hit(
+        let mut other = mk_hit(
             "60 min workout",
             "https://www.youtube.com/watch?v=abcdefghijk",
             "youtube",
             "media",
         );
+        other.meta.insert("video_id".into(), "abcdefghijk".into());
+        lesson.meta.insert("video_id".into(), "Abcdefghijk".into());
         lesson.author = Some("Tutor".into());
         let hits = fuse_rrf_for_query("rust | min=60", vec![vec![other, lesson]], false);
         assert_eq!(hits.len(), 2);

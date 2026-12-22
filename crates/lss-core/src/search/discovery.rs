@@ -2,6 +2,7 @@
 pub(super) mod audio;
 pub(super) mod books;
 mod hub;
+pub(super) mod phase;
 pub(super) mod pinpoint;
 mod records;
 pub(super) mod scans;
@@ -24,6 +25,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || source.starts_with(phase::SOURCE)
             || source.starts_with(scans::SOURCE)
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
@@ -39,6 +41,11 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if source.starts_with(phase::SOURCE)
+        && (source != phase::SOURCE || phase::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument { field:"query".into(), message:"Use a public name alone or CAS number, triple/boil/fusion/critical and optional comment words, e.g. 7782-39-0 triple equilibrium.".into() });
+    }
     if source.starts_with(scans::SOURCE)
         && (source != scans::SOURCE || scans::request(query).is_none())
     {
@@ -125,6 +132,17 @@ pub(super) async fn search(
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
+    if source == phase::SOURCE {
+        let url = phase::request(query).ok_or_else(invalid)?;
+        let body = {
+            let _slot = phase::reserve().await;
+            fetch(url.clone()).await.map_err(|_| invalid())?
+        };
+        if !phase::accepts(&body, &url) {
+            return Err(invalid());
+        }
+        return phase::parse(query, &body.bytes, limit).ok_or_else(invalid);
+    }
     let url = if audio::selected(source) {
         audio::request(source, query).ok_or_else(invalid)?
     } else if source == scans::SOURCE {

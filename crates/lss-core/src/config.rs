@@ -130,7 +130,7 @@ pub struct BrowserConfig {
     /// Optional lsc CLI path for rendered pages
     #[serde(default)]
     pub local_studio_browser_bin: Option<String>,
-    /// Optional headless Chromium/Chrome/Brave binary path (auto-detected if unset & auto_detect_local=true)
+    /// Optional headless Chromium-based browser path (auto-detected if unset & auto_detect_local=true)
     #[serde(default)]
     pub chrome_bin: Option<String>,
     /// Optional generic HTTP HTML renderer URL (e.g. Lightpanda / Splash accepting `?url=...`)
@@ -485,7 +485,7 @@ fn default_arctic_shift_base() -> String {
 }
 fn default_reddit_user_agent() -> String {
     format!(
-        "local-studio-search/{} (https://github.com/Students-of-Local/local-studio-search)",
+        "Magnus/{} (https://github.com/Students-of-Local/magnus)",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -750,7 +750,7 @@ impl Config {
     }
 
     pub fn sample_toml() -> &'static str {
-        r#"# Local Studio Search configuration (~/.config/local-studio-search/config.toml)
+        r#"# Magnus configuration (~/.config/local-studio-search/config.toml)
 # Works out of the box with zero keys. Uncomment any section to unlock extra backends.
 
 [network]
@@ -762,8 +762,11 @@ allow_private_urls = false
 default_limit = 10
 # Self-hosted or trusted SearXNG instances (JSON API enabled)
 searxng_urls = []
-# Optional Brave Search API key (or set LSS_BRAVE_API_KEY)
-# brave_api_key = ""
+# Each configured service below also receives queries for the web and all presets.
+# Prefer the corresponding environment variable to storing a key in this file.
+# brave_api_key = ""  # LSS_BRAVE_API_KEY
+# exa_api_key = ""    # LSS_EXA_API_KEY
+# tavily_api_key = "" # LSS_TAVILY_API_KEY
 
 [liquid]
 # Local llama-server running LiquidAI/d1-Omni-2B-GGUF:Q8_0
