@@ -12,7 +12,10 @@ const text = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/^\s*[^-\s]/);
 const math = z.enum(["diff", "factor", "integrate", "series"]);
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
-  operation: z.enum(["events", "book", "csv", "stl", "python", ...math.options]),
+  operation: z.enum(["events", "book", "csv", "stl", "python", ...math.options], {
+    // MCP reports schema errors before the local handler can redact them.
+    errorMap: () => ({ message: "Unknown local operation" }),
+  }),
   query: text.optional().describe("Scene or sound, picture ID, column name or expression. Omit for STL and Python."),
 };
 export type LocalRequest = z.infer<typeof request>;
