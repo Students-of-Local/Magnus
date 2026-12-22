@@ -2,6 +2,7 @@ mod doctor;
 mod extra_cmds;
 mod files;
 mod local;
+mod private_search;
 mod server;
 
 mod onair;
@@ -64,6 +65,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Read one query from a pipe. Use only the configured loopback SOCKS5h listener.
+    PrivateSearch(private_search::Args),
     /// Offline tools in isolated Python 3.11+. See docs/local.md for optional packages.
     #[command(after_help = "Examples:
   lss local book --db books.db find detail.jpg
@@ -991,6 +994,12 @@ fn main() {
                 Err(e) if e.use_stderr() && is_command("local", std::env::args_os().skip(1)) => {
                     return local::error();
                 }
+                Err(e)
+                    if e.use_stderr()
+                        && is_command("private-search", std::env::args_os().skip(1)) =>
+                {
+                    return finish(Err(private_search::invalid()), true);
+                }
                 Err(e) => e.exit(),
             };
             if let Commands::Local { tool, args } = &cli.command {
@@ -1008,6 +1017,9 @@ fn main() {
                 .thread_stack_size(STACK_BYTES)
                 .build()
                 .expect("failed to initialize Tokio runtime");
+            if let Commands::PrivateSearch(args) = cli.command {
+                return finish(rt.block_on(private_search::run(args)), true);
+            }
             finish(rt.block_on(Box::pin(run(cli))), json_mode)
         })
         .expect("failed to spawn lss main thread")
@@ -1086,7 +1098,9 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Files { .. } | Commands::Local { .. } => unreachable!(),
+        Commands::Files { .. } | Commands::Local { .. } | Commands::PrivateSearch(_) => {
+            unreachable!()
+        }
         Commands::Search {
             query,
             sources,
