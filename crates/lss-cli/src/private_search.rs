@@ -75,7 +75,7 @@ fn client(port: NonZeroU16) -> Result<Client> {
         .map_err(|_| unavailable())
 }
 
-async fn web_hits(mut response: reqwest::Response, limit: usize) -> Result<Vec<SearchHit>> {
+async fn web_report(mut response: reqwest::Response, limit: usize) -> Result<Value> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(unavailable());
     }
@@ -87,20 +87,28 @@ async fn web_hits(mut response: reqwest::Response, limit: usize) -> Result<Vec<S
         body.extend_from_slice(&chunk);
     }
     let html = std::str::from_utf8(&body).map_err(|_| unavailable())?;
-    let hits = web::parse_ddg_html(html, limit);
-    // Without a recognized result, a block page can look like an empty search.
-    if hits.is_empty() {
-        return Err(unavailable());
-    }
-    Ok(hits)
+    // Allow a bounded number of unusable cards before the requested results.
+    report(Source::Web, web::parse_ddg_html(html, limit + 16), limit)
 }
 
-fn report(provider: &str, hits: Vec<SearchHit>) -> Result<Value> {
-    let hits: Vec<_> = hits.into_iter().filter_map(|h| {
-        if h.url.len() > 2048 { return None; }
-        let url = validate_url_syntax(&h.url, false).ok()?;
-        Some(json!({"title":h.title, "url":strip_tracking_params(&url).as_str(), "snippet":h.snippet}))
-    }).collect();
+fn report(source: Source, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
+    let hits: Vec<_> = hits
+        .into_iter()
+        .filter_map(|h| {
+            if h.url.len() > 2048 {
+                return None;
+            }
+            let url = validate_url_syntax(&h.url, false).ok()?;
+            Some(json!({"title":h.title, "url":strip_tracking_params(&url).as_str(), "snippet":h.snippet}))
+        })
+        .take(limit)
+        .collect();
+    let provider = match source {
+        // A block page or discarded links can look like an empty search.
+        Source::Web if hits.is_empty() => return Err(unavailable()),
+        Source::Web => "duckduckgo",
+        Source::Arxiv => "arxiv",
+    };
     let result = json!({"route":"loopback_socks5h","provider":provider,"hits":hits,
         "untrusted_source":true,"safety_notice":UNTRUSTED_DATA_NOTICE});
     if result.to_string().len() > 60 * 1024 {
@@ -120,13 +128,14 @@ async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
                 .send()
                 .await
                 .map_err(|_| unavailable())?;
-            report("duckduckgo", web_hits(response, limit).await?)
+            web_report(response, limit).await
         }
         Source::Arxiv => report(
-            "arxiv",
+            Source::Arxiv,
             archives::search_arxiv(&client, terms, limit)
                 .await
                 .map_err(|_| unavailable())?,
+            limit,
         ),
     }
 }
@@ -165,20 +174,37 @@ mod tests {
     async fn reject_oversize_and_unrecognized_pages() {
         let response = |body: String| axum::http::Response::new(body).into();
         let html = r#"<div class="result"><a class="result__a" href="https://example.org/?utm_source=test">Evidence</a></div>"#;
-        let hits = web_hits(response(html.into()), 1).await.unwrap();
-        let out = report("duckduckgo", hits).unwrap();
+        let out = web_report(response(html.into()), 1).await.unwrap();
         assert_eq!(out["hits"][0]["title"], "Evidence");
         assert!(!out.to_string().contains("utm_source"));
         assert!(
-            web_hits(response("<style>.no-results{}</style>".into()), 1)
+            web_report(response("<style>.no-results{}</style>".into()), 1)
                 .await
                 .is_err()
         );
         assert!(
-            web_hits(response(format!("{html}{}", "x".repeat(2_000_000))), 1)
+            web_report(response(format!("{html}{}", "x".repeat(2_000_000))), 1)
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn unusable_web_results_do_not_look_like_a_successful_search() {
+        let response = |body: String| axum::http::Response::new(body).into();
+        let card = |path: &str| {
+            format!(
+                r#"<div class="result"><a class="result__a" href="https://example.org/{path}">Evidence</a></div>"#
+            )
+        };
+        let rejected = card(&"x".repeat(2049));
+        let error = web_report(response(rejected.clone()), 1).await.unwrap_err();
+        assert_eq!(error.to_string(), unavailable().to_string());
+        let mixed = rejected + &card("first") + &card("second");
+        let out = web_report(response(mixed), 1).await.unwrap();
+        assert_eq!(out["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(out["hits"][0]["url"], "https://example.org/first");
+        assert_eq!(report(Source::Arxiv, vec![], 1).unwrap()["hits"], json!([]));
     }
 
     #[tokio::test]
