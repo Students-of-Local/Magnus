@@ -30,10 +30,10 @@ def run(path, start, end, reject=None, *, env=None, embedded=False):
     return result
 
 
-def encode(path, *args, raw=None):
+def encode(path, *args, raw=None, codec="mpeg4"):
     env = os.environ.copy()
     env.pop("FFREPORT", None)
-    sp.run(["ffmpeg", "-v", "error", "-nostdin", *args, "-threads", "1", "-c:v", "mpeg4", path],
+    sp.run(["ffmpeg", "-v", "error", "-nostdin", *args, "-threads", "1", "-c:v", codec, path],
            input=raw, env=env, timeout=20, check=True)
 
 
@@ -68,11 +68,25 @@ def check_limits():
                 assert "time limit" in str(error) and proc.returncode
 
 
+def changing_resolution(folder):
+    first, second, clip = (folder / s for s in ("a.m4v", "b.m4v", "resize.mp4"))
+    encode(first, "-f", "lavfi", "-i", "color=s=384x144:r=25:d=5", "-f", "m4v")
+    frames = np.zeros((250, 192, 384), dtype=np.uint8)
+    for k, image in enumerate(frames):
+        x = 20 + 3 * (k % 125)
+        image[30:35, x:x+5] = 255
+    encode(second, "-f", "rawvideo", "-pix_fmt", "gray", "-s", "384x192", "-r", "25",
+           "-i", "pipe:0", "-f", "m4v", raw=frames.tobytes())
+    encode(clip, "-f", "m4v", "-r", "25", "-i", "pipe:0", codec="copy", raw=first.read_bytes() + second.read_bytes())
+    track, = run(clip, 8000, 9000)["tracks"]
+    assert [(p["frame"], p["ms"]) for p in track["path"]] == [(k, 40*k) for k in range(200, 225)]
+
+
 def check(folder):
     check_limits()
-    clip, many, still = (folder / s for s in ("clip.mp4", "many.mp4", "still.mp4"))
+    changing_resolution(folder)
+    clip, still = folder / "clip.mp4", folder / "still.mp4"
     fragments(clip, 1)
-    fragments(many, 12)
     fragments(still, 0)
     assert run(still, 0, 180000)["tracks"] == []
     stamps = [40 * (k + 3 * (k >= 20)) for k in range(100)]
@@ -88,12 +102,15 @@ def check(folder):
             assert 0 < (r-x)*.384 <= 7 and 0 < (b-y)*.192 <= 7
             assert math.dist(((x+r)*.192, (y+b)*.096), (15 + 3*p["frame"], 7)) < 2
     report = folder / "report.log"
-    data = run(many, 0, 5000, env=dict(os.environ, FFREPORT=f"file={report}"))
-    assert not report.exists() and data["truncated"]
-    assert data["total_tracks"] == 12 and len(data["tracks"]) == 10
-    for track in data["tracks"]:
-        assert len(track["path"]) == 64 and track["frames"] == 96
-        assert track["path"][0]["frame"] == 2 and track["path"][-1]["frame"] == 97
+    for count, length, truncated in [(10, 64, False), (11, 64, True), (1, 65, True)]:
+        many = folder / f"tracks{count}.mp4"
+        fragments(many, count)
+        data = run(many, 0, stamps[length + 2], env=dict(os.environ, FFREPORT=f"file={report}"))
+        assert not report.exists() and data["truncated"] is truncated
+        assert data["total_tracks"] == count and len(data["tracks"]) == min(count, 10)
+        for track in data["tracks"]:
+            assert len(track["path"]) == 64 and track["frames"] == length
+            assert track["path"][0]["frame"] == 2 and track["path"][-1]["frame"] == length + 1
     for start, end in [(-1, 10), (2, 2), (4, 1), (0, 180001)]:
         run(clip, start, end, "interval")
     run(clip, 0, 159, "five frames")
@@ -115,7 +132,13 @@ def check(folder):
         encode(big, "-f", "lavfi", "-i", f"color=s=4096x{height}:r=25", "-frames:v", "5")
         run(big, 0, 200, "dimensions" if height > 2160 else None)
     long = folder / "long.mp4"
-    encode(long, "-f", "lavfi", "-i", "color=s=32x32:r=125", "-frames:v", "22001")
+    frames = np.zeros((22002, 32, 48), dtype=np.uint8)
+    for k, image in enumerate(frames[-13:]):
+        image[8:13, 3*k+2:3*k+7] = 255
+    encode(long, "-f", "rawvideo", "-pix_fmt", "gray", "-s", "48x32", "-r", "125",
+           "-i", "pipe:0", raw=frames.tobytes())
+    track, = run(long, 175928, 176000)["tracks"]
+    assert [p["frame"] for p in track["path"]] == list(range(21991, 22000))
     assert run(long, 0, 176000)["decoded"] == 22000
     run(long, 0, 176001, "Frame limit")
 

@@ -1,9 +1,8 @@
 # Find small moving features in a local MP4
 
-Use a continuous shot and inspect the returned regions in the original frames.
-Camera movement and compression can produce tracks. A track alone cannot
-identify an object, establish intent or confirm contact. Slow, brief or
-low-contrast motion can go undetected.
+Inspect tracks in the original frames. Camera movement and compression can
+produce false tracks. A track cannot establish identity, intent or contact.
+The detector can miss slow, brief or low-contrast motion.
 
 The optional script needs Python 3.11+, `numpy`, `opencv-python-headless` and
 `ffmpeg` on PATH with `-stats_mux_pre` support. From the repository root, run
@@ -17,8 +16,8 @@ The arguments are a trusted, stable local file and integer start and end
 milliseconds. The start is inclusive and the end exclusive. Frame zero is
 the first decoded frame of the first video stream excluding cover art.
 Times use its presentation clock, relative to that frame, rounded to the
-nearest microsecond. The decoder reads from the beginning to retain source
-frame numbers even at variable frame rates.
+nearest microsecond. Decoding from the beginning preserves source frame
+numbers and times across changes in frame rate or resolution.
 
 The script prints one JSON object. `sha256` covers the entire source.
 `decoded` counts frames inside the interval. Each track gives its first
@@ -29,9 +28,10 @@ The ten longest tracks retain up to 64 evenly sampled observations each,
 including both ends. `truncated` flags omitted tracks or path samples.
 Output fits in 64 KiB. Errors return JSON and exit status 2.
 
-Choose 5 or more frames within the first 22,000 frames and at most 180 seconds.
+Select at least five frames from frames 0 through 21,999 in an interval of
+up to 180 seconds. Frames 22,000 and 22,001 can supply context only.
 The script rejects links, files over 2 GiB and frames over 8,847,360 pixels.
-Decoding and tracking share a 90 second limit and a 120,000 observation limit.
+Decoding and tracking stop at 90 seconds or 120,000 observations.
 At up to 800 pixels on the long edge, the detector compares each frame to
 two frames earlier and later, allowing 200 ms of context at either boundary.
 It skips cluttered frames, considers up to 80 regions per frame and requires

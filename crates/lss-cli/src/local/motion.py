@@ -37,14 +37,16 @@ def source(path):
 def decode(path, start, end, timeout=TIMEOUT):
     # Decode the prefix to preserve absolute frame numbers, even with uneven PTS.
     # Include neighboring frames for the temporal difference at each boundary.
-    filters = (f"setpts=PTS-STARTPTS,settb=1/1000000,trim=end_frame={FRAME_LIMIT + 1},"
+    filters = (f"setpts=PTS-STARTPTS,settb=1/1000000,trim=end_frame={FRAME_LIMIT + 2},"
                f"trim=start_pts={max(0, start - 200) * 1000}:end_pts={(end + 200) * 1000},"
                "scale='min(iw,800)':'min(ih,800)':force_original_aspect_ratio=decrease:flags=area,"
                "format=gray")
     args = ["ffmpeg", "-v", "quiet", "-nostats", "-nostdin", "-xerror", "-max_alloc", "67108864",
             "-filter_threads", "1", "-threads", "2", "-max_pixels", str(PIXELS),
             "-protocol_whitelist", "file", "-format_whitelist", "mov", "-f", "mov",
-            "-enable_drefs", "0", "-use_absolute_path", "0", "-noautorotate", "-i", str(path),
+            # Rebuilding the filters on a size change resets STARTPTS and the frame limit.
+            "-reinit_filter", "0", "-enable_drefs", "0", "-use_absolute_path", "0",
+            "-noautorotate", "-i", str(path),
             "-map", "0:V:0", "-vf", filters, "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
             "-threads", "1", "-c:v", "pgm", "-f", "image2pipe", "-stats_mux_pre", "pipe:2",
             "-stats_mux_pre_fmt", "{ni} {pts}", "pipe:1"]
