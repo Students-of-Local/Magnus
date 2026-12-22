@@ -861,6 +861,7 @@ if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8
 else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
 else if (q === "noisy") { process.stderr.write("a".repeat(65537)); console.log("{}"); }
+else if (q === "both") { process.stderr.write("a".repeat(65536)); process.stdout.write('{"ok":true}'.padEnd(65536)); }
 else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }));
 else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
     const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
@@ -891,6 +892,7 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     }
     for (const query of ["over", "noisy", "large", "err"])
       await assert.rejects(sdk.localFind({ ...input, query }), /Local search failed/);
+    assert.deepEqual((await sdk.localFind({ ...input, query: "both" })).result, { ok: true });
     const fast = new LssClient({ binaryPath, env, timeoutMs: 1500 });
     const slow = [1, 2].map(() => assert.rejects(fast.localFind({ ...input, query: "delay" }), /failed/));
     await assert.rejects(sdk.localFind(input), /busy/);
@@ -903,8 +905,11 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
       env: { ...process.env, ...env, LSS_BIN: binaryPath, LSS_SERVER_URL: serverUrl } }));
     const call = args => mcp.callTool({ name: "local_find", arguments: args });
+    const tool = (await mcp.listTools()).tools.find(t => t.name === "local_find");
+    assert.deepEqual(tool.inputSchema.properties.operation.enum,
+      ["events", "book", "csv", "stl", "python", "diff", "factor", "integrate", "series"]);
     const count = calls().length;
-    for (const change of [{ resource: "other" }, { operation: "csv" }]) {
+    for (const change of [{ resource: "other" }, { operation: "csv" }, { operation: "PRIVATE_UNKNOWN" }]) {
       const failure = await call({ ...input, ...change });
       assert.equal(failure.isError, true);
       assert.doesNotMatch(JSON.stringify(failure), /PRIVATE/);
