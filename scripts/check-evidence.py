@@ -1,5 +1,6 @@
 """Offline CLI regression tests. All content and IDs are synthetic."""
 
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -43,11 +44,17 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             timeout=10,
         )
         if not ok:
+            self.assertEqual(result.stdout, b"")
             self.assertEqual(result.returncode, 1)
             self.assertTrue(result.stderr.startswith(b"Check the LSS response"))
             self.assertNotIn(b"secretvalue", result.stderr)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, result.stderr)
+        if args[0] == "search-many":
+            self.assertTrue(result.stdout.endswith(b"\n"))
+            lines = result.stdout.splitlines(keepends=True)
+            self.assertTrue(all(len(line) <= 16384 for line in lines))
+            return list(map(json.loads, lines))
         self.assertLessEqual(len(result.stdout), 16384)
         return json.loads(result.stdout)
 
@@ -198,7 +205,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.load("notes", b"old record")
         for bad in [b"", b"x\n", b"x,Y\nz", b"a,A\n1,2", b"x,\ny,z", b'x\n"open', b"\xff", b"x\n\0"]:
             self.load("csv", bad, ok=False)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("""CREATE TRIGGER fail_insert BEFORE INSERT ON evidence_content
                           WHEN NEW.c3='fail' BEGIN SELECT RAISE(ABORT, 'secretvalue'); END""")
         self.load("notes", b"inserted\nfail", ok=False)
@@ -338,7 +345,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertTrue(overflow["more"])
         self.assertEqual(overflow["linked"], [])
         self.assertEqual(overflow["record"], root)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("UPDATE evidence SET body=? WHERE locator='@I@'", ("x" * 16384,))
         self.cli("show", "tree", "@I@", "--follow", ok=False)
 
@@ -349,7 +356,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         tree = "0 HEAD\n" + "".join(f"0 @I{i}@ INDI\n1 NAME Test\n" for i in range(5000))
         tree += "".join(f"0 @{key}@ NOTE value{n}\n" for n, key in enumerate(ids)) + "0 TRLR"
         self.load("gedcom", tree.encode())
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             for n, key in enumerate(ids):
                 self.assertIn(f"value{n}", lookup(db, "tree", f"@{key}@"))
             db.set_progress_handler(lambda: 1, 5000)
@@ -359,7 +366,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         import runpy
         from unittest.mock import patch
         self.load("gedcom", b"0 HEAD\n0 @I@ INDI\n1 SOUR @S@\n0 @S@ SOUR\n1 TITL Old\n0 TRLR")
-        with sqlite3.connect(self.db) as writer:
+        with closing(sqlite3.connect(self.db)) as writer, writer:
             writer.execute("PRAGMA journal_mode=WAL")
             show = runpy.run_path(str(tool))["show"]
             original = show.__globals__["record_by_id"]
@@ -373,6 +380,98 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
                 result = show(self.db, "tree", "@I@", True)
             self.assertIn("Old", result["linked"][0]["record"])
             self.assertNotIn("Old", show(self.db, "tree", "@S@")["record"])
+
+    def test_many_matches_singles_and_applies_limits_after_ranking(self):
+        self.load("notes", b"Lyon register\nLyon parish\nLyon parish\nLyon parish\nLyon Lyon Lyon\n")
+        self.load("csv", b"City\nLyon\n", "other")
+        queries = ["Lyon", "missing", "Lyon parish", "Lyon"]
+        flags = ["--local", "--phrase", "--source", "notes", "--batch", "tree", "--limit", "2"]
+        rows = self.cli("search-many", *flags, doc=queries)
+        self.assertEqual(rows, [self.cli("search", *flags, q) for q in queries])
+        self.assertEqual(rows[0]["hits"][0]["locator"], "line 5")
+        self.assertTrue(rows[0]["more"])
+        self.assertFalse(rows[1]["more"])
+        self.assertTrue(rows[2]["more"])
+        ties = self.cli("search-many", "--local", "--limit", "3", doc=["Lyon parish"])[0]
+        self.assertEqual([h["locator"] for h in ties["hits"]], ["line 2", "line 3", "line 4"])
+        self.assertFalse(ties["more"])
+        self.assertEqual(len(self.cli("search-many", "--local", doc=["Lyon"] * 32)), 32)
+        self.cli("search-many", doc=queries, ok=False)
+
+    def test_many_skips_repeated_public_citations_before_limiting(self):
+        for i in range(6):
+            self.cli("add", f"same{i}", doc=clip)
+        for i in range(2):
+            self.cli("add", f"other{i}", doc=dict(clip, url=f"https://www.youtube.com/watch?v=zbc0123_-Y{i}"))
+        result, = self.cli("search-many", "--limit", "2", "--source", "youtube", doc=["piano"])
+        self.assertEqual(result, self.cli("search", "--limit", "2", "piano"))
+        self.assertEqual(len({h["url"] for h in result["hits"]}), 2)
+        self.assertTrue(result["more"])
+        self.cli("search-many", "--local", doc=["piano"], ok=False)
+
+    def test_many_rejects_bad_input_without_emitting_earlier_hits(self):
+        self.load("notes", b"record secretvalue")
+        for bad in [
+            b"", b'["record", "\xff"]', b'["record"]' + b" " * 65536,
+            "record", [], ["record"] * 33, ["record", None], ["record", True],
+            ["record", ""], ["record", "x" * 481], ["record", "word " * 25],
+            ["record", "\ud800secretvalue"],
+        ]:
+            self.cli("search-many", "--local", doc=bad, ok=False)
+        error = self.cli("search-many", "--local", doc=["record", "?!"], ok=False)
+        self.assertIn(b"query 2", error)
+        self.cli("search-many", "secretvalue", "--local", doc=["record"], ok=False)
+        self.cli("search-many", "--local", "--limit", "21", doc=["record"], ok=False)
+
+    def test_many_reads_one_snapshot_with_a_bounded_local_sort(self):
+        import io
+        import runpy
+        from unittest.mock import patch
+
+        self.load("notes", b"melrose\n" * 500)
+        main = runpy.run_path(str(tool))["main"]
+        lookup = main.__globals__["lookup"]
+        with closing(sqlite3.connect(self.db)) as writer, writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            statements = []
+            def swap(db, args, text):
+                db.set_trace_callback(statements.append)
+                row = lookup(db, args, text)
+                if text == '"first"':
+                    writer.execute("DELETE FROM evidence")
+                    writer.commit()
+                return row
+
+            def exercise(function):
+                with patch.dict(main.__globals__, lookup=function), \
+                     patch.object(sys, "argv", [str(tool), "--db", str(self.db), "search-many", "--local"]), \
+                     patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'["first","melrose"]'))), \
+                     patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as output:
+                    try:
+                        main()
+                    except SystemExit as error:
+                        self.assertEqual(output.buffer.getvalue(), b"")
+                        self.assertTrue(str(error).startswith("Check the LSS response"))
+                        raise
+                    return list(map(json.loads, output.buffer.getvalue().splitlines()))
+
+            for failure in [sqlite3.OperationalError("secretvalue"), "x" * 16384]:
+                def fail_second(db, args, text):
+                    if text == '"first"':
+                        return lookup(db, args, text)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                with self.assertRaises(SystemExit):
+                    exercise(fail_second)
+            first, second = exercise(swap)
+            self.assertEqual(first["hits"], [])
+            self.assertEqual(len(second["hits"]), 4)
+            self.assertTrue(second["more"])
+            selects = [q for q in statements if "ORDER BY bm25" in q]
+            self.assertEqual(len(selects), 2)
+            self.assertTrue(all("LIMIT 5" in q for q in selects))
+        self.assertFalse(self.cli("search", "--local", "melrose")["hits"])
 
     def test_ranking(self):
         self.cli(
