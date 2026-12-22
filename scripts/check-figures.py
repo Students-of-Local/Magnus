@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,9 @@ def png(im):
 def epub(path, rows):
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as book:
         book.writestr("mimetype", "application/epub+zip")
+        book.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+        items = "".join(f'<item media-type="image/{("jpeg" if n.endswith(".jpg") else Path(n).suffix[1:]) or "png"}" href="{n}"/>' for n, _ in rows)
+        book.writestr("book.opf", f"<package><manifest>{items}</manifest></package>")
         for name, data in rows:
             book.writestr(name, data)
 
@@ -79,22 +83,32 @@ def check(root):
     link = root/"alias"
     link.symlink_to(pdf)
     run("add", "scans", link, fail=True)
+    (root/"alias-dir").symlink_to(root)
+    run("add", "scans", "alias-dir/plates.pdf", fail=True)
+    run("find", "alias-dir/query.png", fail=True)
+    run("find", "query.png", db="alias-dir/book.db", fail=True)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         for tail in [("bad.png", b"broken"), ("new.png", png(d)), ("big.jpg", bytes(17<<20)),
-                     ("../a.png", png(c)), ("fake.jpg", b"P5\n2 2\n255\n1234")]:
+                     ("bad.gif", b"GIF89a"), ("../a.png", png(c)), ("fake.jpg", b"P5\n2 2\n255\n1234")]:
             epub(book, [("new.png", png(plate(43))), tail])
             run("add", "pictures", book, fail=True)
             assert find(c)[0]["sha256"] == original and not find(plate(43))
-    epub(book, [("new.png", png(plate(43)))])
+    epub(book, [("new", png(plate(43)))])
     assert run("add", "pictures", book)["indexed"] == 1
-    assert not find(c) and find(plate(43))[0]["member"] == "new.png"
+    assert not find(c) and find(plate(43))[0]["member"] == "new"
     assert find(b)[0]["page"] == 2
     invalid = root/"other"
     invalid.write_bytes(b"other data")
     invalid.chmod(0o600)
     run("add", "scans", pdf, db=invalid, fail=True)
     assert invalid.read_bytes() == b"other data"
+    with sqlite3.connect(root/"book.db") as db:
+        db.execute("CREATE TRIGGER stray AFTER DELETE ON images BEGIN DELETE FROM images; END")
+        before = db.execute("SELECT book,sha,locator FROM images").fetchall()
+    run("add", "scans", pdf, fail=True)
+    assert db.execute("SELECT book,sha,locator FROM images").fetchall() == before
+    db.close()
     (root/"book.db").chmod(0o644)
     run("find", "query.png", fail=True)
     print("Full image, two resized crops, overlap, distractors, rollback and permissions passed.")

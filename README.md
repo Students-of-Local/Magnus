@@ -419,10 +419,10 @@ More `inliers` means more features agreed on the location. Verify the crop in th
 The best 20 candidates get a geometry check. Repeated motifs may give false hits. Tiny details,
 simple line art and heavily changed pictures can return no hits. This requires a visual example.
 
-Keep the index private in a directory others cannot write. Use trusted local files and an up-to-date
+Keep the index in your own directory that others cannot write. Use paths without symlinks. Use trusted local files and an up-to-date
 decoder. Reuse an ID to replace a book atomically. Check `featureless` for skipped images.
-Limits per book are 96 MiB and 800 pages or images. EPUB scans JPEG, PNG and WebP members
-in stored or deflated archives with up to 4,096 entries and 256 MiB total image data.
+Limits per book are 96 MiB and 800 pages or images. EPUB uses one UTF-8 package manifest listing only JPEG, PNG and WebP images.
+Use stored or deflated archives with up to 4,096 entries and 256 MiB total image data.
 Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages render at
 1,400 pixels on the long side. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
