@@ -843,43 +843,81 @@ test("local lookups require approved IDs and keep files off the daemon", { skip:
   const binaryPath = path.join(dir, "client");
   const allowed = path.join(dir, "PRIVATE");
   const hidden = path.join(dir, "other");
+  const sheet = path.join(dir, "columns.csv");
+  const log = path.join(dir, "calls");
+  const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
   const serverUrl = "http://127.0.0.1:1";
   const mcp = new Client({ name: "offline-test", version: "1" });
   try {
     for (const file of [allowed, hidden]) writeFileSync(file, "data");
+    writeFileSync(sheet, "temperature, temperature,temperature \n10,30,50\n20,40,60\n");
+    writeFileSync(log, "");
     writeFileSync(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(4) })+"\\n");
 const [json, mode, tool, op, file, q] = process.argv.slice(2);
-if (json !== "--json" || mode !== "local" || tool !== "events" || op !== "find" ||
-    file !== ${JSON.stringify(allowed)} || process.env.LSS_SERVER_TOKEN) process.exit(2);
-if (q === "delay") setTimeout(() => {}, 30000);
+if (json !== "--json" || mode !== "local" || process.env.LSS_SERVER_TOKEN) process.exit(2);
+if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8").split("\\n")[0].split(",").indexOf(q)}));
+else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
 else if (q === "noisy") { process.stderr.write("a".repeat(65537)); console.log("{}"); }
 else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }));
 else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
-    const env = { LSS_LOCAL_LIBRARY: JSON.stringify({ clips: { kind: "events", path: allowed } }),
+    const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
+      clips: { kind: "events", path: allowed }, data: { kind: "csv", path: sheet },
+      pages: { kind: "book", path: allowed }, image: { kind: "picture", path: sheet },
+      part: { kind: "stl", path: allowed }, code: { kind: "python", path: allowed }, calc: { kind: "math" },
+    }),
       LSS_SERVER_TOKEN: "fixture" };
     const sdk = new LssClient({ binaryPath, serverUrl, env });
     const input = { operation: "events", resource: "clips", query: "a cough" };
     const disabled = new LssClient({ binaryPath, env: { LSS_LOCAL_LIBRARY: "" } });
     await assert.rejects(disabled.localFind(input));
-    for (const change of [{ query: "--help" }, { query: "x".repeat(513) }, { resource: hidden },
+    for (const change of [{ query: "--help" }, { query: " --help" }, { query: " " }, { query: "x".repeat(513) }, { resource: hidden },
       { resource: "other" }, { operation: "csv" }, { operation: "extract" }, { path: hidden },
-      { query: "over" }, { query: "noisy" }, { query: "large" }, { query: "err" }]) {
+      { resource: "pages", operation: "book", query: "other" }]) {
       await assert.rejects(sdk.localFind({ ...input, ...change }),
         e => e.message.startsWith("Local search failed") && !e.message.includes(dir));
     }
-    const fast = new LssClient({ binaryPath, env, timeoutMs: 350 });
+    assert.deepEqual(calls(), []);
+    for (const [resource, operation, query, args] of [
+      ["pages", "book", "image", ["book", "--db", allowed, "find", sheet]],
+      ["part", "stl", undefined, ["inspect", "stl", allowed]],
+      ["code", "python", undefined, ["inspect", "python", allowed]],
+      ["calc", "diff", "x**2", ["math", "diff", "x**2"]],
+    ]) {
+      await sdk.localFind({ resource, operation, query });
+      assert.deepEqual(calls().at(-1).args, args);
+    }
+    for (const query of ["over", "noisy", "large", "err"])
+      await assert.rejects(sdk.localFind({ ...input, query }), /Local search failed/);
+    const fast = new LssClient({ binaryPath, env, timeoutMs: 1500 });
     const slow = [1, 2].map(() => assert.rejects(fast.localFind({ ...input, query: "delay" }), /failed/));
     await assert.rejects(sdk.localFind(input), /busy/);
     await Promise.all(slow);
+    const delayed = calls().filter(({ args }) => args.at(-1) === "delay");
+    assert.equal(delayed.length, 2);
+    for (const { pid } of delayed) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     assert.deepEqual((await sdk.localFind(input)).result, { ok: true });
+    assert.deepEqual(calls().at(-1).args, ["events", "find", allowed, "a cough"]);
     await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
       env: { ...process.env, ...env, LSS_BIN: binaryPath, LSS_SERVER_URL: serverUrl } }));
     const call = args => mcp.callTool({ name: "local_find", arguments: args });
-    for (const change of [{ resource: "other" }, { query: "err" }, { operation: "csv" }]) {
+    const count = calls().length;
+    for (const change of [{ resource: "other" }, { operation: "csv" }]) {
       const failure = await call({ ...input, ...change });
       assert.equal(failure.isError, true);
       assert.doesNotMatch(JSON.stringify(failure), /PRIVATE/);
+    }
+    assert.equal(calls().length, count);
+    const failure = await call({ ...input, query: "err" });
+    assert.equal(failure.isError, true);
+    assert.doesNotMatch(JSON.stringify(failure), /PRIVATE/);
+    for (const [column, query] of ["temperature", " temperature", "temperature "].entries()) {
+      const args = { resource: "data", operation: "csv", query };
+      assert.equal((await sdk.localFind(args)).result.column, column);
+      assert.match((await call(args)).content[0].text, new RegExp('"column": ' + column));
+      assert.deepEqual(calls().at(-1).args, ["inspect", "csv", sheet, query]);
     }
     const response = await call(input);
     assert.match(response.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);

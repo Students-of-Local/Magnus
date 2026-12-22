@@ -7,7 +7,8 @@ import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 
 const cap = 65536;
 const id = z.string().regex(/^[A-Za-z0-9_]{1,48}$/);
-const text = z.string().trim().min(1).max(512).regex(/^[^-\x00-\x1f][^\x00-\x1f]*$/);
+// CSV headers and picture IDs are exact keys. Validate without rewriting them.
+const text = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/^\s*[^-\s]/);
 const math = z.enum(["diff", "factor", "integrate", "series"]);
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
@@ -39,14 +40,14 @@ function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
   };
   switch (operation) {
     case "book": return ["book", "--db", file(resource, "book"), "find", file(id.parse(query), "picture")];
-    case "events": return ["events", "find", file(resource, operation), text.parse(query)];
+    case "events": return ["events", "find", file(resource, operation), text.parse(query).trim()];
     case "csv": return ["inspect", operation, file(resource, operation), text.parse(query)];
     case "python": case "stl":
       if (query !== undefined) throw Error();
       return ["inspect", operation, file(resource, operation)];
     default:
       if (!Object.hasOwn(records, resource) || records[resource]?.kind !== "math") throw Error();
-      return ["math", operation, text.parse(query)];
+      return ["math", operation, text.parse(query).trim()];
   }
 }
 

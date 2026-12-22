@@ -49,7 +49,7 @@ export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx
 | --- | --- | --- |
 | events | events | Short scene, sound or unusual |
 | book | book | ID of a configured picture |
-| csv | csv | Column |
+| csv | csv | Exact column name, including spaces at either end |
 | stl or python | Same as kind | Omit |
 | math | diff, integrate, series or factor | Expression in x |
 
