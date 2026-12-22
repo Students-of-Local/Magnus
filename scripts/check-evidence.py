@@ -412,6 +412,55 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertTrue(result["more"])
         self.cli("search-many", "--local", doc=["piano"], ok=False)
 
+    def test_only_visible_public_hits_need_excerpts(self):
+        import runpy
+        from types import SimpleNamespace
+
+        cue = clip["cues"][0]
+        # The second cue has the same URL, including the rounded start second.
+        self.cli("add", "sample", doc=dict(clip, cues=[cue] * 200 + [
+            dict(cue, start_ms=2800), dict(cue, start_ms=3900, end_ms=4100)]))
+        self.cli("add", "post", doc=thread)
+        args = SimpleNamespace(local=False, source="youtube", batch=None, limit=2)
+        lookup = runpy.run_path(str(tool))["lookup"]
+        marks = []
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("BEGIN")
+            # Count highlight delimiters without relying on a time threshold.
+            db.create_function("char", 1, lambda n: marks.append(n) or chr(n))
+            result = lookup(db, args, '"piano hammer"')
+        self.assertEqual([h["locator"] for h in result["hits"]], ["2345-3250 ms", "2800-3250 ms"])
+        self.assertTrue(result["more"])
+        self.assertEqual(marks.count(1), 2)
+        self.assertEqual(marks.count(2), 2)
+        query = ["--source", "youtube", "--phrase", "--limit", "2"]
+        self.assertEqual(result, self.cli("search", *query, "piano hammer"))
+        self.assertEqual([result], self.cli("search-many", *query, doc=["piano hammer"]))
+        full = self.cli("search", "piano hammer", "--source", "youtube", "--limit", "3")
+        self.assertEqual(len(full["hits"]), 3)
+        self.assertFalse(full["more"])
+
+    def test_saved_search_exact_byte_limit(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.cli("add", "saved", doc={"hits": [
+            dict(url=f"https://example.org/{i}", title="Piano", snippet="Été") for i in range(4)]})
+        module = runpy.run_path(str(tool))
+        lookup, encode = module["lookup"], module["encode"]
+        args = SimpleNamespace(local=False, source="web", batch=None, limit=4)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("BEGIN")
+            def read():
+                return lookup(db, args, '"Piano"')
+            full = read()
+            size = len(encode(full))
+            with patch.dict(lookup.__globals__, MAX_OUTPUT=size):
+                self.assertEqual(read(), full)
+            with patch.dict(lookup.__globals__, MAX_OUTPUT=size - 1):
+                self.assertEqual(read(), dict(full, hits=full["hits"][:-1], more=True))
+
     def test_many_rejects_bad_input_without_emitting_earlier_hits(self):
         self.load("notes", b"record secretvalue")
         for bad in [
