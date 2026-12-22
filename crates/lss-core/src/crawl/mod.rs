@@ -92,7 +92,7 @@ fn browser_profile_headers() -> HeaderMap {
     h
 }
 
-/// Firecrawl-class multi-tier scraper:
+/// Fetch one page with optional rendering and archive recovery.
 /// Tier 1: Direct ultralightweight Rust HTTP with realistic headers + optional rotating proxy.
 /// Tier 2: Optional Browserless CDP / Local Studio Use escalation for JS-only SPAs.
 /// Tier 3: Optional Wayback Machine latest-snapshot recovery for previously unreachable or blocked pages.
@@ -519,7 +519,7 @@ pub async fn scrape_batch(
     pages.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Bounded BFS site crawler modeled after Firecrawl `/crawl`.
+/// Crawl a site breadth first within the requested limits.
 pub async fn crawl_site(
     start_url: &str,
     cfg: &Config,
@@ -617,7 +617,7 @@ pub async fn crawl_site(
     })
 }
 
-/// Fast Firecrawl-style site URL mapper probing `/sitemap.xml`, `/robots.txt` Sitemaps,
+/// Discover URLs from `/sitemap.xml`, sitemaps listed in `/robots.txt`,
 /// `/llms.txt` (AI agent index), and root page links concurrently.
 pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<MapResponse> {
     let started = Instant::now();

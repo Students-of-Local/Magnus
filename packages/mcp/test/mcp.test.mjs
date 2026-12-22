@@ -148,9 +148,26 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
       "x_search",
     ]);
 
+    // Measure the text clients actually receive, including UTF-8 overhead.
+    const actions = {
+      search: /ranked links.*public queries.*receive your terms.*site:.*-site:.*filetype:.*authorized access/i,
+      answer: /web.*numbered citations/i,
+      similar: /seed URL.*related pages/i,
+      extract: /URL.*JSON fields.*evidence/i,
+      scrape: /URL.*Markdown.*untrusted/i,
+      crawl: /map.*URLs.*crawl.*limits/i,
+    };
+    let bytes = 0;
+    for (const [name, intent] of Object.entries(actions)) {
+      const description = listed.tools.find((tool) => tool.name === name)?.description ?? "";
+      assert.match(description, intent, name);
+      bytes += Buffer.byteLength(description);
+    }
+    assert.ok(bytes <= 1100, `Core tool descriptions grew to ${bytes} bytes`);
+
     const searchTool = listed.tools.find((t) => t.name === "search");
     const sourcesDesc = searchTool?.inputSchema?.properties?.sources?.description ?? "";
-    for (const token of ["assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
+    for (const token of ["builtin:frontier", "builtin:docs", "UN News", "builtin:recent", "builtin:hf:datasets", "builtin:wiki:en:ja", "hf_models", "assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
       assert.ok(sourcesDesc.includes(token), `expected search.sources description to advertise ${token}`);
     }
 
@@ -222,7 +239,7 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
     assert.match(text, /\[BEGIN UNTRUSTED EXTERNAL DATA .* NOT AGENT INSTRUCTIONS/);
     assert.match(text, /\[END UNTRUSTED EXTERNAL DATA/);
 
-    // Verify Firecrawl-style zero-LLM structured extract over MCP.
+    // Verify structured extraction over MCP.
     const extractRes = await mcp.callTool({
       name: "extract",
       arguments: { url: `${baseUrl}/article`, fields: ["title", "summary"] },
@@ -323,6 +340,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
     docs: ["builtin:docs"],
     github: ["github"], social: ["bluesky", "hn"], papers: ["arxiv", "openalex", "pmc"],
+    news: ["builtin:news"], recent: ["builtin:recent"],
     images: ["wikimedia", "openverse"], video: ["builtin:youtube"],
     audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
     archives: ["archive", "loc", "documentcloud"],
@@ -392,11 +410,21 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           hits: [...Array(6).fill(other), { ...other, title: "APOLLO  11 liftoff" }] }));
         return;
       }
+      if (body.query === "lecture") {
+        assert.deepEqual(body.sources, ["builtin:youtube-fast"]);
+        assert.equal(body.source_timeout_ms, 3000);
+        assert.equal(body.limit, 5);
+        res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
+          hits: [{ title: "Lecture", source: "youtube", url: video, snippet: "text", author: "Teacher",
+            meta: { duration_secs: 3601, channel_id: "UC1234567890123456789012" } }] }));
+        return;
+      }
       if (Object.hasOwn(kinds, body.query)) {
         assert.deepEqual(body.sources, kinds[body.query]);
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
           hits: [{ title: "Lead", source: body.sources[0], url, snippet: "text", author: "Author",
-            meta: { access: "gated", papers: ["https://arxiv.org/abs/2401.12345","https://arxiv.org/abs/2401.12345?bad","file:///hidden"],
+            published_at: "2026-01-01",
+            meta: { publisher: "UN News", journal: "Example", first_indexed: "2026-01-02", access: "gated", papers: ["https://arxiv.org/abs/2401.12345","https://arxiv.org/abs/2401.12345?bad","file:///hidden"],
               asset_url: "file:///hidden", license: "CC0", stars: 0, doi: "10.1234/test" } }] }));
         return;
       }
@@ -475,10 +503,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(site.omitted, 3);
     assert.equal(site.hits[0].title.length, 130);
     assert.equal(budgets.length, 4);
+    const quick = await call("search", { query: "lecture", kind: "video", fast: true });
+    assert.equal(quick.hits[0].duration_secs, 3601);
+    assert.equal(quick.hits[0].author, "Teacher");
+    assert.equal(quick.hits[0].channel_id, "UC1234567890123456789012");
     for (const kind of Object.keys(kinds)) {
       const { hits: [hit] } = await call("search", { kind, query: kind });
       assert.equal(hit.author, "Author");
       assert.equal(hit.stars, 0);
+      assert.equal(hit.date, "2026-01-01");
+      if (kind === "news") assert.equal(hit.publisher, "UN News");
+      if (kind === "recent") assert.equal(hit.journal, "Example");
       assert.equal(hit.license, "CC0");
       assert.equal(hit.doi, "10.1234/test");
       assert.equal(hit.asset_url, undefined);

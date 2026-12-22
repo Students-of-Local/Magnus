@@ -25,7 +25,7 @@ pub struct CitedPassage {
     pub injection_warnings: Vec<String>,
 }
 
-/// Grounded, citation-backed answer pack modeled after Exa `/answer` — 100% local, zero paid LLM API.
+/// Ranked passages and their sources.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnswerBrief {
     pub safety_notice: String,
@@ -126,11 +126,11 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
     urls
 }
 
-/// Exa `/answer` equivalent running 100% locally in Rust:
+/// Build a brief from web search results.
 /// 1. Parallel multi-engine search with operator & domain filtering.
 /// 2. Parallel scrape/auto-ingest of top unique sources.
 /// 3. Corpus-wide Okapi BM25 passage extraction + SIMD prompt-injection screening.
-/// 4. Grounded inline `[1]..[N]` evidence synthesis with zero hallucination.
+/// 4. Number the cited passages and link each to its source.
 pub async fn answer_query(
     query: &str,
     cfg: &Config,
@@ -329,7 +329,7 @@ impl Default for SimilarOptions {
     }
 }
 
-/// Exa `/findSimilar` equivalent running 100% locally:
+/// Find pages related to a seed URL.
 /// Scrapes the seed URL, builds a distinctive high-signal concept query from title + body terms,
 /// excludes the seed's own domain (by default), and ranks similar pages across multi-engine search.
 pub async fn find_similar(
@@ -422,7 +422,7 @@ pub async fn find_similar(
     })
 }
 
-/// Extract top BM25 query-focused highlight passages from arbitrary Markdown/text (Exa `highlights` equivalent).
+/// Rank passages from Markdown or plain text using BM25.
 pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usize) -> Vec<String> {
     let passages = split_evidence_passages(markdown);
     if passages.is_empty() {
