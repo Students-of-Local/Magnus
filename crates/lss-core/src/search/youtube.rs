@@ -34,10 +34,17 @@ pub(crate) fn selected(raw: &[String]) -> bool {
     })
 }
 
-fn topical(s: &str) -> HashSet<&str> {
+// A Thai tone mark belongs to its word. Splitting ข่าว at ่ would
+// let the single consonant ข admit an unrelated video about ขนม.
+fn separator(c: char) -> bool {
+    !c.is_alphanumeric()
+        && !matches!(c, '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}' | '\u{3099}'..='\u{309a}')
+}
+
+pub(super) fn topical(s: &str) -> HashSet<&str> {
     let words = s
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
+        .split(separator)
+        .filter(|s| s.chars().any(char::is_alphanumeric))
         .collect::<HashSet<_>>();
     let content = words
         .iter()
@@ -143,6 +150,15 @@ impl<'a> Request<'a> {
         let mut valid = false;
         let topic = self.topic.to_lowercase();
         let words = topical(&topic);
+        // Keep the single pass for delimited words. Only terms with a
+        // script-specific open boundary can also match inside a longer run.
+        let embedded: Vec<_> = words
+            .iter()
+            .copied()
+            .filter(|word| {
+                word.starts_with(super::unsegmented) || word.ends_with(super::unsegmented)
+            })
+            .collect();
         for row in rows {
             if row["ie_key"] != "Youtube" {
                 continue;
@@ -166,9 +182,10 @@ impl<'a> Request<'a> {
             let snippet = sanitize_external_text(row["description"].as_str().unwrap_or(""), 8000);
             if !words.is_empty() {
                 let description = format!("{title} {snippet}").to_lowercase();
-                if !description
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|w| words.contains(w))
+                if !description.split(separator).any(|w| words.contains(w))
+                    && !embedded
+                        .iter()
+                        .any(|word| super::contains_term(&description, word))
                 {
                     continue;
                 }
@@ -519,6 +536,108 @@ mod tests {
             body["entries"].as_array_mut().unwrap().push(row);
             assert!(req.playlist(body.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn video_terms_keep_unsegmented_matches_and_latin_boundaries() {
+        for (query, title, expected) in [
+            ("量子力学", "第六章量子力学基础", true),
+            ("図書館", "国立図書館の使い方", true),
+            ("หนังสือ", "วิธีค้นหาหนังสือเก่า", true),
+            ("ข่าว", "สำนักข่าวไทย", true),
+            ("ข่าว", "ขนม", false),
+            ("Rust入門", "Rust入門講座", true),
+            ("Rust入門", "Trust入門講座", false),
+            ("入門Rust", "講座入門Rusty", false),
+            ("入門Rust", "講座入門Rust", true),
+            ("rust", "Trust the process", false),
+            ("how to", "How to bake bread", true),
+        ] {
+            let body = serde_json::json!({"entries":[{
+                "ie_key":"Youtube", "id":"abcdefghijk", "title":title, "channel":query
+            }]});
+            let hits = Request::parse(query)
+                .unwrap()
+                .playlist(body.to_string().as_bytes())
+                .unwrap();
+            assert_eq!(!hits.is_empty(), expected, "{query} / {title}");
+        }
+    }
+
+    #[test]
+    fn video_terms_ignore_filler_repetition_and_filter_syntax() {
+        let rows = serde_json::json!({"entries":[
+            {"ie_key":"Youtube","id":"item0000001","title":"Fourier transforms and delta functions","channel":"MIT OpenCourseWare","duration":300},
+            {"ie_key":"Youtube","id":"item0000002","title":"Dirac in conversation","channel":"MIT OpenCourseWare","duration":300},
+            {"ie_key":"Youtube","id":"item0000003","title":"Delta | min=60","channel":"Smith","duration":300}
+        ]});
+        for q in [
+            "Dirac delta function in momentum space MIT",
+            "Dirac Dirac delta MIT | min=60",
+        ] {
+            let hits = Request::parse(q)
+                .unwrap()
+                .playlist(rows.to_string().as_bytes())
+                .unwrap();
+            let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
+            assert_eq!(ranked[0].meta["video_id"], "item0000001", "{q}");
+        }
+    }
+
+    #[test]
+    fn video_terms_reward_the_named_creator_only_on_topic() {
+        let rows = serde_json::json!({"entries":[
+            {"ie_key":"Youtube","id":"item0000001","title":"Gardening tips","duration":200,"channel":"MIT"},
+            {"ie_key":"Youtube","id":"item0000002","title":"Delta functions","duration":200,"channel":"Smith"},
+            {"ie_key":"Youtube","id":"item0000003","title":"Delta functions","duration":200,"channel":"MIT"}
+        ]});
+        let q = "MIT MIT delta momentum | min=0";
+        let hits = Request::parse(q)
+            .unwrap()
+            .playlist(rows.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        let mut web = hits.clone();
+        for hit in &mut web {
+            hit.source = "web".into();
+            hit.author = None;
+            hit.meta.clear();
+            hit.snippet = "momentum".into();
+        }
+        let mut merged = None;
+        for lists in [
+            vec![hits.clone()],
+            vec![hits.clone(), web.clone()],
+            vec![web, hits],
+        ] {
+            let ranked = super::super::fuse_rrf_for_query(q, lists, false);
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(ranked[0].author.as_deref(), Some("MIT"));
+            if ranked[0].source.contains('+') {
+                assert_eq!(ranked[0].snippet, "momentum");
+                let scores: Vec<_> = ranked.iter().map(|h| (h.url.clone(), h.score)).collect();
+                assert_eq!(*merged.get_or_insert_with(|| scores.clone()), scores);
+            }
+        }
+    }
+
+    #[test]
+    fn video_terms_exclude_watch_url_parameters() {
+        let rows: Vec<_> = (0..6)
+            .map(|i| {
+                serde_json::json!({
+                    "ie_key":"Youtube", "id":format!("sample{i:05}"),
+                    "title": if i==5 {"Programming in V"} else {"Programming basics"}
+                })
+            })
+            .collect();
+        let q = "V programming";
+        let hits = Request::parse(q)
+            .unwrap()
+            .playlist(serde_json::json!({"entries":rows}).to_string().as_bytes())
+            .unwrap();
+        let ranked = super::super::fuse_rrf_for_query(q, vec![hits], false);
+        assert_eq!(ranked[0].title, "Programming in V");
     }
 
     #[test]
