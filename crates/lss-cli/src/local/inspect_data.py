@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import signal
 import stat
 import sys
 import threading
@@ -83,10 +84,13 @@ def mesh(data, point):
         raise ValueError
     m = trimesh.Trimesh(vertices, np.arange(len(vertices)).reshape(-1, 3), process=False)
     m.merge_vertices()
-    edges, counts = np.unique(m.edges_sorted, axis=0, return_counts=True)
+    edges, edge_ids, counts = np.unique(m.edges_sorted, axis=0, return_inverse=True, return_counts=True)
     bad = np.flatnonzero(counts != 2)
     issues = [dict(edge=m.vertices[edges[i]].tolist(), adjacent_faces=int(counts[i])) for i in bad[:20]]
-    labels = trimesh.graph.connected_component_labels(m.face_adjacency, len(m.faces))
+    # Connect faces through their edges, even when three or more share one edge.
+    n = len(m.faces)
+    links = np.column_stack((m.edges_face, n + edge_ids.ravel()))
+    labels = trimesh.graph.connected_component_labels(links, n + len(edges))[:n]
     sizes = np.bincount(labels)
     parts = []
     for i in np.argsort(-sizes, kind="stable")[:20]:
@@ -109,6 +113,7 @@ def mesh(data, point):
 def lint(data):
     try:
         tree = ast.parse(data.decode("utf-8-sig"))
+        compile(tree, "<source>", "exec", dont_inherit=True)  # Check statement context without running it.
     except SyntaxError as exc:
         return dict(issue_count=1, issues=[dict(line=exc.lineno, reason="syntax", column=exc.offset)])
     findings = []
@@ -162,7 +167,11 @@ def timeout():
 
 
 if __name__ == "__main__":
-    timer = threading.Timer(15, timeout)
+    # The OS can stop a native operation even if the timer thread cannot run.
+    if hasattr(signal, "SIGALRM"):
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(15)
+    timer = threading.Timer(15 - 0.1, timeout)
     timer.daemon = True
     timer.start()
     try:

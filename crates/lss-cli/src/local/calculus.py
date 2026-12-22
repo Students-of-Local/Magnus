@@ -3,6 +3,7 @@ import ast
 import json
 import operator
 import os
+import signal
 import sys
 import threading
 import warnings
@@ -76,7 +77,11 @@ def timeout():
 
 
 if __name__ == "__main__":
-    timer = threading.Timer(10, timeout)
+    # The OS can stop a native operation even if the timer thread cannot run.
+    if hasattr(signal, "SIGALRM"):
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(10)
+    timer = threading.Timer(10 - 0.1, timeout)
     timer.daemon = True
     timer.start()
     try:
