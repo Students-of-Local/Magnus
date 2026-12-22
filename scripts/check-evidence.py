@@ -525,6 +525,93 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertTrue(all("LIMIT 5" in q for q in selects))
         self.assertFalse(self.cli("search", "--local", "melrose")["hits"])
 
+    def test_index_order_pages_do_not_skip_matches(self):
+        self.load("notes", "Éva Oak\nother\nOak Eva\nÉva Oak\nEva Oak\n".encode())
+        self.load("csv", b"name,street\nEva,Oak\n", "register")
+        self.load("gedcom", b"0 HEAD\n0 @I1@ INDI\n1 NAME Eva Oak\n0 TRLR", "family")
+        flags = ["--local", "--order", "index", "--limit", "2"]
+        query = "Eva Oak"
+        first = self.cli("search", query, *flags)
+        self.assertEqual((first["order"], first["next_after"], first["more"]), ("index", 3, True))
+        mid = self.cli("search", query, *flags, "--after", str(first["next_after"]))
+        last = self.cli("search", query, *flags, "--after", str(mid["next_after"]))
+        self.assertFalse(last["more"])
+        self.assertNotIn("next_after", last)
+        self.assertEqual([(h["batch"], h["locator"]) for h in first["hits"] + mid["hits"] + last["hits"]],
+                         [("tree", f"line {i}") for i in (1, 3, 4, 5)] + [("register", "line 2"), ("family", "@I1@")])
+        rows = self.cli("search-many", *flags, doc=[query, "missing", query])
+        self.assertEqual(rows, [first, self.cli("search", query, *flags, "--after", str(2**63 - 1)), first])
+        csv = self.cli("search", query, *flags, "--batch", "register", "--source", "csv")
+        self.assertEqual(csv["hits"], last["hits"][:1])
+        self.assertFalse(csv["more"])
+        phrase = self.cli("search", query, *flags, "--phrase", "--after", "1")
+        self.assertEqual([h["locator"] for h in phrase["hits"]], ["line 4", "line 5"])
+        self.assertEqual(phrase["hits"][0]["excerpt"], "[Éva Oak]")
+        near = self.cli("search", query, *flags, "--near", "0", "--after", "1")
+        self.assertEqual([h["locator"] for h in near["hits"]], ["line 3", "line 4"])
+        self.assertIn("[Oak]", near["hits"][0]["excerpt"])
+        ranked = self.cli("search", query, "--local")
+        self.assertEqual(self.cli("search", query, "--local", "--order", "ranked"), ranked)
+        self.assertNotIn("order", ranked)
+
+    def test_index_order_recovers_at_byte_cap(self):
+        text = "needle " + "雪" * 4092
+        self.load("notes", ((text + "\n") * 24).encode(), "x" * 48)
+        request = dict(query="needle", order="index", limit=20)
+        locators = []
+        while True:
+            page = self.cli("search-stream", doc=json.dumps(request).encode() + b"\n")
+            self.assertGreater(len(page["hits"]), 0)
+            self.assertLess(len(page["hits"]), 20)
+            locators.extend(h["locator"] for h in page["hits"])
+            self.assertLessEqual(len(locators), 24)
+            if not page["more"]:
+                self.assertNotIn("next_after", page)
+                break
+            self.assertEqual(page["next_after"], len(locators))
+            request["after"] = page["next_after"]
+        self.assertEqual(locators, [f"line {n}" for n in range(1, 25)])
+
+    def test_index_order_rejects_bad_cursors_and_public_reads(self):
+        self.cli("add", "a", doc=clip)
+        self.cli("search", "piano", "--order", "index", ok=False)
+        self.cli("search-many", "--order", "index", doc=["piano"], ok=False)
+        self.db = self.db.with_name("private.db")
+        self.load("notes", b"piano\npiano")
+        self.cli("search-many", "--local", "--order", "index", "--after", "1", doc=["piano"], ok=False)
+        self.cli("search", "piano", "--local", "--after", "1", ok=False)
+        for value in ("0", "-1", str(2**63), "secretvalue"):
+            self.cli("search", "piano", "--local", "--order", "index", "--after", value, ok=False)
+        bad = [dict(order=o) for o in ["secretvalue", None, []]] + [dict(after=1)]
+        bad.extend(dict(order="index", after=v) for v in [None, 0, -1, 2**63, "1", 1.5, True])
+        inputs = [*bad, dict(order="index", after=1)]
+        data = "".join(json.dumps(dict(query="piano", **options))+"\n" for options in inputs).encode()
+        p = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                           input=data, capture_output=True, timeout=5, check=True)
+        self.assertEqual(p.stderr, b"")
+        replies = list(map(json.loads, p.stdout.splitlines()))
+        self.assertEqual(replies[:-1], [{"error":"invalid_request"}] * len(bad))
+        self.assertEqual(replies[-1]["hits"][0]["locator"], "line 2")
+
+    def test_index_order_seek_skips_earlier_hits(self):
+        import runpy
+        from types import SimpleNamespace
+        self.load("notes", b"ledger\n" * 10000)
+        lookup = runpy.run_path(str(tool))["lookup"]
+        args = SimpleNamespace(local=True, batch=None, source=None, limit=4, after=0)
+        with closing(sqlite3.connect(self.db)) as db:
+            ticks = []
+            db.set_progress_handler(lambda: ticks.append(1), 100)
+            for after in (0, 4000, 9900):
+                ticks.clear()
+                args.after = after
+                page = lookup(db, args, '"ledger"')
+                self.assertEqual(page["next_after"], after + 4)
+                self.assertLess(len(ticks), 50)
+            ticks.clear()
+            db.execute("SELECT rowid FROM evidence WHERE evidence MATCH 'ledger' ORDER BY rowid LIMIT 5 OFFSET 9900").fetchall()
+            self.assertGreater(len(ticks), 100)
+
     def test_near_respects_gap_order_field_and_filters(self):
         self.load("notes", "Éva Oak\nOak Éva\nOak near Éva\nÉva one two Oak".encode(), "village")
 

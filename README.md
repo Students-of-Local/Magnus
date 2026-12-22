@@ -598,6 +598,35 @@ Choose `"phrase": true` for consecutive words in order or `"near": 3` for SQLite
 
 When queries are known up front, `search-many` reuses identical expressions within its one snapshot and returns a line for every input, including repeats. The stream keeps no result cache between requests.
 
+### Page through common matches
+
+For a quick sample or a complete pass over local matches, set `"order":"index"`. This returns records in SQLite rowid order. It can stop as soon as it has a page. The default `"order":"ranked"` looks for the most relevant records across the whole index. Use it when the best match matters more than the first match. Narrow source or batch filters can still require a long scan.
+
+This example reads up to three pages. Keep the query, filters and database unchanged while paging. Each request opens a new snapshot. If you import or replace records, restart from the first page to avoid gaps or repeats.
+
+```python
+import json
+import subprocess
+import sys
+
+request = {"query": "record", "order": "index", "limit": 10}
+with subprocess.Popen(
+    [sys.executable, "-I", "scripts/lss-evidence", "--db", "records.db", "search-stream"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as search:
+    for _ in range(3):
+        print(json.dumps(request), file=search.stdin, flush=True)
+        page = json.loads(search.stdout.readline())
+        if "error" in page:
+            raise RuntimeError(page["error"])
+        print([(hit["batch"], hit["locator"]) for hit in page["hits"]])
+        if not page["more"]:
+            break
+        request["after"] = page["next_after"]
+```
+
+Always check `more`, even on a short page. The byte limit can cut a page short. Copy `next_after` exactly as an integer in the range 1 through 9223372036854775807. It marks the last returned record. The CLI accepts `search --local --order index` with an optional `--after`. Use `search-many --local --order index` for first pages only, then continue each query separately. Public evidence searches support ranked order only.
+
 ### Build a private file from notes, tables and family trees
 
 Use a separate database in a private directory. Pipe one authorized export at a time. A batch name identifies the file, so use different names for different trees. Import the same batch again to replace it. An empty or malformed import leaves the previous batch in place.
