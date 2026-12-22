@@ -2142,6 +2142,17 @@ async fn run(cli: Cli) -> Result<()> {
                     if res.scan.clean { "CLEAN" } else { "WARNINGS" },
                     res.elapsed_ms
                 );
+                if let Some(manual) = res.metadata.get("manual") {
+                    body.push_str("Check the edition and trim. Contents links are unverified.\n");
+                    if let Some(leads) = manual["leads"].as_array() {
+                        for lead in leads {
+                            body.push_str(&format!("- {} {}\n", lead["label"], lead["url"]));
+                        }
+                    }
+                    if manual["at_limit"] == true {
+                        body.push_str("Partial results. Try a narrower topic or section.\n");
+                    }
+                }
                 if res.query_ranked {
                     for c in &res.chunks {
                         body.push_str(&format!(
