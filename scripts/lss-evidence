@@ -375,31 +375,57 @@ def match_query(text, exact):
     return phrase if exact else " AND ".join(f'"{w}"' for w in terms)
 
 
-def lookup(db, args, query):
-    result = {"safety_notice": NOTICE, "hits": [], "more": False}
-    sql = """SELECT source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch
-      FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)
+EXCERPT = "source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
+
+
+def ranked(db, args, query):
+    order = """FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)
       ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"""
     params = (query, args.source, args.source, args.batch, args.batch)
     if args.local:
-        # Imports replace the whole batch. Line numbers and GEDCOM IDs
-        # are unique within it, so one extra ranked row proves "more".
-        # Saved public URLs can repeat across batches before deduplication.
-        sql += " LIMIT ?"
-        params += (args.limit + 1,)
+        # Local locators are unique per batch. One extra row proves "more".
+        yield from db.execute(f"SELECT {EXCERPT} {order} LIMIT ?", (*params, args.limit + 1))
+        return
+
+    # Give SQLite a bounded top-k sort for ordinary saves. Many batches may
+    # cite the same passage. Resume in the same snapshot if those exhaust
+    # the first window. Rowid keeps exact ties stable across the two sorts.
+    sql = f"SELECT rowid,url,locator {order},rowid"
+    window = max(64, 8 * args.limit)
+    first = db.execute(sql + " LIMIT ?", (*params, window)).fetchall()
+    yield from first
+    if len(first) == window:
+        yield from db.execute(sql + " LIMIT -1 OFFSET ?", (*params, window))
+
+
+def lookup(db, args, query):
+    result = {"safety_notice": NOTICE, "hits": [], "more": False}
+    hits = result["hits"]
     seen = set()
-    for source, url, title, body, locator, batch in db.execute(sql, params):
-        identity = (batch if args.local else url, locator)
+    for row in ranked(db, args, query):
+        if args.local:
+            source, url, title, body, locator, batch = row
+            identity = (batch, locator)
+        else:
+            key, url, locator = row
+            identity = (url, locator)
         if identity in seen:
             continue
+        if len(hits) == args.limit:
+            result["more"] = True
+            break
         seen.add(identity)
-        hits = result["hits"]
+        if not args.local:
+            # Keep MATCH on the row lookup so FTS5 highlights the original query.
+            source, url, title, body, locator, batch = db.execute(
+                f"SELECT {EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?", (key, query)
+            ).fetchone()
         offset = max(0, body.find(chr(1)) - 120)
         excerpt = body[offset : offset + 550].replace(chr(1), "[").replace(chr(2), "]")
         hits.append(
             dict(source=source, url=url, title=title, excerpt=excerpt, locator=locator, batch=batch)
         )
-        if len(hits) > args.limit or len(encode(result)) > MAX_OUTPUT:
+        if len(encode(result)) > MAX_OUTPUT:
             hits.pop()
             result["more"] = True
             break
