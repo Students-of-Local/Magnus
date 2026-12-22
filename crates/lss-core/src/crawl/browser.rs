@@ -85,7 +85,7 @@ fn chromium(cfg: &BrowserConfig) -> Option<String> {
         })
 }
 
-/// Find a clean headless-capable Chromium/Chrome/Brave/Edge binary on PATH or standard OS install paths.
+/// Find a clean headless-capable Chromium-based browser on PATH or standard OS install paths.
 /// Explicitly avoids touching Helium or user-specific default profiles.
 pub fn find_local_chromium_binary() -> Option<String> {
     #[allow(unused_mut)]
