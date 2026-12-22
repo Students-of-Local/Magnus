@@ -68,6 +68,22 @@ def test_index(root):
     call("find", "sample", "unusual", fail=True)
 
 
+def test_late_audio(root):
+    src, out = root/"long.wav", root/"excerpt.wav"
+    signal = np.arange(16000*200, dtype="<i2").tobytes()
+    with wave.open(str(src), "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", ""))
+        f.writeframes(signal)
+    rows = np.zeros(1, dtype=lib["layout"](True))
+    rows["end"][0] = 200000
+    args = SimpleNamespace(file=src, out=out, start=196000, end=198500)
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        lib["extract"](args, Path(folder), True, hashlib.sha256(src.read_bytes()).digest(), rows)
+    with wave.open(str(out)) as clip:
+        assert clip.getnframes() == 40000
+        assert clip.readframes(40000) == signal[196*32000:198*32000+16000]
+
+
 def test_display_intervals(root, index):
     for fps, start, end, expected in [(25, 100, 900, [(0, 800)]),
                                       (1, 100, 1100, [(0, 900), (900, 100)])]:
@@ -143,4 +159,5 @@ if __name__ == "__main__":
             f.writeframes(bytes(32000)+b"\x05\x01"*16000+bytes(38400))
         test_index(Path(d))
         test_samples(Path(d))
+        test_late_audio(Path(d))
     print("Event index and nonzero excerpt checks passed")
