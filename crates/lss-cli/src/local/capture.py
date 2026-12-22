@@ -140,7 +140,7 @@ def cells(image, dest, lang):
                 records.append(dict(row=i, cell_in_row=j, xywh_px=box, text=text))
                 writer.writerow([i, j, *box, spreadsheet(text)])
     (dest / "cells.json").write_text(json.dumps(records, indent=2) + "\n")
-    return len(records)
+    return len(records), bool(records) and not any(r["text"] for r in records)
 
 
 def export(a, work):
@@ -151,6 +151,11 @@ def export(a, work):
     digest, pdf, info = snapshot(a.source, src)
     if not pdf and (a.page != 1 or a.pages != 1):
         raise Failure("Use page 1 alone for a raster image.")
+    if a.ocr or a.table:
+        # Mixed-language OCR can succeed with a missing model. Load each on a blank PGM first.
+        for code in sorted(set(a.lang.split("+"))):
+            run("tesseract", "stdin", "stdout", "-l", code, "--psm", "6",
+                data=b"P5\n32 32\n255\n" + b"\xff" * 1024)
     report = dict(source_sha256=digest, box_1000=a.box, pages=[], lang=a.lang,
                   notice="Check machine text, omissions and cell positions against the scan.")
     texts, parts, empty = [], [], []
@@ -165,7 +170,12 @@ def export(a, work):
             total += pixels
             if pixels > MAX_PIXELS or total > MAX_TOTAL or getattr(im, "is_animated", False):
                 raise Failure("Use a single frame up to 24 MP and at most 144 MP per export.")
-            rgb = ImageOps.exif_transpose(im).convert("RGBA")
+            view = ImageOps.exif_transpose(im)
+            if im.mode.startswith("I;16") or (im.mode == "I" and im.format == "PNG"):
+                view = view.convert("I").point(lambda value: value * (1 / 257) + 0.5)
+            elif im.mode in ("I", "F"):
+                raise Failure("Convert signed or floating point scans to unsigned 8 or 16 bit first.")
+            rgb = view.convert("RGBA")
         if pdf:
             page.unlink()
         w, h = rgb.size
@@ -178,7 +188,7 @@ def export(a, work):
         image.save(stem.with_suffix(".png"))
         report["pages"].append(dict(page=n, full_pixels=[w, h], box_px=box, pixels=image.size))
         if a.table:
-            report["detected_cells"] = cells(image, dest, a.lang)
+            report["detected_cells"], report["empty_table_ocr"] = cells(image, dest, a.lang)
         if a.ocr:
             run("tesseract", stem.with_suffix(".png"), stem, "--dpi", "300", "-l", a.lang,
                 "txt", "tsv", "pdf")
@@ -210,8 +220,11 @@ def export(a, work):
     (dest / "provenance.json").write_text(json.dumps(report, indent=2) + "\n")
     if time.monotonic() >= DEADLINE:
         timeout()
+    if hasattr(signal, "SIGALRM"):
+        signal.alarm(0)  # Finish the bounded publication without interrupting mkdir or rollback.
     publish(dest, a.output)
-    return dict(pages=a.pages, cells=report.get("detected_cells"), files=len(files), empty_ocr_pages=empty)
+    return dict(pages=a.pages, cells=report.get("detected_cells"), files=len(files),
+                empty_ocr_pages=empty, empty_table_ocr=report.get("empty_table_ocr", False))
 
 
 def publish(dest, output):
@@ -221,11 +234,11 @@ def publish(dest, output):
     try:
         for source in dest.iterdir():
             path = output / source.name
-            os.link(source, path)
             linked.append(path)
+            os.link(source, path)
     except BaseException:
         for path in linked:
-            if path.samefile(dest / path.name):
+            if path.exists() and path.samefile(dest / path.name):
                 path.unlink()
         output.rmdir()
         raise

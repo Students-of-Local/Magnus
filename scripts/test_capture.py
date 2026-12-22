@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from unittest.mock import patch
 import tempfile
 
 from PIL import Image, ImageDraw, ImageFont
@@ -33,6 +34,27 @@ def scan(word):
     return page
 
 
+def check_rollback(root):
+    publish = runpy.run_path(str(SCRIPT))["publish"]
+    work, output = root / "staged", root / "published"
+    work.mkdir()
+    (work / "page.png").write_bytes(b"pixels")
+    link = os.link
+
+    def interrupt(*args):
+        link(*args)
+        raise TimeoutError
+
+    with patch("os.link", interrupt):
+        try:
+            publish(work, output)
+        except TimeoutError:
+            pass
+    assert not output.exists()
+    publish(work, output)
+    assert (output / "page.png").read_bytes() == b"pixels"
+
+
 def check(root):
     src, out = root / "scan.pdf", root / "book"
     scan("ORANGE").save(src, save_all=True, append_images=[scan("PLANET"), scan("")])
@@ -49,6 +71,8 @@ def check(root):
     assert b"ORANGE" in (out / "page-1.tsv").read_bytes()
     assert b"PLANET" in (out / "transcript.txt").read_bytes()
     capture(src, out, fails=True)
+    artifacts = {p.name for p in out.iterdir()} - {"provenance.json"}
+    assert set(proof["outputs"]) == artifacts and len(artifacts) == result["files"]
     assert all(hashlib.sha256((out / f).read_bytes()).hexdigest() == h for f, h in proof["outputs"].items())
     assert src.read_bytes() == original
     retry = root / "retry"
@@ -66,7 +90,9 @@ def check(root):
     with Image.open(crop / "page-1.png") as region:
         assert region.tobytes() == grid.crop((101, 50, 600, 201)).tobytes()
     table = root / "table"
-    assert capture(raster, table, "--table")["cells"] == 2
+    summary = capture(raster, table, "--table")
+    assert summary["cells"] == 2 and summary["empty_table_ocr"]
+    assert json.loads((table / "provenance.json").read_text())["empty_table_ocr"]
     rows = json.loads((table / "cells.json").read_text())
     assert [r["cell_in_row"] for r in rows] == [1, 2]
     cells = runpy.run_path(str(SCRIPT))["cells"]
@@ -74,20 +100,38 @@ def check(root):
     cells(grid, root, "eng")
     with (root / "cells.csv").open() as f:
         assert list(csv.reader(f))[1][-1] == "'=1+1"
+    draw.text((160, 130), "HELLO", font=ImageFont.load_default(size=64), fill="black")
+    grid.save(raster)
+    assert not capture(raster, root / "filled", "--table")["empty_table_ocr"]
     bad = root / "bad"
-    for args in (["--page", "0"], ["--pages", "25"], ["--pages", "3,1"], ["--table", "--pages", "2"],
+    for mode in ("--ocr", "--table"):
+        capture(raster, bad, mode, "--lang", "eng+missing_lang", fails=True)
+        assert not bad.exists()
+    assert "1 to 24" in capture(src, bad, "--pages", "25", fails=True)["error"]
+    assert "one page" in capture(src, bad, "--table", "--pages", "2", fails=True)["error"]
+    for args in (["--page", "0"], ["--pages", "3,1"],
                  ["--lang", "../"], ["--box", "0", "2", "0", "1"], ["--page", "2"]):
         capture(raster, bad, *args, fails=True)
         assert not bad.exists()
     raster.write_bytes(b"broken")
     capture(raster, bad, fails=True)
-    with raster.open("wb") as f:
-        f.truncate(128 * 1024 * 1024 + 1)
-    capture(raster, bad, fails=True)
+    gray = Image.new("I;16", (2, 1))
+    gray.putpixel((0, 0), 1000)
+    gray.putpixel((1, 0), 60000)
+    gray.save(raster)
+    with raster.open("ab") as f:
+        f.truncate(128 * 1024 * 1024)
+    capture(raster, root / "gray")
+    with Image.open(root / "gray" / "page-1.png") as page:
+        assert page.convert("L").getextrema() == (4, 233)
+    with raster.open("ab") as f:
+        f.write(b"x")
+    assert "128 MiB" in capture(raster, bad, fails=True)["error"]
     assert not bad.exists()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
+        check_rollback(Path(tmp))
     print("Capture passed on synthetic pages, crops, ruled cells, invalid inputs and retry.")
