@@ -1,5 +1,6 @@
 //! A text layer on one page says nothing about the rest of the PDF.
 use super::{MAX_TEXT_CHARS, structure_messy_text};
+use crate::config::OcrConfig;
 use crate::security::sanitize_external_text;
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -18,6 +19,14 @@ pub(super) fn has_native_text(raw: &str) -> bool {
     let text = raw.trim();
     !text.is_empty()
         && (text.len() >= 40 || raw.split_terminator('\x0c').any(|p| p.trim().is_empty()))
+}
+
+pub(super) fn fallback_config(mapped: Option<&str>, pure: &str, config: &OcrConfig) -> OcrConfig {
+    if mapped.is_some_and(|s| s.contains('\x0c') && s.trim().is_empty()) && pure.trim().is_empty() {
+        config.clone()
+    } else {
+        OcrConfig::default()
+    }
 }
 
 fn native(mut raw: String) -> String {
@@ -180,6 +189,31 @@ mod tests {
         })
         .await
         .expect("renderer still running");
+    }
+
+    #[test]
+    fn only_confirmed_image_only_pages_may_use_the_configured_model() {
+        let model = OcrConfig {
+            base_url: Some("http://localhost:1".into()),
+            ..Default::default()
+        };
+        for text in ["", &"x".repeat(39)] {
+            assert!(fallback_config(None, text, &model).base_url.is_none());
+        }
+        assert!(
+            fallback_config(Some("\x0c"), "x", &model)
+                .base_url
+                .is_none()
+        );
+        assert!(
+            fallback_config(Some("x\x0c"), "", &model)
+                .base_url
+                .is_none()
+        );
+        assert_eq!(
+            fallback_config(Some("\x0c\x0c"), "", &model).base_url,
+            model.base_url
+        );
     }
 
     #[test]

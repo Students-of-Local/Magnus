@@ -368,7 +368,11 @@ pub async fn ingest_bytes_with_ocr(
                 report["at_limit"] = true.into();
             }
         } else {
-            rank_chunks(q, &mut chunks, metadata.contains_key("pdf_ocr"));
+            rank_chunks(
+                q,
+                &mut chunks,
+                metadata.get("pdf_engine").and_then(|v| v.as_str()) == Some("pdftotext+tesseract"),
+            );
         }
         true
     } else {
@@ -532,14 +536,15 @@ async fn extract_pdf(
         meta.insert("author".to_string(), serde_json::Value::from(a));
     }
 
-    if let Ok(poppler_text) = run_pdftotext_stdin(data).await
-        && mixed_pdf::has_native_text(&poppler_text)
+    let poppler = run_pdftotext_stdin(data).await.ok();
+    if let Some(poppler_text) = poppler.as_ref()
+        && mixed_pdf::has_native_text(poppler_text)
     {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("pdftotext"),
         );
-        let text = mixed_pdf::recover(poppler_text, mixed_pdf::BUDGET, &mut meta, |page| {
+        let text = mixed_pdf::recover(poppler.unwrap(), mixed_pdf::BUDGET, &mut meta, |page| {
             mixed_pdf::read_page(data, page)
         })
         .await;
@@ -548,7 +553,11 @@ async fn extract_pdf(
 
     // Pure-Rust FlateDecode stream fallback first.
     let pure = extract_pdf_pure_rust(data);
-    if pure.trim().len() >= 40 {
+    let mapped = poppler.as_deref();
+    if mapped.is_none() {
+        meta.insert("pdf_page_map_unavailable".into(), true.into());
+    }
+    if !pure.trim().is_empty() && (mapped.is_none() || pure.trim().len() >= 40) {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("rust_flate_stream"),
@@ -556,9 +565,10 @@ async fn extract_pdf(
         return Ok((structure_messy_text(&pure), meta));
     }
 
-    // Scanned image-only PDF fallback: VLM OCR (LightOnOCR-3 / GLM-OCR) -> tesseract.
+    // Failure to classify pages is not evidence that the document is image-only.
+    let ocr_cfg = mixed_pdf::fallback_config(mapped, &pure, ocr_cfg);
     if let Ok(ocr_res) =
-        crate::ocr::ocr_pdf_bytes(data, ocr_cfg, &crate::ocr::OcrOptions::default()).await
+        crate::ocr::ocr_pdf_bytes(data, &ocr_cfg, &crate::ocr::OcrOptions::default()).await
         && !ocr_res.markdown.trim().is_empty()
     {
         meta.insert(
