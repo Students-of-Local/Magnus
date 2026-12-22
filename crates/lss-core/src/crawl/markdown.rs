@@ -25,19 +25,32 @@ pub struct ExtractedPage {
 /// Strips scripts, styles, hidden DOM prompt-injection traps (display:none, opacity:0, visibility:hidden,
 /// font-size:0, sr-only/hidden attributes), comments, and invisible Unicode smuggling chars.
 pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> ExtractedPage {
-    let base = Url::parse(base_url).ok();
-    let doc = Html::parse_document(html);
+    extract_document(
+        html,
+        &Html::parse_document(html),
+        base_url,
+        max_markdown_chars,
+    )
+}
 
-    let title = extract_title(&doc);
+pub(crate) fn extract_document(
+    html: &str,
+    doc: &Html,
+    base_url: &str,
+    max_markdown_chars: usize,
+) -> ExtractedPage {
+    let base = Url::parse(base_url).ok();
+
+    let title = extract_title(doc);
     let description =
-        extract_meta(&doc, "description").or_else(|| extract_meta_property(&doc, "og:description"));
-    let json_ld = extract_json_ld(&doc);
-    let links = extract_links(&doc, base.as_ref());
-    let media = extract_media(&doc, base.as_ref());
-    let product = extract_product_metadata(&doc, &json_ld, base_url);
+        extract_meta(doc, "description").or_else(|| extract_meta_property(doc, "og:description"));
+    let json_ld = extract_json_ld(doc);
+    let links = extract_links(doc, base.as_ref());
+    let media = extract_media(doc, base.as_ref());
+    let product = extract_product_metadata(doc, &json_ld, base_url);
 
     // Choose main content container if available, otherwise fall back to <body>.
-    let root = find_main_container(&doc);
+    let root = find_main_container(doc);
     let mut raw_md = String::with_capacity(html.len().min(32_768) / 2);
     let mut examples = Vec::new();
     if let Some(el) = root {
@@ -55,7 +68,7 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
             injection_warnings.push(label);
         }
     }
-    if html_contains_hidden_injection_trap(&doc) {
+    if html_contains_hidden_injection_trap(doc) {
         injection_warnings.push(
             "hidden_dom_stripped: removed hidden HTML elements (display:none/opacity:0/hidden) before extraction"
                 .to_string(),
@@ -63,7 +76,7 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
     }
 
     let challenge_detected = detect_challenge(&title, &cleaned_ws, html);
-    let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
+    let js_heavy_detected = detect_js_shell(&cleaned_ws, doc);
 
     ExtractedPage {
         title: sanitize_external_text(&title, 300),
@@ -726,39 +739,69 @@ fn render_element(
 }
 
 fn collect_inline_text(el: ElementRef<'_>) -> String {
+    inline_text(el, None)
+}
+
+pub(crate) fn inline_text(el: ElementRef<'_>, mut limit: Option<&mut bool>) -> String {
+    let contents = limit.is_some();
+    let omit = |e: ElementRef<'_>| {
+        let tag = e.value().name();
+        (should_skip_tag(tag) && !(contents && matches!(tag, "nav" | "aside")))
+            || is_hidden_element(e)
+            || (contents
+                && e.value()
+                    .attr("aria-hidden")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true")))
+    };
     let mut acc = String::new();
-    for node in el.descendants() {
-        if let Node::Element(_) = node.value()
-            && let Some(e) = ElementRef::wrap(node)
-            && (should_skip_tag(e.value().name()) || is_hidden_element(e))
+    let mut block = None;
+    for (i, node) in el.descendants().enumerate() {
+        if let Some(capped) = limit.as_deref_mut()
+            && (i >= 512 || acc.len() > 4096 || node.ancestors().nth(96).is_some())
         {
+            *capped = true;
+            break;
+        }
+        let text = match node.value() {
+            Node::Text(t) => t.as_ref(),
+            Node::Element(e) if contents && e.name() == "br" => " ",
+            _ => continue,
+        };
+        if node.ancestors().filter_map(ElementRef::wrap).any(omit) {
             continue;
         }
-        if let Node::Text(t) = node.value() {
-            // Skip text whose ancestor is hidden/skipped.
-            let mut skip = false;
-            let mut cur = node.parent();
-            while let Some(p) = cur {
-                if let Some(pe) = ElementRef::wrap(p)
-                    && (should_skip_tag(pe.value().name()) || is_hidden_element(pe))
-                {
-                    skip = true;
-                    break;
-                }
-                cur = p.parent();
+        if let Some(capped) = limit.as_deref_mut() {
+            let parent = node.ancestors().filter_map(ElementRef::wrap).find(|e| {
+                matches!(
+                    e.value().name(),
+                    "div" | "p" | "li" | "section" | "td" | "h1" | "h2" | "h3"
+                )
+            });
+            if block != parent {
+                acc.push(' ');
+                block = parent;
             }
-            if !skip {
-                let piece = normalize_inline_ws(t);
-                if !piece.is_empty() {
-                    if !acc.is_empty() {
-                        acc.push(' ');
-                    }
-                    acc.push_str(&piece);
+            if text.len() > 4096 {
+                *capped = true;
+                acc.extend(text.chars().take(1024));
+                break;
+            }
+            acc.push_str(text);
+        } else {
+            let piece = normalize_inline_ws(text);
+            if !piece.is_empty() {
+                if !acc.is_empty() {
+                    acc.push(' ');
                 }
+                acc.push_str(&piece);
             }
         }
     }
-    acc
+    if contents {
+        normalize_inline_ws(&acc)
+    } else {
+        acc
+    }
 }
 
 fn normalize_inline_ws(s: &str) -> String {
