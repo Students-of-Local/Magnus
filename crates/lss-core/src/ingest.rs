@@ -1,4 +1,6 @@
 mod manual;
+mod mixed_pdf;
+
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ use crate::proxy::ProxyPool;
 use crate::scanner::{self, ScanReport, ThreatSeverity};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 
+const MAX_TEXT_CHARS: usize = 2_000_000;
 const MAX_ZIP_UNCOMPRESSED_TOTAL: usize = 48 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -341,7 +344,7 @@ pub async fn ingest_bytes_with_ocr(
         }
     };
 
-    let clean_full = sanitize_external_text(&raw_markdown, 2_000_000);
+    let clean_full = sanitize_external_text(&raw_markdown, MAX_TEXT_CHARS);
     let total_chars = clean_full.len();
     let approx_total_tokens = total_chars.div_ceil(4);
 
@@ -365,7 +368,7 @@ pub async fn ingest_bytes_with_ocr(
                 report["at_limit"] = true.into();
             }
         } else {
-            bm25_rank_chunks(q, &mut chunks);
+            rank_chunks(q, &mut chunks, format == "pdf");
         }
         true
     } else {
@@ -513,7 +516,7 @@ pub fn detect_ingest_format(data: &[u8], source_name: &str, content_type: Option
 }
 
 /// Extract text & metadata from PDF bytes:
-/// Fast path: streams bytes straight into Poppler `pdftotext -nopgbrk - -` (~15-30ms, full Unicode/CID).
+/// Fast path: streams bytes straight into Poppler `pdftotext - -` (~15-30ms, full Unicode/CID).
 /// Pure-Rust fallback: decompresses FlateDecode streams via `flate2` and decodes PDF text operators.
 /// Scanned PDF fallback: delegates to `crate::ocr` (LightOnOCR-3 / GLM-OCR VLM -> local tesseract).
 async fn extract_pdf(
@@ -530,13 +533,17 @@ async fn extract_pdf(
     }
 
     if let Ok(poppler_text) = run_pdftotext_stdin(data).await
-        && poppler_text.trim().len() >= 40
+        && mixed_pdf::has_native_text(&poppler_text)
     {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("pdftotext"),
         );
-        return Ok((structure_messy_text(&poppler_text), meta));
+        let text = mixed_pdf::recover(&poppler_text, &mut meta, |page| {
+            mixed_pdf::read_page(data, page)
+        })
+        .await;
+        return Ok((text, meta));
     }
 
     // Pure-Rust FlateDecode stream fallback first.
@@ -591,7 +598,9 @@ fn detect_image_mime(data: &[u8], source_name: &str) -> &'static str {
 
 async fn run_pdftotext_stdin(pdf_bytes: &[u8]) -> Result<String> {
     let mut child = Command::new("pdftotext")
-        .args(["-nopgbrk", "-enc", "UTF-8", "-", "-"])
+        // Poppler separates physical pages with form feeds, even when a scan has no text.
+        .args(["-enc", "UTF-8", "-", "-"])
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1389,6 +1398,10 @@ fn push_chunk(
 
 /// Real Okapi BM25 (`k1 = 1.5, b = 0.75`) chunk ranker in pure Rust (<2ms over 1,000 chunks).
 pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
+    rank_chunks(query, chunks, false);
+}
+
+fn rank_chunks(query: &str, chunks: &mut [AgentChunk], pdf: bool) {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
     let q_terms = tokenize_bm25(query);
@@ -1400,12 +1413,25 @@ pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
     let mut doc_lens: Vec<f64> = Vec::with_capacity(chunks.len());
     let mut df: HashMap<String, usize> = HashMap::new();
 
+    static WRAP: OnceLock<Regex> = OnceLock::new();
+    let wrap = pdf
+        .then(|| WRAP.get_or_init(|| Regex::new(r"\b([a-zA-Z]{2,40})-\n([a-z]{2,40})\b").unwrap()));
     for c in chunks.iter() {
         let mut tf: HashMap<String, usize> = HashMap::new();
         let toks = tokenize_bm25(&c.text);
         let len = toks.len().max(1) as f64;
         for t in toks {
             *tf.entry(t).or_insert(0) += 1;
+        }
+        // A printed line ending can split a word. Index the joined reading
+        // as an alternative without changing excerpts, token counts or offsets.
+        if let Some(wrap) = wrap
+            && c.text.contains("-\n")
+        {
+            for m in wrap.captures_iter(&c.text) {
+                let joined = m[1].to_ascii_lowercase() + &m[2];
+                *tf.entry(joined).or_default() += 1;
+            }
         }
         for k in tf.keys() {
             *df.entry(k.clone()).or_insert(0) += 1;
