@@ -354,6 +354,12 @@ pub async fn meta_search(
         &opts.exclude_domains,
         opts.filetype.as_deref(),
     );
+    if !parsed_q.valid_sites() {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "site".into(),
+            message: "Use a domain or HTTP(S) URL prefix without credentials, query, fragment or parent segments.".into(),
+        });
+    }
     community::check(&opts.sources, &parsed_q.clean_query)?;
     let wide = frontier::selected(&opts.sources);
     let pair = editions::plan(&opts.sources, &parsed_q.clean_query)?;
@@ -418,8 +424,7 @@ pub async fn meta_search(
             &sources.join(","),
             &opts.limit.to_string(),
             opts.time_range.as_deref().unwrap_or(""),
-            &parsed_q.include_domains.join(","),
-            &parsed_q.exclude_domains.join(","),
+            &parsed_q.site_cache_key(),
             parsed_q.filetype.as_deref().unwrap_or(""),
             if opts.hidden_gems { "1" } else { "0" },
             if opts.rerank_with_liquid { "1" } else { "0" },
@@ -1518,6 +1523,71 @@ mod tests {
             ..Default::default()
         };
         collect_sources(pending, &parsed, &opts).await
+    }
+
+    #[tokio::test]
+    async fn site_paths_reject_invalid_scopes_before_provider_selection() {
+        let opts = SearchOptions {
+            sources: vec!["builtin:standards".into()],
+            ..Default::default()
+        };
+        for invalid in [
+            "https:///no-host",
+            "user@example.org",
+            "ftp://example.org/maps",
+            "example.org/A/../B",
+            "example.org/%2E./B",
+            "example.org/a?bad=value",
+            "example.org/#section",
+            r#"example.org\other"#,
+            r#""example.org/unfinished"#,
+            r#"example.org/old/""#,
+            r#"example.org/o"ld/"#,
+            "example.org/old/'",
+            "example.org/a%",
+            "example.org/a%2",
+            "example.org/a%GG",
+        ] {
+            for op in ["site:", "-site:"] {
+                let error = meta_search(
+                    &format!("unrecognized {op}{invalid}"),
+                    &Config::default(),
+                    None,
+                    &opts,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(&error, crate::error::LssError::InvalidArgument {field, ..} if field == "site"),
+                    "{invalid}"
+                );
+                assert!(!error.to_string().contains(invalid));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn site_paths_filter_before_ranking() {
+        let hit = |section| {
+            mk_hit(
+                "map",
+                &format!("https://example.org/{section}/map"),
+                "web",
+                "web",
+            )
+        };
+        let (hits, _) = collect_fixture(
+            "map -site:example.org/old/",
+            vec![(
+                0,
+                vec![hit("old/1"), hit("old/2"), hit("roads"), hit("atlas")],
+            )],
+        )
+        .await;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, "https://example.org/roads/map");
+        assert_eq!(hits[1].url, "https://example.org/atlas/map");
+        assert!(hits[0].score > hits[1].score);
     }
 
     #[tokio::test]
