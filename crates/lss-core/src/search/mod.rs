@@ -1541,20 +1541,28 @@ mod tests {
             "example.org/#section",
             r#"example.org\other"#,
             r#""example.org/unfinished"#,
+            r#"example.org/old/""#,
+            r#"example.org/o"ld/"#,
+            "example.org/old/'",
+            "example.org/a%",
+            "example.org/a%2",
+            "example.org/a%GG",
         ] {
-            let error = meta_search(
-                &format!("unrecognized -site:{invalid}"),
-                &Config::default(),
-                None,
-                &opts,
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                matches!(&error, crate::error::LssError::InvalidArgument {field, ..} if field == "site"),
-                "{invalid}"
-            );
-            assert!(!error.to_string().contains(invalid));
+            for op in ["site:", "-site:"] {
+                let error = meta_search(
+                    &format!("unrecognized {op}{invalid}"),
+                    &Config::default(),
+                    None,
+                    &opts,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(&error, crate::error::LssError::InvalidArgument {field, ..} if field == "site"),
+                    "{invalid}"
+                );
+                assert!(!error.to_string().contains(invalid));
+            }
         }
     }
 
@@ -1570,11 +1578,16 @@ mod tests {
         };
         let (hits, _) = collect_fixture(
             "map -site:example.org/old/",
-            vec![(0, vec![hit("old"), hit("atlas")])],
+            vec![(
+                0,
+                vec![hit("old/1"), hit("old/2"), hit("roads"), hit("atlas")],
+            )],
         )
         .await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].url, "https://example.org/atlas/map");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, "https://example.org/roads/map");
+        assert_eq!(hits[1].url, "https://example.org/atlas/map");
+        assert!(hits[0].score > hits[1].score);
     }
 
     #[tokio::test]

@@ -224,8 +224,10 @@ fn normalize_site(raw: &str) -> String {
     let rest = explicit.map_or(raw, |(_, rest)| rest);
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     if authority.is_empty()
-        || authority.contains(['@', '*', '"', '\''])
-        || raw.contains(['?', '#', '\\'])
+        || authority.contains(['@', '*', '\''])
+        || raw.contains(['?', '#', '\\', '"'])
+        || raw.ends_with('\'')
+        || raw.split('%').skip(1).any(|part| escape(part).is_none())
         || raw.chars().any(|c| c.is_control() || c.is_whitespace())
         || path_key(path).split('/').any(|part| part == "..")
     {
@@ -260,6 +262,14 @@ fn normalize_site(raw: &str) -> String {
     site
 }
 
+fn escape(part: &str) -> Option<u8> {
+    let hex = part.get(..2)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
 // Fold hex case and unreserved escapes only. Encoded separators must not
 // introduce a new directory boundary. URL parsing handles Unicode and dot segments.
 fn path_key(path: &str) -> Cow<'_, str> {
@@ -269,20 +279,16 @@ fn path_key(path: &str) -> Cow<'_, str> {
     let mut parts = path.split('%');
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
-        let Some(hex) = part
-            .get(..2)
-            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
+        let Some(byte) = escape(part) else {
             out.push('%');
             out.push_str(part);
             continue;
         };
-        let byte = u8::from_str_radix(hex, 16).unwrap();
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             out.push(char::from(byte));
         } else {
             out.push('%');
-            out.push_str(&hex.to_ascii_uppercase());
+            out.push_str(&part[..2].to_ascii_uppercase());
         }
         out.push_str(&part[2..]);
     }
