@@ -296,6 +296,23 @@ Use lss local events models to see the offline model files and their checksums."
         action: DebridAction,
     },
 
+    /// Save a page as Markdown or download a file. Use --direct for a public connection.
+    Save {
+        /// Public HTTP(S) URL, or - for one piped URL
+        url: String,
+        /// Existing destination directory
+        #[arg(short = 'o', long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Optional filename without extension. Defaults to a name based on saved bytes.
+        #[arg(long)]
+        name: Option<String>,
+        /// Keep HTML source in .html.txt instead of extracting text
+        #[arg(long)]
+        original: bool,
+        /// Allow a direct connection. Private mode always takes priority.
+        #[arg(long)]
+        direct: bool,
+    },
     /// Privacy-first downloader: routes through Debrid (if configured) -> Tor SOCKS5h -> verified proxy, failing closed unless --direct
     Download {
         url_or_magnet: String,
@@ -997,6 +1014,9 @@ fn main() {
         .spawn(|| {
             let cli = match Cli::try_parse() {
                 Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("save", std::env::args_os().skip(1)) => {
+                    return finish(Err(LssError::Config("Check lss save --help.".into())), true);
+                }
                 Err(e) if e.use_stderr() && is_command("files", std::env::args_os().skip(1)) => {
                     return finish(
                         Err(LssError::Config(
@@ -1069,6 +1089,9 @@ fn finish(result: Result<()>, json_mode: bool) -> i32 {
 
 fn command_config(cli: &Cli) -> Result<Config> {
     Config::load(cli.config.as_deref()).map_err(|error| {
+        if matches!(cli.command, Commands::Save { .. }) {
+            return LssError::Config("Check the save configuration.".into());
+        }
         if matches!(
             cli.command,
             Commands::Proxy {
@@ -2181,6 +2204,51 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
 
+        Commands::Save {
+            mut url,
+            out_dir,
+            name,
+            original,
+            direct,
+        } => {
+            use std::io::{IsTerminal, Read};
+            if url == "-" {
+                let stdin = std::io::stdin();
+                let invalid =
+                    || LssError::Config("Pipe one public URL of at most 4096 bytes.".into());
+                if stdin.is_terminal() {
+                    return Err(invalid());
+                }
+                url.clear();
+                stdin
+                    .lock()
+                    .take(4099)
+                    .read_to_string(&mut url)
+                    .map_err(|_| invalid())?;
+                if url.ends_with('\n') {
+                    url.pop();
+                    if url.ends_with('\r') {
+                        url.pop();
+                    }
+                }
+            }
+            let receipt =
+                download::save::save(&url, &out_dir, name.as_deref(), original, direct, &cfg)
+                    .await?;
+            if cli.json {
+                println!("{receipt}");
+            } else {
+                println!(
+                    "Saved {} ({} bytes, {} warnings)\nSHA-256 {}",
+                    out_dir
+                        .join(receipt["filename"].as_str().unwrap())
+                        .display(),
+                    receipt["bytes"],
+                    receipt["warnings"],
+                    receipt["sha256"].as_str().unwrap()
+                );
+            }
+        }
         Commands::Download {
             url_or_magnet,
             out_dir,
