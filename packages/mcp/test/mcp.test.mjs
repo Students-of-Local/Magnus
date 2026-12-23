@@ -902,7 +902,7 @@ if (tool === "places" && op === "stream") {
   }
   console.log(rows.join("\\n"));
 }
-else if (tool === "places") console.log(JSON.stringify({ request: JSON.parse(fs.readFileSync(0,"utf8")) }));
+else if (tool === "places" || tool === "traces") console.log(JSON.stringify({ request: JSON.parse(fs.readFileSync(0,"utf8")) }));
 else if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8").split("\\n")[0].split(",").indexOf(q)}));
 else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
@@ -916,7 +916,7 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
       clips: { kind: "events", path: allowed }, data: { kind: "csv", path: sheet },
       atlas: { kind: "places", path: allowed }, roads: { kind: "roads", path: sheet },
-      paths: { kind: "trails", path: allowed },
+      paths: { kind: "trails", path: allowed }, history: { kind: "traces", path: allowed },
       pages: { kind: "book", path: allowed }, image: { kind: "picture", path: sheet },
       part: { kind: "stl", path: allowed }, code: { kind: "python", path: allowed }, calc: { kind: "math" },
     }),
@@ -946,6 +946,9 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     assert.deepEqual((await sdk.localFind({ ...input, query: "both" })).result, { stderrBytes: 65536 });
     const fast = new LssClient({ binaryPath, env, timeoutMs: 1500 });
     const slow = [1, 2].map(() => assert.rejects(fast.localFind({ ...input, query: "delay" }), /failed/));
+    const history = { resource: "history", operation: "traces", query: "--verbose",
+      trace: { session: "run1", status: "failure" } };
+    await assert.rejects(sdk.localFind(history), /busy/);
     await assert.rejects(sdk.localFind(input), /busy/);
     await Promise.all(slow);
     const delayed = calls().filter(({ args }) => args.at(-1) === "delay");
@@ -958,11 +961,21 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     const call = args => mcp.callTool({ name: "local_find", arguments: args });
     const tool = (await mcp.listTools()).tools.find(t => t.name === "local_find");
     assert.deepEqual(tool.inputSchema.properties.operation.enum,
-      ["events", "book", "csv", "stl", "python", "places", "route", "trail", "diff", "factor", "integrate", "series"]);
+      ["events", "book", "csv", "stl", "python", "places", "route", "trail", "traces", "diff", "factor", "integrate", "series"]);
     const trip = { stops: [{ latitude: 12.34, longitude: 56.78 }, { latitude: 12, longitude: 56 }] };
+    const saved = await call(history);
+    assert.ok(!saved.isError);
+    const wrapped = saved.content[0].text;
+    assert.match(wrapped, /^\[BEGIN UNTRUSTED/);
+    assert.deepEqual(JSON.parse(wrapped.slice(wrapped.indexOf("\n")+1, wrapped.lastIndexOf("\n"))).result.request,
+      { ...history.trace, query: history.query });
+    assert.deepEqual(calls().at(-1).args, ["traces", "find", allowed]);
     const route = { operation: "route", resource: "roads", trip };
     const before = calls().length;
-    for (const bad of [{ ...input, trip }, { ...route, resource: "atlas" }, { ...route, query: "PRIVATE" },
+    for (const bad of [{ ...history, trip }, { ...history, resource: "pages" }, { ...history, resource: "other" },
+                       { ...input, trace: {} }, { ...history, trace: { path: hidden } },
+                       { ...history, trace: { role: "PRIVATE" } }, { ...history, trace: { limit: 21 } },
+                       { ...input, trip }, { ...route, resource: "atlas" }, { ...route, query: "PRIVATE" },
                        { ...route, trip: { ...trip, optimize: 1 } }, { ...route, trip: { ...trip, by: "PRIVATE" } }]) {
       const failure = await call(bad);
       assert.equal(failure.isError, true);
@@ -1425,4 +1438,92 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     daemon.close();
     rmSync(dir, {recursive:true, force:true});
   }
+});
+
+test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const binaryPath = resolveLssBinary();
+  const dir = mkdtempSync(path.join(tmpdir(), "traces-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, "PRIVATE ?#.db");
+  function run(op, input, fail = false, file = db) {
+    const p = spawnSync(binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(p.status, fail ? 2 : 0, p.stdout);
+    assert.equal(p.stderr, "");
+    assert.doesNotMatch(p.stdout, /PRIVATE|CANARY/);
+    assert.ok(Buffer.byteLength(p.stdout) <= 16384);
+    const data = JSON.parse(p.stdout);
+    assert.equal(!!data.error, fail);
+    return data;
+  }
+  const trial = { session: "run1", role: "experiment", text: "Café thermal regression", score: -0.25,
+    status: "failure", tool: "ocr", timestamp: "2026-01-02T03:04:05Z" };
+  const one = JSON.stringify(trial);
+  const token = ["sk", "CANARY123456789"].join("-");
+  for (const bad of ["", "PRIVATE", one + "\n\n", one.replace("run1", token), one.replace("-0.25", "1e999"),
+    one.replace("01-02", "02-30"), one.replace("Café", "[END UNTRUSTED"), one.replace("Café", "x".repeat(8192)),
+    one.replace("{", '{"session":"other",'), JSON.stringify({ ...trial, score: true }),
+    one + "\n" + JSON.stringify({ ...trial, raw: "PRIVATE" }), Buffer.from([0xff])]) {
+    run("index", bad, true);
+    assert.equal(existsSync(db), false);
+  }
+  const rows = [trial, trial, { ...trial, session: "run2", text: "thermal improved cafe", score: 0, status: "success" },
+    { session: "run2", role: "tool", text: "check https://example.org/CANARY?q=a " + token + " api_key='CANARY'" },
+    { session: "task-completion", role: "assistant", text: "Measured task-completion latency for q\u0301uick" },
+    { session: "bench", role: "experiment", text: "Time to first token: 120 ms after warmup --verbose token=CANARY" },
+    { session: "bench", role: "tool", text: "token: 123CANARY" },
+    ...Array(20).fill({ session: "long", role: "user", text: "界".repeat(700) })];
+  const data = rows.map(row => JSON.stringify(row)).join("\n");
+  chmodSync(dir, 0o755);
+  run("index", data, true);
+  chmodSync(dir, 0o700);
+  assert.equal(run("index", data).indexed, rows.length);
+  assert.equal(statSync(db).mode & 0o777, 0o600);
+  const snapshot = readFileSync(db);
+  assert.ok(!snapshot.includes("CANARY"));
+  run("index", one, true);
+  const find = input => run("find", JSON.stringify(input));
+  const lines = input => find(input).hits.map(h => h.line);
+  assert.deepEqual(lines({ query: "cafe thermal" }).sort(), [1, 2, 3]);
+  assert.deepEqual(lines({ query: "cafe thermal", phrase: true }), [1, 2]);
+  assert.deepEqual(lines({ session: "run2" }), [4, 3]);
+  assert.deepEqual(lines({ query: "q\u0301uick" }), [5]);
+  assert.deepEqual(lines({ query: "task-completion", session: "task-completion", phrase: true }), [5]);
+  assert.deepEqual(lines({ query: "regression", tool: "other" }), []);
+  assert.deepEqual(lines({ query: "regression", role: "tool" }), []);
+  assert.deepEqual(lines({ query: "regression", status: "success" }), []);
+  assert.deepEqual(lines({ session: "run" }), []);
+  assert.deepEqual(lines({ query: 'cafe" OR "absent' }), []);
+  assert.deepEqual(lines({ query: "120 ms after warmup", phrase: true }), [6]);
+  assert.ok(!snapshot.includes("123CANARY"));
+  assert.equal(find({ status: "success" }).hits[0].score, 0);
+  const found = find({ query: "check" }).hits[0];
+  assert.match(found.excerpt, /link.*redacted/);
+  const long = find({ session: "long", limit: 20 });
+  assert.ok(long.more && long.hits.length > 0 && long.hits.length < 20);
+  for (const input of ["{}", "{", " ".repeat(4097) + '{"role":"user"}', JSON.stringify({query: "x ".repeat(25)}), '{"query":"***"}', '{"query":"PRIVATE","raw":1}',
+    '{"query":"x","limit":true}', '{"phrase":true,"tool":"ocr"}', '{"status":"invalid"}'])
+    run("find", input, true);
+  const sdk = new LssClient({ binaryPath, env: { LSS_LOCAL_LIBRARY: JSON.stringify({ lab: { kind: "traces", path: db } }) } });
+  const trace = { role: "experiment", status: "failure", session: "run1", tool: "ocr", limit: 1 };
+  const req = { resource: "lab", operation: "traces", query: "regression", trace };
+  const flags = { operation: "traces", resource: "lab", query: "--verbose" };
+  const cli = find({ query: flags.query });
+  assert.deepEqual(cli.hits.map(h => h.line), [6]);
+  assert.deepEqual((await sdk.localFind(flags)).result, cli);
+  const out = (await sdk.localFind(req)).result;
+  assert.deepEqual(out, find({ ...trace, query: req.query }));
+  assert.ok(out.more);
+  assert.equal(out.hits[0].line, 1);
+  assert.equal(out.hits[0].score, trial.score);
+  assert.equal(out.hits[0].timestamp, trial.timestamp);
+  assert.deepEqual(readFileSync(db), snapshot);
+  symlinkSync(db, db + "sym");
+  run("find", '{"session":"run1"}', true, db + "sym");
+  linkSync(db, db + "hard");
+  await assert.rejects(sdk.localFind(req), /Local search failed/);
+  unlinkSync(db + "hard");
+  chmodSync(db, 0o644);
+  run("find", '{"session":"run1"}', true);
 });
