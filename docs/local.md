@@ -1,6 +1,6 @@
 # Search inside local files
 
-Use `lss local --help` to see the six tools. They run from the executable without a checkout or daemon. Ordinary searches need none of the extra packages. Local commands return JSON. Inspect results against your source before citing them.
+Use `lss local --help` to see the available tools. They run from the executable without a checkout or daemon. Ordinary searches need none of the extra packages. Local commands return JSON. Inspect results against your source before citing them.
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
@@ -37,6 +37,31 @@ Start and end use milliseconds. Inspect the full interval around a candidate. [M
 
 For [data inspection and symbolic math](local-analysis.md), try `lss local inspect csv samples.csv temperature`, `lss local inspect stl part.stl --near 6 2 0`, `lss local inspect python sample.py` or `lss local math integrate 'x**2*sin(x)'`.
 
+## Find nearby places offline
+
+Build a point index once from a CSV you trust. This example looks across the international date line for a place whose name or category matches “cafe”. The sample coordinates are fictional.
+
+```sh
+mkdir -m 700 places
+lss local places index places/map.db <<'CSV'
+name,latitude,longitude,region,kind
+Harbor,0,179.99,East,park
+North Pier,0,-179.99,West,café
+CSV
+printf '%s\n' '{"latitude":0,"longitude":179.99,"radius_km":3,"query":"cafe"}' |
+  lss local places find places/map.db
+```
+
+Use `stream` in place of `find` to send one JSON object per line. Each lookup reopens the file read-only. Use decimal degrees with latitude from -90 to 90 and longitude from -180 to 180. Set `radius_km` from 0 to 20100. The default is the five nearest points. Set `limit` from 1 to 20 or `sort` to `name` for alphabetical order. All words of an optional query must occur as substrings in the combined name, region and kind after case and accent folding. Omit the query for all points in range.
+
+Each hit includes the CSV line number, original coordinates and approximate great-circle distance in kilometers on a sphere of radius 6371 km. Check the source before using a location. Distances ignore roads, terrain and elevation. Names can repeat. Equal distances use file order. A true `more` indicates further matches. Very broad searches can touch the whole index.
+
+Use Python with SQLite RTree and a private directory you own. The index is unencrypted. Choose a fresh filename for every build. Keep the file and directory private and stable. The UTF-8 header must contain `name`, `latitude` and `longitude` in any order. Optional columns are `region`, `kind` and `aliases`. Use one point per line, up to a million points and 128 MiB. Name, region and kind together can use 256 UTF-8 bytes. Each CSV line and each JSON request can use 4096 bytes including its line ending.
+
+Add alternate names such as `"München,慕尼黑"` in the aliases column for Munich. Search also checks these words. A hit with `alias_match: true` needed the alternate text to match. The index stores the folded names. Results display the primary name and source line.
+
+The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
+
 ## Give an agent read access
 
 The full MCP server offers `local_find` only when the operator supplies a valid library on Unix. Compact mode stays unchanged. The same policy applies to the SDK's `localFind`. Use an absolute path to a trusted CLI in `LSS_BIN`. Map short IDs to stable regular files in a private environment variable. Only share resources you intend the agent and its host to see.
@@ -52,5 +77,8 @@ export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx
 | csv | csv | Exact column name, including spaces at either end |
 | stl or python | Same as kind | Omit |
 | math | diff, integrate, series or factor | Expression in x |
+| places | places | Optional place words. Include a `near` object. |
+
+For a private places index add `"map":{"kind":"places","path":"/library/places/map.db"}` to the library. An agent can call `local_find` with `{"operation":"places","resource":"map","query":"cafe","near":{"latitude":0,"longitude":179.99,"radius_km":3,"limit":5,"sort":"distance"}}`. Only the operator can build an index. An approved agent can read locations throughout that file.
 
 An agent can call `local_find` with `{"resource":"launch","operation":"events","query":"engine nozzles firing"}`. IDs use letters, digits and underscores. The operator creates indexes and exports with the CLI. Keep the allowlist private and treat all returned data as untrusted. Local calls bypass the HTTP server, allow two active lookups per process, and stop after 30 seconds or 64 KiB per output stream. The framed result must also fit 64 KiB.

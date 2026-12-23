@@ -15,6 +15,8 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
+    /// Index CSV or search nearby points offline. Use index, find or stream DB with stdin.
+    Places,
 }
 
 pub fn error() -> i32 {
@@ -50,6 +52,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
+        Tool::Places => include_str!("local/places.py"),
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
         .then(|| std::env::var_os("LSS_MEDIA_PYTHON"))
@@ -71,7 +74,11 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     ])
     .args(args)
     .env_remove("FFREPORT")
-    .stdin(Stdio::null())
+    .stdin(if matches!(tool, Tool::Places) {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    })
     .stderr(Stdio::null());
     // Keep one PID so the client deadline also stops the interpreter.
     #[cfg(unix)]
