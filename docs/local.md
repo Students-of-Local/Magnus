@@ -64,6 +64,31 @@ Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra preci
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 
+## Find trails near a point
+
+Import an approved GPX file with `lss local places trails walks/paths.db < my-walks.gpx`. Or try a trail that crosses the search area with both recorded points outside it.
+
+```sh
+mkdir -m 700 walks
+lss local places trails walks/paths.db <<'GPX'
+<gpx xmlns="http://www.topografix.com/GPX/1/1" version="1.1" creator="example">
+  <trk><name>Crête du Lac</name><type>walk</type><trkseg>
+    <trkpt lat="0" lon="-0.02"/><trkpt lat="0" lon="0.02"/>
+  </trkseg></trk>
+</gpx>
+GPX
+printf '%s\n' '{"latitude":0,"longitude":0,"radius_km":0.1,"query":"crete walk"}' |
+  lss local places trail walks/paths.db
+```
+
+Use the same private directory, coordinate, radius, sort and limit rules as places. Search the name, type and full description together. Apostrophes inside words are optional, so `St John's` also matches `St Johns`. Each matching track or route appears once, at its closest point. `trail` counts tracks and routes in file order, including empty ones. `section` counts track segments, or is 1 for a route. `point` identifies the start of the matched leg or a lone sample. All three count from 1. Use them to reopen the source when `description_truncated` is true.
+
+The index joins consecutive samples with short great-circle arcs and keeps separate track segments disconnected. `length_km` adds those arcs, ignoring elevation. Radius tests allow one micrometer of rounding error. Ranking treats distances within one micrometer of zero as zero and rounds other distances to the nearest micrometer. Ties use file, section and point order. Reported distances round to the nearest millimeter. Actual accuracy depends on the source. A nearby point may be far from the trailhead. Check access and current conditions separately.
+
+Use GPX 1.0 or 1.1 tracks or routes. Standalone waypoints, extensions and empty tracks are skipped. The importer rejects DTDs, an empty index, legs over 100 km, more than 50000 tracks and routes, more than 250000 points or files over 32 MiB. Each track or route allows 4096 UTF-8 bytes across name, type and description. The name and type together can use 240 bytes. The description preview uses the remaining space within those 240 bytes.
+
+Keep namespace URIs within 256 UTF-8 bytes, XML depth and attributes per element within 64, and individual tags and comments small. The parser stops if more than 16 KiB of unfinished XML remains after a read.
+
 ## Plan a trip offline
 
 Use a trusted network for one travel mode. Build it once from directed road or trail segments. Include both directions only when both are allowed. This example has a short path through node 2 and a longer, faster path straight to node 3.
@@ -107,6 +132,9 @@ export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx
 | math | diff, integrate, series or factor | Expression in x |
 | places | places | Optional place words. Include a `near` object. |
 | roads | route | Omit. Include a `trip` object. |
+| trails | trail | Optional trail words. Include one `near` object. |
+
+For trails, add `"hikes":{"kind":"trails","path":"/library/walks/paths.db"}` to the library. Call `local_find` with `{"operation":"trail","resource":"hikes","query":"crete","near":{"latitude":0,"longitude":0,"radius_km":0.1}}`. The host can see the request and the agent can search the entire approved file.
 
 For routing, add `"paths":{"kind":"roads","path":"/library/routes/map.db"}` to the library. Call `local_find` with `{"operation":"route","resource":"paths","trip":{"stops":[{"latitude":0,"longitude":0},{"latitude":0,"longitude":0.002}]}}`. The agent can query the entire approved network. Its host can see the stops and route.
 

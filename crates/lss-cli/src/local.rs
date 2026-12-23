@@ -15,7 +15,7 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
-    /// Offline GPS search and routing. Use index, find, stream, roads or route DB with stdin.
+    /// Offline GPS. Use index/find/stream for places, roads/route for trips or trails/trail for GPX.
     Places,
 }
 
