@@ -291,6 +291,18 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
+### Find a book, recording or film by file format
+
+```sh
+lss search --sources archive --json 'identifier:songsfromalicein36308gut ext:epub'
+lss search --sources archive_audio 'Beethoven filetype:mp3'
+lss search --sources archive_video 'Prelinger filetype:mp4'
+```
+
+Internet Archive results link to the catalog record. Look in `meta.file_formats` for recognized editions and media formats, including PDF, EPUB, MP3, MP4 and captions. Encrypted format labels alone do not qualify. Check the record for access and license terms.
+
+Give `filetype:` or `ext:` an extension such as `pdf`. Search looks for that format in filenames, bracketed title labels such as `[PDF]`, recognized MIME types and provider file links. A format match is a lead. Search does not download the file or verify its contents.
+
 ### Search one section of a public manual
 
 ```sh

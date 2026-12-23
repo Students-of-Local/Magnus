@@ -424,8 +424,7 @@ pub async fn meta_search(
             &sources.join(","),
             &opts.limit.to_string(),
             opts.time_range.as_deref().unwrap_or(""),
-            &parsed_q.site_cache_key(),
-            parsed_q.filetype.as_deref().unwrap_or(""),
+            &parsed_q.filter_cache_key(),
             if opts.hidden_gems { "1" } else { "0" },
             if opts.rerank_with_liquid { "1" } else { "0" },
             if opts.with_highlights { "1" } else { "0" },
@@ -1567,7 +1566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn site_paths_filter_before_ranking() {
+    async fn site_paths_filter_before_fusion_and_preserve_source_ranks() {
         let hit = |section| {
             mk_hit(
                 "map",
@@ -1587,7 +1586,60 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].url, "https://example.org/roads/map");
         assert_eq!(hits[1].url, "https://example.org/atlas/map");
-        assert!(hits[0].score > hits[1].score);
+        // Source ranks three and four retain their weight after exclusions.
+        let boost = 0.45 + 1.35;
+        assert_eq!(hits[0].score, (1.0 / 63.0) * boost);
+        assert_eq!(hits[1].score, (1.0 / 64.0) * boost);
+    }
+
+    #[tokio::test]
+    async fn file_formats_and_paths_isolate_search_cache() {
+        if std::env::var_os("LSS_FORMAT_FIXTURE").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "search::tests::file_formats_and_paths_isolate_search_cache",
+                ])
+                .env("LSS_FORMAT_FIXTURE", "1")
+                .env("LSS_SOURCES_FILE", dir.path().join("absent.json"))
+                .env("LSS_CACHE_DIR", dir.path())
+                .env("LSS_NO_CACHE", "0")
+                .status()
+                .unwrap();
+            assert!(run.success());
+            assert!(dir.path().read_dir().unwrap().next().is_some());
+            return;
+        }
+        // An unregistered provider cannot contact the network on a miss.
+        let mut opts = SearchOptions {
+            sources: vec!["fixture".into()],
+            include_domains: vec!["example.org/a/".into()],
+            filetype: Some("pdf".into()),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let cold = meta_search("map", &cfg, None, &opts).await.unwrap();
+        assert!(!cold.cached);
+        let key = |filters: &[&str]| {
+            let parts = [&["map", "fixture", "12", ""][..], filters, &["0"; 3]].concat();
+            cache::cache_key("search", &parts)
+        };
+        for legacy in [
+            key(&["example.org/a/", "", "pdf"]),
+            key(&[r#"[["example.org/a/"],[]]"#, "pdf"]),
+        ] {
+            cache::put_cached(&legacy, &cold, 60);
+            assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        }
+        let new = key(&[r#"[["example.org/a/"],[],"pdf"]"#]);
+        cache::put_cached(&new, &cold, 60);
+        assert!(meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        opts.include_domains[0] = "example.org/b/".into();
+        assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        opts.include_domains[0] = "example.org/a/".into();
+        opts.filetype = Some("epub".into());
+        assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
     }
 
     #[tokio::test]
