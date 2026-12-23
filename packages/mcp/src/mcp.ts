@@ -1,3 +1,4 @@
+import { exportRequest } from "./export.js";
 import { localFields, localLibrary } from "./local.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -28,6 +29,15 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
     }, async input => {
       const receipt = await client.save(input);
       return { content: [{ type: "text", text: wrapUntrustedPayload("save", receipt) }] };
+    });
+  }
+  if (client.exportEnabled) {
+    server.registerTool("local_export", {
+      description: "On request, export a scan (OCR PDF, image or ruled table) or a clip (WAV or silent MP4). Use page and pages (1 to 6) or start_ms and end_ms (up to 120 seconds). Returns filenames relative to the approved export folder.",
+      inputSchema: exportRequest,
+    }, async input => {
+      const receipt = await client.localExport(input);
+      return { content: [{ type: "text", text: wrapUntrustedPayload("local", receipt) }] };
     });
   }
   if (options.compact) return compactTools(server, client);

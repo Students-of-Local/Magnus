@@ -99,6 +99,8 @@ def spreadsheet(text):
 
 
 def write_words(path):
+    # Keep the raw OCR alongside a reading copy. Paragraph IDs restart at block boundaries.
+    reading, paragraph, previous_line = [], None, None
     lines = path.read_text(encoding="utf8").splitlines()
     with path.open("w", newline="", encoding="utf8") as f:
         writer = csv.writer(f, delimiter="\t")
@@ -107,6 +109,21 @@ def write_words(path):
             if len(fields) != 12:
                 raise Failure("Malformed OCR word coordinates.")
             writer.writerow([*fields[:-1], spreadsheet(fields[-1])])
+            word = fields[-1].strip()
+            if fields[0] != "5" or not word:
+                continue
+            group, number = fields[1:4], fields[4]
+            if reading:
+                if group != paragraph:
+                    reading.append("\n\n")
+                elif number != previous_line and reading[-1].endswith(("-", "\u00ad")):
+                    # Only a discretionary hyphen can safely disappear.
+                    reading[-1] = reading[-1].removesuffix("\u00ad")
+                else:
+                    reading.append(" ")
+            reading.append(word)
+            paragraph, previous_line = group, number
+    return "".join(reading)
 
 
 def cells(image, dest, lang):
@@ -169,7 +186,7 @@ def export(a, work):
                 data=b"P5\n32 32\n255\n" + b"\xff" * 1024)
     report = dict(source_sha256=digest, box_1000=a.box, pages=[], lang=a.lang,
                   notice="Check machine text, omissions and cell positions against the scan.")
-    texts, parts, empty = [], [], []
+    texts, parts, empty, reading = [], [], [], []
     total = 0
     for n in range(a.page, a.page + a.pages):
         if pdf:
@@ -208,7 +225,7 @@ def export(a, work):
             tsv = stem.with_suffix(".tsv")
             if tsv.stat().st_size > 8 * MIB or stem.with_suffix(".txt").stat().st_size > MIB:
                 raise Failure("Too much text. Choose a smaller box.")
-            write_words(tsv)
+            reading.append(write_words(tsv))
             parts.append(stem.with_suffix(".pdf"))
             texts.append(stem.with_suffix(".txt").read_text(encoding="utf8"))
             if not texts[-1].strip():
@@ -221,6 +238,7 @@ def export(a, work):
         if not re.search(rb"^Pages:\s+" + str(a.pages).encode() + rb"\s*$", metadata, re.M):
             raise Failure("Searchable PDF page count mismatch.")
         (dest / "transcript.txt").write_text("\n\f\n".join(texts), encoding="utf8")
+        (dest / "reading.txt").write_text("\n\f\n".join(reading), encoding="utf8")
         report["empty_ocr_pages"] = empty
     now = a.source.lstat()
     if not os.path.samestat(now, info) or now.st_mtime_ns != info.st_mtime_ns or now.st_size != info.st_size:

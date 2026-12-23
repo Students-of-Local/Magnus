@@ -34,6 +34,18 @@ def scan(word):
     return page
 
 
+def test_reading_copy(root):
+    path = root / "layout.tsv"
+    rows = [(1, 1, 1, "low-"), (1, 1, 2, "income"), (1, 1, 2, "scholar\u00ad"),
+            (1, 1, 3, "ships"), (1, 1, 4, "available"), (1, 2, 1, "Second-"),
+            (2, 2, 2, "column"), (2, 2, 2, "=test"), (2, 2, 2, "well-"), (2, 2, 2, "known"),
+            (2, 2, 2, "same\u00ad"), (2, 2, 2, "line")]
+    path.write_text("".join(f"5\t1\t{b}\t{p}\t{n}\t1\t0\t0\t1\t1\t90\t{w}\n"
+                            for b, p, n, w in rows), encoding="utf8")
+    assert runpy.run_path(str(SCRIPT))["write_words"](path) == (
+        "low-income scholarships available\n\nSecond-\n\ncolumn =test well- known same\u00ad line")
+
+
 def test_quoted_word(root):
     path = root / "words.tsv"
     path.write_text('1\t'*11 + '"=1+1"\n' + '2\t'*11 + '=1+1\n')
@@ -81,6 +93,7 @@ def check(root):
         word = next(r for r in csv.DictReader(f, delimiter="\t") if r["text"] == "ORANGE")
     assert 420 < int(word["left"]) < 520 and 300 <= int(word["top"]) < 420
     assert b"PLANET" in (out / "transcript.txt").read_bytes()
+    assert (out / "reading.txt").read_text().split("\f")[1].strip() == "PLANET"
     capture(src, out, fails=True)
     artifacts = {p.name for p in out.iterdir()} - {"provenance.json"}
     assert set(proof["outputs"]) == artifacts and len(artifacts) == result["files"]
@@ -146,4 +159,5 @@ if __name__ == "__main__":
         check(Path(tmp))
         check_rollback(Path(tmp))
         test_quoted_word(Path(tmp))
+        test_reading_copy(Path(tmp))
     print("Capture passed on synthetic pages, crops, ruled cells, invalid inputs and retry.")
