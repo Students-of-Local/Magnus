@@ -302,7 +302,7 @@ For a known API symbol, start with the documentation index. For a particular edi
 
 A bare domain includes subdomains. Use a full HTTP or HTTPS prefix to require the same scheme, host and port. Paths are case-sensitive. End a directory with `/` so `/guide/` skips `/guides/`. Use `%20` for spaces. Leave credentials, query strings, fragments and parent segments out of the filter.
 
-Magnus accepts any included prefix and drops matches for any exclusion. The same rules apply to `--include-domains` and `--exclude-domains`. Web engines receive your public query. Magnus checks the links they return before ranking, even when a provider ignores the filters. A missing result can mean the provider never returned that page.
+A result can match any included prefix. Exclusions always win. The same rules apply to `--include-domains` and `--exclude-domains`. Web engines receive your public query. The CLI checks returned links before ranking them, even when a provider ignores the filters. A missing result can mean the provider never returned that page.
 
 ### Look up a phase temperature
 
