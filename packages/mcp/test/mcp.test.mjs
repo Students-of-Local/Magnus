@@ -1199,12 +1199,17 @@ test("GPX searches follow arcs, keep sections separate and group before limiting
   const route = '<rte><name>Alpine</name><rtept lat="89.8" lon="0"/><rtept lat="89.8" lon="180"/></rte>';
   const xml = gpx('<wpt lat="0" lon="0"/>' + cross + track(section(tag(0.001, 0), tag(0.001, 0))) +
     gap + route + track(section(tag(0, 179.9), tag(0, -179.9))) + "<extensions>" + cross + "</extensions>");
+  const leg = km => track(section(tag(0, 0), tag(0, km * 180 / (Math.PI * 6371))));
+  const labeled = (n, d) => `<trk><name>${"é".repeat(n)}</name><desc>${"x".repeat(d)}</desc>${section(tag(0, 0))}</trk>`;
   for (const bad of [gpx(""), '<!DOCTYPE gpx [<!ENTITY x "PRIVATE">]>' + xml,
+      gpx(leg(100.001)), gpx(labeled(121, 0)), gpx(labeled(120, 3857)),
+      gpx(cross + "<a>".repeat(64) + "</a>".repeat(64)), gpx(cross + "<trk/>".repeat(50000)),
       gpx(cross + track(section(tag("NaN", 1)))), gpx(cross + track(section('<trkpt lat="0"/>'))),
       gpx(track(section(tag(0, 0), tag(0, 180)))), xml + "<broken>", "<other>" + cross + "</other>"]) {
     run("trails", bad, true);
     assert(!existsSync(db));
   }
+  assert.equal(run("trails", gpx(leg(99.999) + labeled(120, 3856)), false, db + "bounds").indexed, 2);
   assert.equal(run("trails", xml).indexed, 5);
   run("trails", xml, true);
   const near = { latitude: 0, longitude: 0, radius_km: 1 };
@@ -1224,6 +1229,22 @@ test("GPX searches follow arcs, keep sections separate and group before limiting
   assert.deepEqual(find({ radius_km: 20100, limit: 2 }).hits, two.hits);
   assert.equal(find({ radius_km: 20100, limit: 2 }).more, true);
   assert.equal(find({ radius_km: 20100, query: "alpine" }).hits[0].name, "Alpine");
+  const crossing = section(tag(0, 89.9), tag(0, 90.1));
+  const atCenter = section(tag(0, 90));
+  const ties = gpx(track(crossing) + track(atCenter) + track(crossing + atCenter));
+  run("trails", ties, false, db + "ties");
+  const tied = params => run("trail", JSON.stringify({ ...near, longitude: 90, radius_km: 0, ...params }), false, db + "ties");
+  assert.equal(tied({ limit: 1 }).hits[0].trail, 1);
+  assert.deepEqual(tied({}).hits.map(h => [h.trail, h.section]), [[1, 1], [2, 1], [3, 1]]);
+  assert.deepEqual(tied({ sort: "name" }).hits, tied({}).hits);
+  const far = [tag(0, 180), tag(0, 179.9999999)];
+  run("trails", gpx(track(section(...far)) + track(section(...far.reverse()))), false, db + "far");
+  const opposite = run("trail", JSON.stringify({ ...near, radius_km: 20015.08679 }), false, db + "far");
+  assert.deepEqual(opposite.hits.map(h => h.longitude), [179.9999999, 179.9999999]);
+  const ns = n => gpx(cross + `<extensions xmlns:x="urn:${"a".repeat(n)}" x:a="x"/>`);
+  run("trails", ns(252), false, db + "ns");
+  run("trails", ns(253), true, db + "badns");
+  assert(!existsSync(db + "badns"));
   const short = gpx("<trk/>" + track(section(tag(48.12, 0), tag(48.1200001, 0))));
   assert.equal(run("trails", short, false, db + "short").indexed, 1);
   const midpoint = JSON.stringify({ ...near, latitude: 48.12000005, radius_km: 0 });
@@ -1245,7 +1266,21 @@ test("GPX searches follow arcs, keep sections separate and group before limiting
   const probe = spawnSync("python3", ["-I", "-c", `
 import pathlib, runpy, sqlite3, sys
 from unittest.mock import patch
-query = runpy.run_path(sys.argv[1])["nearby"]
+module = runpy.run_path(sys.argv[1])
+query = module["nearby"]
+if sys.platform.startswith("linux"):
+    import io, resource
+    resource.setrlimit(resource.RLIMIT_AS, (128 << 20, 128 << 20))
+    xml = '<gpx><extensions xmlns:x="' + 'a' * (1 << 20) + '" '
+    xml += ' '.join('x:p%d="1"' % i for i in range(4096)) + '/></gpx>'
+    stream = io.BytesIO(xml.encode())
+    with patch.object(sys, "stdin", io.TextIOWrapper(stream)), sqlite3.connect(":memory:") as db:
+        try:
+            module["build_trails"](db)
+        except ValueError:
+            assert stream.tell() < 65536
+        else:
+            raise AssertionError("oversized markup accepted")
 ticks, connect = [], sqlite3.connect
 def trace(*args, **kw):
     db = connect(*args, **kw)

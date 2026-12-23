@@ -234,14 +234,20 @@ def build_trails(db):
             count += 1
         stack.pop()
 
-    parser = expat.ParserCreate(namespace_separator="}")
+    # Bound namespace expansion before Expat hands Python a dictionary
+    # of expanded attribute names. Do not retain a table of interned names.
+    parser = expat.ParserCreate(namespace_separator="}", intern=None)
+    parser.StartNamespaceDeclHandler = lambda _, uri: require(len((uri or "").encode()) <= 256)
     parser.StartDoctypeDeclHandler = lambda *_: require(False)
     parser.StartElementHandler, parser.EndElementHandler, parser.CharacterDataHandler = start, end, chars
     used = 0
-    while block := sys.stdin.buffer.read(65536):
+    while block := sys.stdin.buffer.read(8192):
         used += len(block)
         require(used <= 32 * 1024**2)
         parser.Parse(block, False)
+        # At most 16 KiB of unfinished markup plus the next 8 KiB block
+        # can contribute attributes to a single start tag.
+        require(used - parser.CurrentByteIndex <= 16384)
     parser.Parse(b"", True)
     require(total > 0)
     return count
@@ -288,8 +294,15 @@ def bounds(center, radius):
 def closest(center, p, q):
     # Resolve the query in the plane of the minor arc. When its projection
     # falls beyond the segment, the closest endpoint wins.
+    opposite = tuple(-x for x in center)
+
+    def half_angle(x):
+        # The chord alone loses precision near the antipode.
+        return math.atan2(math.dist(x, center), math.dist(x, opposite))
+
     u, v = unit(*p), unit(*q)
-    w = min((u, v), key=lambda x: math.dist(center, x))
+    first, last = half_angle(u), half_angle(v)
+    best, w = (first, u) if first <= last else (last, v)
     chord = math.dist(u, v)
     if chord > 1e-14:
         # Project the actual difference. On short arcs, substituting the
@@ -302,9 +315,10 @@ def closest(center, p, q):
         angle = math.atan2(sum(a*b for a, b in zip(center, t)), sum(a*b for a, b in zip(center, u)))
         if 0 < angle < 2 * math.asin(chord / 2):
             candidate = tuple(a*math.cos(angle) + b*math.sin(angle) for a, b in zip(u, t))
-            if math.dist(center, candidate) < math.dist(center, w):
-                w = candidate
-    km = 2 * R * math.atan2(math.dist(w, center), math.hypot(*(a+b for a, b in zip(w, center))))
+            projected = half_angle(candidate)
+            if projected < best:
+                best, w = projected, candidate
+    km = 2 * R * best
     lat = math.degrees(math.atan2(w[2], math.hypot(*w[:2])))
     lon = math.degrees(math.atan2(w[1], w[0]))
     return km, lat, lon
@@ -337,7 +351,9 @@ def trail_matches(db, center, radius, words, order, limit):
         km, lat, lon = closest(center, (a, b), (c, d))
         if km > radius + 1e-9:
             continue
-        rank = (km, section, point)
+        # An interpolated crossing can differ from an exact sample by
+        # floating-point noise. Use the same micrometer key at both levels.
+        rank = (0. if km <= 1e-9 else round(km, 9), section, point)
         if trail not in nearest or rank < nearest[trail][0]:
             remaining = 240 - len(name.encode()) - len(kind.encode())
             preview = desc.encode()[:remaining].decode(errors="ignore")
