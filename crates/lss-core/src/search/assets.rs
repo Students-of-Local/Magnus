@@ -415,7 +415,7 @@ pub async fn search_archive_media(
     }
     let scoped_q = format!("({clean_query}) AND mediatype:{mt}");
     let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=licenseurl&rows={}&page=1&output=json",
+        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=licenseurl&fl[]=format&rows={}&page=1&output=json",
         urlencoding_component(&scoped_q),
         limit.clamp(1, 25)
     );
@@ -499,6 +499,7 @@ pub fn parse_archive_media_json(val: &Value, mt: &str, limit: usize) -> Vec<Sear
         let license = license_url.as_deref().and_then(archive_license_label);
 
         let mut meta = BTreeMap::new();
+        super::archives::add_formats(doc, &mut meta);
         meta.insert("identifier".to_string(), Value::from(id));
         meta.insert("mediatype".to_string(), Value::from(mt));
         meta.insert(

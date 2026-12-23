@@ -87,6 +87,47 @@ pub fn parse_wikileaks_html(html: &str, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
+// Only expose known renditions. Catalogs also list thumbnails, processing logs
+// and restricted derivatives. Never infer a plain PDF from an encrypted label.
+pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
+    let Some(raw) = doc.get("format") else {
+        return;
+    };
+    let labels = raw
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(raw));
+    let mut formats = Vec::new();
+    for label in labels.iter().take(128).filter_map(Value::as_str) {
+        if label.len() > 48 {
+            continue;
+        }
+        let ext = match label.trim().to_ascii_lowercase().as_str() {
+            "pdf" | "text pdf" | "image pdf" | "additional text pdf" => "pdf",
+            "epub" => "epub",
+            "mobi" => "mobi",
+            "text" | "djvutxt" => "txt",
+            "mp3" | "vbr mp3" | "64kbps mp3" | "128kbps mp3" => "mp3",
+            "mpeg-4 audio" => "m4a",
+            "ogg vorbis" => "ogg",
+            "flac" => "flac",
+            "wave" | "wav" => "wav",
+            "mpeg4" | "512kb mpeg4" | "mp4" => "mp4",
+            "webm" => "webm",
+            "quicktime" => "mov",
+            "subrip" => "srt",
+            "web video text tracks" => "vtt",
+            _ => continue,
+        };
+        if !formats.contains(&ext) {
+            formats.push(ext);
+        }
+    }
+    if !formats.is_empty() {
+        meta.insert("file_formats".into(), serde_json::json!(formats));
+    }
+}
+
 /// Internet Archive full-text & media catalog search (books, PDFs, audio, video, datasets, leaks).
 pub async fn search_internet_archive(
     client: &Client,
@@ -94,7 +135,7 @@ pub async fn search_internet_archive(
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
     let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&rows={}&page=1&output=json",
+        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=format&rows={}&page=1&output=json",
         urlencoding_component(query),
         limit.clamp(1, 30)
     );
@@ -117,6 +158,10 @@ pub async fn search_internet_archive(
         source_name: "archive.org".to_string(),
         message: e.to_string(),
     })?;
+    Ok(parse_catalog(&val, limit))
+}
+
+fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(docs) = val
         .get("response")
@@ -134,6 +179,7 @@ pub async fn search_internet_archive(
                 .and_then(|v| v.as_str())
                 .unwrap_or("texts");
             let mut meta = BTreeMap::new();
+            add_formats(doc, &mut meta);
             meta.insert("mediatype".to_string(), Value::from(mediatype));
             meta.insert(
                 "download_index".to_string(),
@@ -153,7 +199,24 @@ pub async fn search_internet_archive(
             });
         }
     }
-    Ok(hits)
+    hits
+}
+
+#[test]
+fn file_formats_match_books_by_catalog_evidence() {
+    let page = serde_json::json!({"response":{"docs":[
+        {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index"]},
+        {"identifier":"manual.pdf", "format":["ACS Encrypted PDF","Item Tile"]},
+    ]}});
+    let hits = parse_catalog(&page, 2);
+    let q = super::operators::ParsedQuery::parse("atlas filetype:pdf", &[], &[], None);
+    assert_eq!(
+        hits[0].meta["file_formats"],
+        serde_json::json!(["pdf", "epub"])
+    );
+    assert_eq!(hits[0].url, "https://archive.org/details/atlas");
+    assert!(q.matches_hit(&hits[0]));
+    assert!(!q.matches_hit(&hits[1]));
 }
 
 /// Wayback Machine CDX lookup for historical or deleted snapshots of a URL or domain.

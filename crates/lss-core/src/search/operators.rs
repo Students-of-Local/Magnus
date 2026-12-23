@@ -107,47 +107,32 @@ impl ParsedQuery {
             .any(String::is_empty)
     }
 
-    pub(super) fn site_cache_key(&self) -> String {
+    pub(super) fn filter_cache_key(&self) -> String {
         // A comma can itself be part of a path. Keep list boundaries unambiguous.
-        serde_json::to_string(&(&self.include_domains, &self.exclude_domains)).unwrap()
+        serde_json::to_string(&(&self.include_domains, &self.exclude_domains, &self.filetype))
+            .unwrap()
     }
 
     /// Enforce the same filters for fallback selection, ranking and direct sources.
     pub fn matches_hit(&self, hit: &SearchHit) -> bool {
-        if !self.include_domains.is_empty() || !self.exclude_domains.is_empty() {
-            let Ok(url) = Url::parse(&hit.url) else {
+        if self.filetype.is_some()
+            || !self.include_domains.is_empty()
+            || !self.exclude_domains.is_empty()
+        {
+            let Some(url) = web_url(&hit.url) else {
                 return false;
             };
-            if !self.valid_sites()
-                || !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
+            if !self.valid_sites() {
                 return false;
             }
             let path = path_key(url.path());
             let matches = |site: &String| site_matches(&url, &path, site);
             if (!self.include_domains.is_empty() && !self.include_domains.iter().any(matches))
                 || self.exclude_domains.iter().any(matches)
-            {
-                return false;
-            }
-        }
-
-        if let Some(ft) = self.filetype.as_deref() {
-            let url_lower = hit.url.to_ascii_lowercase();
-            let title_lower = hit.title.to_ascii_lowercase();
-            let dot_ext = format!(".{ft}");
-            let path_ext = format!("/{ft}/");
-            let meta_has_ft = hit
-                .meta
-                .values()
-                .filter_map(|v| v.as_str())
-                .any(|s| s.to_ascii_lowercase().contains(&dot_ext));
-            if !url_lower.contains(&dot_ext)
-                && !url_lower.contains(&path_ext)
-                && !title_lower.contains(&format!("[{ft}]"))
-                && !meta_has_ft
+                || self
+                    .filetype
+                    .as_deref()
+                    .is_some_and(|ext| !matches_format(hit, &url, &path, ext))
             {
                 return false;
             }
@@ -170,6 +155,98 @@ impl ParsedQuery {
 
         true
     }
+}
+
+fn web_url(raw: &str) -> Option<Url> {
+    Url::parse(raw).ok().filter(|u| {
+        matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none()
+    })
+}
+
+fn file_path(url: &Url, path: &str, ext: &str) -> bool {
+    if matches!(
+        url.host_str().map(|h| h.trim_end_matches('.')),
+        Some("archive.org" | "www.archive.org")
+    ) && (path.starts_with("/details/")
+        || path
+            .strip_prefix("/download/")
+            .is_some_and(|id| !id.contains('/')))
+    {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or_default();
+    // The publisher uses extensionless PDF routes, including versioned records.
+    if ext == "pdf"
+        && url.host_str() == Some("arxiv.org")
+        && let Some(id) = path.strip_prefix("/pdf/")
+        && super::archives::papers::lookup(id).is_some_and(|(found, _)| found == id)
+    {
+        return true;
+    }
+    // A compound suffix such as tar.gz can begin at any noninitial dot.
+    name.match_indices('.')
+        .any(|(i, _)| i > 0 && name[i + 1..].eq_ignore_ascii_case(ext))
+}
+
+fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
+    let field = |key: &str| hit.meta.get(key).and_then(|v| v.as_str());
+    let attachment =
+        |raw: &str| web_url(raw).is_some_and(|url| file_path(&url, &path_key(url.path()), ext));
+    if file_path(url, path, ext)
+        || field("asset_url").is_some_and(attachment)
+        || hit
+            .meta
+            .get("media_urls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|urls| urls.iter().filter_map(|v| v.as_str()).any(attachment))
+        || hit
+            .meta
+            .get("file_formats")
+            .and_then(|v| v.as_array())
+            .is_some_and(|formats| formats.iter().any(|v| v.as_str() == Some(ext)))
+        || hit.title.to_ascii_lowercase().contains(&format!("[{ext}]"))
+    {
+        return true;
+    }
+
+    // Only explicit rendition fields count. Generic links can lead to landing pages.
+    let link = match ext {
+        "pdf" => field("pdf_url"),
+        "epub" => field("epub_url"),
+        "txt" => field("text_url"),
+        "html" => field("html_url"),
+        "zip" => field("mp3_zip_url"),
+        _ => None,
+    };
+    if link.and_then(web_url).is_some() {
+        return true;
+    }
+    let Some(mime) = field("mime") else {
+        return false;
+    };
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        (ext, mime.as_str()),
+        ("pdf", "application/pdf")
+            | ("epub", "application/epub+zip")
+            | ("jpg" | "jpeg", "image/jpeg")
+            | ("png", "image/png")
+            | ("svg", "image/svg+xml")
+            | ("mp3", "audio/mpeg")
+            | ("mp4", "video/mp4")
+            | ("webm", "video/webm")
+            | ("ogg", "audio/ogg")
+            | ("flac", "audio/flac")
+            | ("wav", "audio/wav")
+            | ("txt", "text/plain")
+            | ("csv", "text/csv")
+            | ("html", "text/html")
+    )
 }
 
 /// Commit lookahead only at a closing quote, so a malformed phrase cannot
@@ -379,6 +456,88 @@ mod tests {
     }
 
     #[test]
+    fn file_formats_reject_decoys_and_accept_direct_or_catalog_evidence() {
+        let pdf = ParsedQuery::parse("map filetype:pdf", &[], &[], None);
+        for url in [
+            "https://host.pdf.example/doc",
+            "https://example.org/article?ref=a.pdf",
+            "https://example.org/page#a.pdf",
+            "https://example.org/guide.pdf.html",
+            "https://example.org/guide.pdf/intro",
+            "https://example.org/pdf/help",
+            "https://arxiv.org/pdf/help",
+            "https://user@example.org/guide.pdf",
+            "https://archive.org/details/title.pdf",
+            "https://archive.org/download/title.pdf",
+            "https://example.org/file.pdfx",
+            "https://host.test/.pdf",
+        ] {
+            assert!(!pdf.matches_hit(&sample_hit(url, "Map")), "{url}");
+        }
+        for url in [
+            "https://archive.org/download/item/map.pdf",
+            "https://arxiv.org/pdf/1706.03762v1",
+            "https://example.org/a%2EPd%46?view=1#page=8",
+        ] {
+            assert!(pdf.matches_hit(&sample_hit(url, "Map")), "{url}");
+        }
+        let mut h = sample_hit("https://example.org/a", "Map");
+        h.meta.insert(
+            "epub_url".into(),
+            "https://www.gutenberg.org/ebooks/11.epub3.images".into(),
+        );
+        assert!(ParsedQuery::parse("map ext:epub", &[], &[], None).matches_hit(&h));
+        h.meta.insert(
+            "license_url".into(),
+            "https://example.org/license.pdf".into(),
+        );
+        h.meta.insert("author".into(), "A.PDF".into());
+        h.meta.insert("mime".into(), "application/pdfx".into());
+        assert!(!pdf.matches_hit(&h));
+        h.meta
+            .insert("mime".into(), "Application/PDF; version=1.7".into());
+        assert!(pdf.matches_hit(&h));
+        h.meta.clear();
+        h.meta.insert(
+            "pdf_url".into(),
+            "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC1&blobtype=pdf".into(),
+        );
+        assert!(pdf.matches_hit(&h));
+        h.meta.clear();
+        h.meta.insert(
+            "asset_url".into(),
+            "https://cdn.example.org/audio.MP3?x=2".into(),
+        );
+        assert!(ParsedQuery::parse("map", &[], &[], Some(".MP3")).matches_hit(&h));
+        assert!(pdf.matches_hit(&sample_hit("https://example.org/doc", "[PDF] Map")));
+        assert!(
+            ParsedQuery::parse("map ext:tar.gz", &[], &[], None)
+                .matches_hit(&sample_hit("https://example.org/map.tar.gz", "Map"))
+        );
+    }
+
+    #[test]
+    fn file_formats_preserve_media_and_reject_misleading_catalog_labels() {
+        let response = serde_json::json!({"response":{"docs":[
+            {"identifier":"news", "format":["VBR MP3","Unknown","mp3",null,"JPEG Thumb","SubRip","MPEG4"]},
+            {"identifier":"music","format":"MPEG-4 Audio"},
+            {"identifier":"paper.pdf","format":["ACS Encrypted PDF","LCP Encrypted PDF", "EPUB",{"name":"Text PDF"}]}
+        ]}});
+        let hits = super::super::assets::parse_archive_media_json(&response, "movies", 3);
+        let accepts = |i: usize, q| ParsedQuery::parse(q, &[], &[], None).matches_hit(&hits[i]);
+        assert!(
+            accepts(0, "news ext:mp3") && accepts(0, "news ext:srt") && accepts(0, "news ext:mp4")
+        );
+        assert_eq!(hits[0].meta["file_formats"].as_array().unwrap().len(), 3);
+        assert!(accepts(1, "music filetype:m4a"));
+        assert!(!accepts(0, "news filetype:jpg"));
+        assert!(accepts(2, "book site:archive.org/details/ ext:epub"));
+        assert!(!accepts(2, "book site:archive.org/download/ ext:epub"));
+        assert!(!accepts(2, "book ext:pdf"));
+        assert_eq!(hits[2].meta["file_formats"], serde_json::json!(["epub"]));
+    }
+
+    #[test]
     fn site_paths_keep_cache_lists_distinct() {
         let parsed = |sites: &[&str]| {
             ParsedQuery::parse(
@@ -394,11 +553,11 @@ mod tests {
             parsed(&["example.org/"]),
             ParsedQuery::parse("map -site:example.org/Atlas/", &[], &[], None),
         ] {
-            assert_ne!(first.site_cache_key(), other.site_cache_key());
+            assert_ne!(first.filter_cache_key(), other.filter_cache_key());
         }
         assert_ne!(
-            parsed(&["example.org/a,b.test"]).site_cache_key(),
-            parsed(&["example.org/a", "b.test"]).site_cache_key()
+            parsed(&["example.org/a,b.test"]).filter_cache_key(),
+            parsed(&["example.org/a", "b.test"]).filter_cache_key()
         );
     }
 

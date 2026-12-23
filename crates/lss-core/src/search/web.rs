@@ -1007,6 +1007,14 @@ mod tests {
     }
 
     #[test]
+    fn file_formats_keep_web_fallback_for_false_extensions() {
+        let filters = crate::search::operators::ParsedQuery::parse("map ext:pdf", &[], &[], None);
+        let html = r#"<div class="result"><a class="result__a" href="https://example.org/map.pdf.html">Map</a></div>"#;
+        assert!(preferred_hits(html, 1, &filters).is_none());
+        assert!(preferred_hits(&html.replace(".html", ""), 1, &filters).is_some());
+    }
+
+    #[test]
     fn site_paths_keep_web_fallback_for_the_wrong_section() {
         let filters = crate::search::operators::ParsedQuery::parse(
             "manual site:example.org/docs/",
