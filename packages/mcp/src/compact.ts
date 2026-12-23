@@ -225,6 +225,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const details = opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
+            preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
             qualifications: z.string().max(600).safeParse(h.meta?.qualifications).data,
           } : catalog ? (kind === "standards" ? {} : { blob_sha: blob }) : kind === "music" ? {
             duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,

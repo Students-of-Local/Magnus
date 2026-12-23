@@ -82,6 +82,13 @@ fn courses(query: &str, body: &str) -> Option<Vec<SearchHit>> {
         return None;
     }
     let words = terms(query);
+    let numbers: Vec<_> = words
+        .windows(2)
+        .filter(|pair| {
+            pair[0].bytes().all(|c| c.is_ascii_digit())
+                && pair[1].starts_with(|c: char| c.is_ascii_digit())
+        })
+        .collect();
     let mut hits = Vec::new();
     let mut recognized = false;
     for name in root
@@ -99,7 +106,9 @@ fn courses(query: &str, body: &str) -> Option<Vec<SearchHit>> {
     {
         recognized = true;
         let title = terms(name);
-        if words.iter().all(|w| title.contains(w)) {
+        if numbers.iter().all(|pair| title.starts_with(pair))
+            && words.iter().all(|w| title.contains(w))
+        {
             hits.push(hit(
                 COURSES,
                 "course",
@@ -122,6 +131,27 @@ fn courses(query: &str, body: &str) -> Option<Vec<SearchHit>> {
     recognized.then_some(hits)
 }
 
+type Listing = (SearchHit, Option<NaiveDate>);
+
+fn date(raw: &str, format: &str) -> Option<Option<NaiveDate>> {
+    match raw {
+        "" | "--" | "TBD" => Some(None),
+        _ => Some(Some(NaiveDate::parse_from_str(raw, format).ok()?)),
+    }
+}
+
+fn award_date(node: Option<ElementRef<'_>>, format: &str) -> Option<Option<NaiveDate>> {
+    let Some(node) = node else { return Some(None) };
+    let mut raw = String::new();
+    for part in node.text() {
+        if raw.len() + part.len() > 64 {
+            return None;
+        }
+        raw.push_str(part);
+    }
+    date(raw.trim(), format)
+}
+
 fn text(node: ElementRef<'_>) -> String {
     node.text()
         .flat_map(str::split_whitespace)
@@ -138,7 +168,7 @@ fn first<'a>(row: ElementRef<'a>, css: &str) -> Option<ElementRef<'a>> {
 }
 
 // Simpler streams cells outside their table row. Join by row and column, never DOM order.
-fn grants(doc: &Html) -> Option<Vec<(SearchHit, String)>> {
+fn grants(doc: &Html) -> Option<Vec<Listing>> {
     // A cell may also be a placeholder. Only use a matching static fragment.
     let mut fragments = std::collections::HashMap::new();
     for node in doc.select(&selector("div[hidden][id^='S:']")) {
@@ -160,7 +190,11 @@ fn grants(doc: &Html) -> Option<Vec<(SearchHit, String)>> {
         value.starts_with('$').then_some(value)
     };
     let mut rows = std::collections::BTreeMap::new();
-    for node in doc.select(&selector("[data-testid^=responsive-data-]")) {
+    let fields = selector("[data-testid^=responsive-data-]");
+    for node in doc.select(&fields) {
+        if node.select(&fields).next().is_some() {
+            return None;
+        }
         let (row, col) = node
             .attr("data-testid")?
             .strip_prefix("responsive-data-")?
@@ -193,12 +227,12 @@ fn grants(doc: &Html) -> Option<Vec<(SearchHit, String)>> {
             _ => "Not specified".into(),
         };
         h.meta.insert("amount".into(), json!(clean(&range, 96)));
-        hits.push((h, text(date?)));
+        hits.push((h, award_date(date, "%b %e, %Y")?));
     }
     Some(hits)
 }
 
-fn scholarship(row: ElementRef<'_>) -> Option<(SearchHit, String)> {
+fn scholarship(row: ElementRef<'_>) -> Option<Listing> {
     let link = first(row, "a.mgpb-listing-item__heading")?;
     let url = link.attr("href")?;
     if !slug(
@@ -207,10 +241,14 @@ fn scholarship(row: ElementRef<'_>) -> Option<(SearchHit, String)> {
     ) {
         return None;
     }
-    let date = first(row, ".chip strong + span")?;
-    if text(first(row, ".chip strong")?) != "Deadline" {
-        return None;
-    }
+    let date = if let Some(chip) = first(row, ".chip") {
+        if text(first(chip, "strong")?) != "Deadline" {
+            return None;
+        }
+        Some(first(chip, "strong + span")?)
+    } else {
+        None
+    };
     let field = |key: &str| {
         row.select(&selector("dt"))
             .find(|n| text(*n) == key)
@@ -228,17 +266,26 @@ fn scholarship(row: ElementRef<'_>) -> Option<(SearchHit, String)> {
     )?;
     h.meta
         .insert("amount".into(), json!(clean(&field("Award Amount"), 96)));
-    Some((h, text(date)))
+    Some((h, award_date(date, "%B %e, %Y")?))
 }
 
-fn awards(source: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
+fn awards(source: &str, body: &str) -> Option<Vec<Listing>> {
     let doc = Html::parse_document(body);
     let (hits, empty, marker) = if source == GRANTS {
         (grants(&doc)?, "h3", "0 Opportunities")
     } else {
         let cards = selector("article.mgpb-listing-item--scholarship");
+        let mut hits = Vec::new();
+        for card in doc.select(&cards) {
+            if card.select(&cards).next().is_some() {
+                return None;
+            }
+            if let Some(hit) = scholarship(card) {
+                hits.push(hit)
+            }
+        }
         (
-            doc.select(&cards).filter_map(scholarship).collect(),
+            hits,
             ".mgpb-listing__no-results-copy h2",
             "No Search Results",
         )
@@ -246,7 +293,7 @@ fn awards(source: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
     (!hits.is_empty() || doc.select(&selector(empty)).any(|n| text(n) == marker)).then_some(hits)
 }
 
-fn jobs(query: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
+fn jobs(query: &str, body: &str) -> Option<Vec<Listing>> {
     let data: Value = serde_json::from_str(body).ok()?;
     let scope = board(query);
     let (rows, topic) = match scope {
@@ -283,7 +330,7 @@ fn jobs(query: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
             if row["posting_type"].as_str()? != "External" {
                 continue;
             }
-            let id = field("job_id");
+            let id = row["job_id"].as_str()?;
             if id.is_empty()
                 || id.len() > 10
                 || !id.bytes().all(|c| c.is_ascii_digit())
@@ -306,34 +353,46 @@ fn jobs(query: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
         let qualifications = field("minimum_qual_requirements");
         let skills = field("preferred_skills");
 
-        let evidence = if scope.is_some() {
+        if scope.is_some() {
             let haystack = format!("{title} {location} {description}").to_lowercase();
             if !topic_lower.split_whitespace().all(|w| haystack.contains(w)) {
                 continue;
             }
-            description
-        } else {
-            [description, skills, qualifications]
-                .into_iter()
-                .find(|s| pattern.is_match(s))
-                .unwrap_or(description)
-        };
-        let start = pattern.find(evidence).map_or(0, |m| m.start());
-        let start = evidence[..start]
-            .char_indices()
-            .rev()
-            .nth(55)
-            .map_or(0, |(i, _)| i);
-        let mut excerpt = evidence[start..].split_whitespace();
-        if start > 0 {
-            excerpt.next();
         }
-        let excerpt = excerpt.take(140).collect::<Vec<_>>().join(" ");
-        let mut h = hit(JOBS, "job", title, url, &format!("{location} · {excerpt}"))?;
+        let excerpt = |value: &str, limit| {
+            let pos = pattern.find(value).map_or(0, |m| m.start());
+            let start = value[..pos]
+                .char_indices()
+                .rev()
+                .nth(55)
+                .map_or(0, |(i, _)| i);
+            let start = if start == 0 {
+                0
+            } else {
+                value[start..pos]
+                    .find(char::is_whitespace)
+                    .map_or(pos, |i| start + i)
+            };
+            clean(
+                &value[start..]
+                    .split_whitespace()
+                    .take(140)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                limit,
+            )
+        };
+        let duties = excerpt(description, 500);
+        let location = clean(location, 80);
+        let mut h = hit(JOBS, "job", title, url, &format!("{location} · {duties}"))?;
         h.author = Some(clean(employer, 100));
         if !qualifications.is_empty() {
             h.meta
-                .insert("qualifications".into(), json!(clean(qualifications, 300)));
+                .insert("qualifications".into(), json!(excerpt(qualifications, 300)));
+        }
+        if pattern.is_match(skills) {
+            h.meta
+                .insert("preferred_skills".into(), json!(excerpt(skills, 180)));
         }
         if scope.is_none() {
             let (lo, hi, unit) = (
@@ -348,7 +407,7 @@ fn jobs(query: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
                 );
             }
         }
-        hits.push((h, deadline.to_owned()));
+        hits.push((h, date(deadline, "%d-%b-%Y")?));
     }
     hits.sort_by_key(|(h, _)| (!pattern.is_match(&h.title), !pattern.is_match(&h.snippet)));
     Some(hits)
@@ -361,24 +420,18 @@ pub(super) fn parse(
     body: &[u8],
 ) -> Option<Vec<SearchHit>> {
     let body = std::str::from_utf8(body).ok()?;
-    let (rows, format) = match source {
+    let rows = match source {
         COURSES => return courses(query, body),
-        GRANTS => (awards(source, body)?, "%b %e, %Y"),
-        SCHOLARSHIPS => (awards(source, body)?, "%B %e, %Y"),
-        JOBS => (jobs(query, body)?, "%d-%b-%Y"),
+        GRANTS | SCHOLARSHIPS => awards(source, body)?,
+        JOBS => jobs(query, body)?,
         _ => return None,
     };
     let mut hits = Vec::new();
-    for (mut h, raw) in rows {
-        let deadline = match raw.as_str() {
-            "" | "--" | "TBD" => "unknown".into(),
-            _ => {
-                let date = NaiveDate::parse_from_str(&raw, format).ok()?;
-                if date < today {
-                    continue;
-                }
-                date.to_string()
-            }
+    for (mut h, due) in rows {
+        let deadline = match due {
+            Some(day) if day < today => continue,
+            Some(day) => day.to_string(),
+            None => "unknown".into(),
         };
         h.meta.insert("deadline".into(), json!(deadline));
         hits.push(h);
@@ -394,6 +447,14 @@ mod tests {
     }
     #[test]
     fn scopes_and_encoding() {
+        for (source, key) in [
+            (GRANTS, "status=posted"),
+            (SCHOLARSHIPS, "_scholarship_status=open"),
+            (JOBS, "posting_type=External"),
+        ] {
+            assert!(request(source, "science").unwrap().contains(key));
+        }
+        assert!(request(JOBS, "42").unwrap().ends_with("&job_id=42"));
         let q = "art &status=closed+#";
         for source in [GRANTS, SCHOLARSHIPS, JOBS] {
             let url = Url::parse(&request(source, q).unwrap()).unwrap();
@@ -433,6 +494,11 @@ mod tests {
         let page = format!(
             "<table><tr>{cells}</tr></table><div hidden><div data-testid='responsive-data-2-5'>$750</div></div>"
         );
+        let extra = page
+            .replace("data-2-", "data-3-")
+            .replace("<td data-testid='responsive-data-3-0'>Jan 1, 2027</td>", "");
+        let both = lookup(GRANTS, "study", &format!("{page}{extra}")).unwrap();
+        assert_eq!(both[1].meta["deadline"], "unknown");
         let hits = lookup(GRANTS, "study", &page).unwrap();
         assert_eq!(hits[0].meta["amount"], "$50 to $750");
         let nested = page.replace("$750", "<template id='P:a'></template>")
@@ -459,6 +525,27 @@ mod tests {
         );
     }
     #[test]
+    fn reject_nested_and_oversized_dates() {
+        let cells = (0..80)
+            .map(|n| format!("<div data-testid='responsive-data-{n}-0'>"))
+            .collect::<String>();
+        let page = format!(
+            "<h3>0 Opportunities</h3>{cells}{}{}",
+            "x".repeat(8000),
+            "</div>".repeat(80)
+        );
+        assert!(lookup(GRANTS, "aid", &page).is_none());
+        let page = "<article class='mgpb-listing-item--scholarship'><div class='chip'><strong>Deadline</strong><span>January 1, 2027</span></div><a class='mgpb-listing-item__heading' href='https://scholarshipamerica.org/scholarship/test/'>Test</a></article>";
+        assert!(
+            lookup(
+                SCHOLARSHIPS,
+                "art",
+                &page.replace("January 1, 2027", &" ".repeat(6000))
+            )
+            .is_none()
+        );
+    }
+    #[test]
     fn scholarship_checks_dates_and_links() {
         let empty = "<div class='mgpb-listing__no-results-copy'><h2>No Search Results</h2><p>Try again.</p></div>";
         assert!(lookup(SCHOLARSHIPS, "art", empty).unwrap().is_empty());
@@ -466,6 +553,12 @@ mod tests {
         let card = r#"<article class="mgpb-listing-item--scholarship"><div class="chip"><strong>Deadline</strong><span>January 31, 2027</span></div>
         <a class="mgpb-listing-item__heading" href="https://scholarshipamerica.org/scholarship/art/">Art</a>
         <dl><dt>Award Amount</dt><dd>$500</dd><dt>Education Level</dt><dd>College</dd></dl></article>"#;
+        let undated = card.replace(
+            r#"<div class="chip"><strong>Deadline</strong><span>January 31, 2027</span></div>"#,
+            "",
+        );
+        let both = lookup(SCHOLARSHIPS, "art", &format!("{card}{undated}")).unwrap();
+        assert_eq!(both[1].meta["deadline"], "unknown");
         let hits = lookup(SCHOLARSHIPS, "art", card).unwrap();
         assert_eq!(hits[0].snippet, "College");
         assert_eq!(hits[0].meta["amount"], "$500");
@@ -475,6 +568,25 @@ mod tests {
                 .is_empty()
         );
         assert!(lookup(SCHOLARSHIPS, "art", &card.replace("art/", "..%2f/")).is_none());
+    }
+    #[test]
+    fn job_details_survive_a_qualification_match() {
+        let row=json!([{"posting_type":"External","business_title":"Inspector","job_id":"42","agency":"City","post_until":"01-JAN-2027","salary_range_from":"25","salary_range_to":"35","salary_frequency":"Hourly","job_description":"Inspect bridges","minimum_qual_requirements":"College","preferred_skills":"Surveying"}]).to_string();
+        let h = &lookup(JOBS, "college", &row).unwrap()[0];
+        assert!(h.snippet.contains("Inspect bridges"));
+        let skills = &lookup(JOBS, "surveying", &row).unwrap()[0];
+        assert_eq!(skills.meta["preferred_skills"], "Surveying");
+        assert!(skills.snippet.contains("Inspect bridges"));
+        assert_eq!(h.meta["qualifications"], "College");
+        assert_eq!(h.meta["amount"], "$25 to $35 Hourly");
+        assert_eq!(h.author.as_deref(), Some("City"));
+        assert!(
+            lookup(JOBS, "42", &row.replace("01-JAN-2027", "31-DEC-2026"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(lookup(JOBS, "43", &row).unwrap().is_empty());
+        assert!(lookup(JOBS, "42", &row.replace(r#""42""#, "42")).is_none());
     }
     #[test]
     fn jobs_surface_evidence_and_respect_visibility() {
@@ -508,7 +620,9 @@ mod tests {
                 format!("{MIT}18-06-linear-algebra/")
             );
         }
-        assert!(lookup(COURSES, "linear biology", &xml).unwrap().is_empty());
+        for q in ["linear biology", "18.18", "06.18", "18.18 linear"] {
+            assert!(lookup(COURSES, q, &xml).unwrap().is_empty());
+        }
         assert!(lookup(COURSES, "linear", &xml.replace("edu/", "edu.evil/")).is_none());
     }
 }
