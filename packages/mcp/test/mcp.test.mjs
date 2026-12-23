@@ -1093,7 +1093,7 @@ test("local trips follow directed edges and optimize only the middle stops", { s
     env: { LSS_LOCAL_LIBRARY: JSON.stringify({ map: { kind: "roads", path: db } }) } });
   const request = { resource: "map", operation: "route", trip: trip(1, 3) };
   assert.deepEqual((await sdk.localFind(request)).result, short);
-  for (const change of [{ near: {} }, { path: db }, { trip: undefined }])
+  for (const change of [{ near: { latitude: 1, longitude: 2, radius_km: 3 } }, { path: db }, { trip: undefined }])
     await assert.rejects(sdk.localFind({ ...request, ...change }));
   run("roads", header + Array.from({ length: 128 }, (_, i) => edge(i + 1, i + 2, 1, 2)).join(""), false, db + "long");
   for (const end of [128, 129]) {
@@ -1113,8 +1113,12 @@ test("local trips follow directed edges and optimize only the middle stops", { s
 import pathlib, runpy, sys
 route = runpy.run_path(sys.argv[1])["route"]
 req = dict(stops=[dict(latitude=0, longitude=n) for n in [1,3,2,1]], optimize=True)
-result = route(pathlib.Path(sys.argv[2]), req, budget=2)
+db = pathlib.Path(sys.argv[2])
+result = route(db, req, budget=5)
 assert result["status"] == "search_limit" and "order" not in result
+assert route(db, req, budget=10)["status"] == "ok"
+blocked = dict(stops=[dict(latitude=0, longitude=n) for n in [5,1,3]])
+assert route(db, blocked, budget=1)["status"] == "unreachable"
 `, path.resolve(here, "../../../crates/lss-cli/src/local/places.py"), db], { timeout: 8000 });
   assert.equal(probe.status, 0, probe.stderr.toString());
   chmodSync(db, 0o644);

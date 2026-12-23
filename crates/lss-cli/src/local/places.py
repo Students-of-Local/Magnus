@@ -284,6 +284,10 @@ def route(path, req, budget=250000):
             for start in dict.fromkeys(ids[:-1]):
                 targets = set(ids[1:]) if optimize else {v for u, v in pairwise(ids) if u == start}
                 table.update(paths(db, start, targets, by == "time", remaining))
+                # Unsettled targets are unreachable once the heap is empty. Even in
+                # any order, all stops must be reachable from the first and reach the last.
+                if targets and (not optimize or start == ids[0] or ids[-1] in targets):
+                    return dict(result, status="unreachable")
         except SearchLimit:
             return dict(result, status="search_limit")
 
