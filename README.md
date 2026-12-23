@@ -291,6 +291,19 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 
+### Search one section of a public manual
+
+```sh
+lss search --sources builtin:docs 'Python asyncio.TaskGroup site:docs.python.org/3/library/ -site:docs.python.org/3/library/test'
+lss search --sources builtin:standards 'MMPDS-01 site:https://www.mmpds.org/mmpds-2026-released/'
+```
+
+For a known API symbol, start with the documentation index. For a particular edition, use the publisher catalog. You can also put these filters in the query you send to an agent.
+
+A bare domain includes subdomains. Use a full HTTP or HTTPS prefix to require the same scheme, host and port. Paths are case-sensitive. End a directory with `/` so `/guide/` skips `/guides/`. Use `%20` for spaces. Leave credentials, query strings, fragments and parent segments out of the filter.
+
+Magnus accepts any included prefix and drops matches for any exclusion. The same rules apply to `--include-domains` and `--exclude-domains`. Web engines receive your public query. Magnus checks the links they return before ranking, even when a provider ignores the filters. A missing result can mean the provider never returned that page.
+
 ### Look up a phase temperature
 
 Use the [NIST Chemistry WebBook, SRD 69](https://webbook.nist.gov/chemistry/) to identify a species first. For example, “deuterium” can refer to an atom or a molecule. Check the formula and CAS number.

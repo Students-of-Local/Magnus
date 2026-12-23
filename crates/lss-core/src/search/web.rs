@@ -1006,6 +1006,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn site_paths_keep_web_fallback_for_the_wrong_section() {
+        let filters = crate::search::operators::ParsedQuery::parse(
+            "manual site:example.org/docs/",
+            &[],
+            &[],
+            None,
+        );
+        let html = r#"<div class="result"><a class="result__a" href="https://example.org/news/">Manual</a></div>"#;
+        assert!(preferred_hits(html, 1, &filters).is_none());
+        assert!(preferred_hits(&html.replace("/news/", "/docs/"), 1, &filters).is_some());
+    }
+
     #[tokio::test]
     async fn excluded_preferred_hit_keeps_fallback_available() {
         let filters =
