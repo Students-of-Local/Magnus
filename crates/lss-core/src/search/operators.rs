@@ -204,9 +204,20 @@ fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
     let field = |key: &str| hit.meta.get(key).and_then(|v| v.as_str());
     let attachment =
         |raw: &str| web_url(raw).is_some_and(|url| file_path(&url, &path_key(url.path()), ext));
-    let direct = if url.host_str() == Some("web.archive.org") && path.starts_with("/web/") {
-        // Site filters apply to the replay. Its filename belongs to the original host.
-        field("original_url").is_some_and(attachment)
+    let replay = url.host_str() == Some("web.archive.org") && path.starts_with("/web/");
+    let direct = if replay {
+        // Site filters use the replay URL. Ordinary web hits lack CDX metadata.
+        // Read the embedded URL before decoding escapes or testing its filename.
+        field("original_url")
+            .or_else(|| {
+                let (stamp, original) = url[Position::BeforePath..]
+                    .strip_prefix("/web/")?
+                    .split_once('/')?;
+                let digits = stamp.trim_end_matches(|c: char| c.is_ascii_lowercase() || c == '_');
+                ((1..=14).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some(original)
+            })
+            .is_some_and(attachment)
     } else {
         file_path(url, path, ext)
     };
@@ -232,7 +243,8 @@ fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
         || field("asset_url").is_some_and(attachment)
         || strings("media_urls").any(attachment)
         || strings("file_formats").any(|s| s == ext)
-        || hit.title.to_ascii_lowercase().contains(&format!("[{ext}]"))
+        // A CDX title embeds the source URL, including its untrusted query.
+        || (!replay && hit.title.to_ascii_lowercase().contains(&format!("[{ext}]")))
         || (ext == "pdf"
             && path
                 .strip_prefix("/pdf/")
@@ -536,6 +548,35 @@ mod tests {
             ParsedQuery::parse("map ext:tar.gz", &[], &[], None)
                 .matches_hit(&sample_hit("https://example.org/map.tar.gz", "Map"))
         );
+    }
+
+    #[test]
+    fn file_formats_check_replays_without_provider_metadata() {
+        let pdf = ParsedQuery::parse("map site:web.archive.org filetype:pdf", &[], &[], None);
+        for (original, expected) in [
+            ("https://example.org/map.pdf", true),
+            ("https://archive.org/details/map.pdf", false),
+            ("https://archive.org/download/map/map.pdf?part=1", true),
+            ("https://example.org/guide.pdf.html", false),
+            ("https://user@example.org/map.pdf", false),
+            ("file:///tmp/map.pdf", false),
+        ] {
+            let replay = format!("https://web.archive.org/web/20261201000000/{original}");
+            assert_eq!(
+                pdf.matches_hit(&sample_hit(&replay, "Map")),
+                expected,
+                "{original}"
+            );
+        }
+        let orig = "https://example.org/article?ref=[PDF]";
+        let mut h = sample_hit(
+            &format!("https://web.archive.org/web/20261201000000/{orig}"),
+            &format!("Wayback snapshot (20261201000000): {orig}"),
+        );
+        h.source = "wayback".into();
+        h.meta.insert("original_url".into(), orig.into());
+        h.meta.insert("mime".into(), "text/html".into());
+        assert!(!pdf.matches_hit(&h));
     }
 
     #[test]
