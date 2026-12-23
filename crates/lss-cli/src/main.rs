@@ -303,7 +303,7 @@ Use lss local events models to see the offline model files and their checksums."
         /// Existing destination directory
         #[arg(short = 'o', long, default_value = ".")]
         out_dir: PathBuf,
-        /// Short filename without extension, defaults to magnus plus a content hash
+        /// Optional filename without extension. Defaults to a name based on saved bytes.
         #[arg(long)]
         name: Option<String>,
         /// Keep HTML source in .html.txt instead of extracting text

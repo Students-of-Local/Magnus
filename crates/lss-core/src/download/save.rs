@@ -45,7 +45,11 @@ fn client(cfg: &Config, private: bool) -> Result<Client> {
         .no_zstd()
         .redirect(redirect::Policy::none())
         .referer(false)
-        .user_agent("Magnus/0.1");
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ));
     if private {
         let p = Url::parse(&cfg.proxy.tor_socks_url).map_err(|_| error(ROUTE))?;
         if std::env::var("LSS_SAVE_TRUST_TOR").as_deref() != Ok("1")
@@ -357,7 +361,7 @@ pub async fn save(
     }
     let label = stem
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("magnus-{}", &sha256[..16]));
+        .unwrap_or_else(|| format!("saved-{}", &sha256[..16]));
     let filename = format!("{label}.{ext}");
     publish(dir, &filename, &bytes)?;
     Ok(

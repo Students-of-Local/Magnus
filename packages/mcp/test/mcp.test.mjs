@@ -1439,7 +1439,7 @@ test("save publishes one checked page or file and never replaces another downloa
   assert.doesNotMatch(data.toString(), /PRIVATE|Hidden/);
   if (process.platform !== "win32") assert.equal(statSync(path.join(dir,r.filename)).mode & 0o777, 0o600);
   const raw = await sdk.save({url,original:true});
-  assert.match(raw.filename,/^magnus-[a-f0-9]{16}\.html\.txt$/);
+  assert.match(raw.filename,/^saved-[a-f0-9]{16}\.html\.txt$/);
   assert.equal(readFileSync(path.join(dir,raw.filename),"utf8"),page);
   const race = await Promise.allSettled(["a","b"].map(k => sdk.save({url: root + "/" + k, name:"trial"})));
   assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
