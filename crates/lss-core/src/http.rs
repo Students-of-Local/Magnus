@@ -18,12 +18,12 @@ use crate::security::{
 
 /// Uniform privacy-neutral browser User-Agent used in `--private` / `--tor` mode
 /// so callers do not leak host OS or custom tool fingerprints.
-const PRIVATE_MODE_UA: &str =
+pub(crate) const PRIVATE_MODE_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 /// Socket-time DNS resolver enforcing SSRF and `.onion` DNS-leak boundaries on every connect
 /// and every redirect hop, eliminating DNS-rebinding TOCTOU windows while preserving HTTP/2 pooling.
-struct SafePublicResolver;
+pub(crate) struct SafePublicResolver;
 
 impl Resolve for SafePublicResolver {
     fn resolve(&self, name: Name) -> Resolving {

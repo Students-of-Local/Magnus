@@ -1,6 +1,6 @@
 import { localFind, type LocalRequest } from "./local.js";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -93,7 +93,36 @@ export class LssClient {
     this.env = options.env;
   }
 
-  private async execJson<T>(args: string[]): Promise<T> {
+  private saveDirectory() {
+    const dir = { ...process.env, ...this.env }.LSS_SAVE_DIR;
+    if (!dir || !path.isAbsolute(dir)) return;
+    try { if (lstatSync(dir).isDirectory()) return dir; } catch { /* deny missing roots */ }
+  }
+
+  get saveEnabled() { return !!this.saveDirectory(); }
+
+  /** Save a public resource locally, even with a remote search daemon configured. */
+  async save(input: { url: string; name?: string; original?: boolean }) {
+    const dir = this.saveDirectory();
+    if (!dir) throw new LssClientError("save_disabled", "Set LSS_SAVE_DIR to an existing absolute directory.");
+    if (typeof input.url !== "string" || !/^https?:\/\//i.test(input.url) ||
+        Buffer.byteLength(input.url) > 4096 || /[\x00-\x20\x7f]/.test(input.url) ||
+        (input.name !== undefined && (typeof input.name !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input.name))))
+      throw new LssClientError("invalid_argument", "Check the public URL and short file name.");
+    const args = ["save", "-", "--out-dir", dir];
+    if (input.name) args.push("--name", input.name);
+    if (input.original === true) args.push("--original");
+    if ({ ...process.env, ...this.env }.LSS_SAVE_DIRECT === "1") args.push("--direct");
+    try {
+      return await this.execJson<{ filename: string; format: string; source: string; bytes: number;
+        sha256: string; private: boolean; warnings: number; safety_notice: string }>(args, input.url);
+    } catch (e) {
+      if (e instanceof LssClientError && e.code === "invalid_argument") throw e;
+      throw new LssClientError("save_failed", "Save failed. Check your directory, network route and CLI version.");
+    }
+  }
+
+  private async execJson<T>(args: string[], input?: string): Promise<T> {
     const fullArgs = ["--json"];
     if (this.configPath) {
       fullArgs.push("--config", this.configPath);
@@ -102,10 +131,12 @@ export class LssClient {
 
     return new Promise<T>((resolve, reject) => {
       const child = spawn(this.binary, fullArgs, {
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         env: { ...process.env, ...this.env },
       });
 
+      child.stdin?.on("error", () => child.kill("SIGKILL"));
+      child.stdin?.end(input);
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let settled = false;
@@ -123,8 +154,8 @@ export class LssClient {
         }
       }, this.timeoutMs);
 
-      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdout!.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr!.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
       child.on("error", (err) => {
         if (!settled) {
