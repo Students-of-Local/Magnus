@@ -4,6 +4,7 @@ pub(super) mod books;
 pub(super) mod catalogs;
 mod hub;
 pub(super) mod inventory;
+pub(super) mod opportunities;
 pub(super) mod phase;
 pub(super) mod pinpoint;
 mod records;
@@ -28,6 +29,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
             || catalogs::selected(&source)
+            || opportunities::selected(&source)
             || source.starts_with(phase::SOURCE)
             || source.starts_with(scans::SOURCE)
             || source.starts_with(records::SOURCE)
@@ -44,6 +46,10 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if opportunities::selected(&source) && opportunities::request(&source, query).is_none() {
+        return Err(LssError::InvalidArgument { field: "query".into(),
+            message: "Use a public topic up to 160 bytes. For an Ashby board use its slug | job keywords.".into() });
+    }
     if catalogs::selected(&source) && !catalogs::valid(&source, query) {
         return Err(LssError::InvalidArgument {
             field: "query".into(),
@@ -167,7 +173,9 @@ pub(super) async fn search_with_index(
         }
         return phase::parse(query, &body.bytes, limit).ok_or_else(invalid);
     }
-    let url = if audio::selected(source) {
+    let url = if opportunities::selected(source) {
+        opportunities::request(source, query).ok_or_else(invalid)?
+    } else if audio::selected(source) {
         audio::request(source, query).ok_or_else(invalid)?
     } else if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
@@ -187,6 +195,11 @@ pub(super) async fn search_with_index(
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
+    }
+    if opportunities::selected(source) {
+        // Apply site filters before the final result limit.
+        return opportunities::parse(source, query, now.date_naive(), &body.bytes)
+            .ok_or_else(invalid);
     }
     let mut hits = if source == scans::SOURCE {
         let malformed = || LssError::Parse {

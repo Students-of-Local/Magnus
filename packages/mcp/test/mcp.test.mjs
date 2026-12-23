@@ -410,6 +410,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           ...Array(6).fill(hit)] }));
         return;
       }
+      if (body.query.startsWith("opportunity ")) {
+        const kind = body.query.slice(12);
+        const source = "builtin:" + kind;
+        assert.deepEqual(body.sources, [source]);
+        const url = { grants: "https://simpler.grants.gov/opportunity/12345678-1234-abcd-0123-0123456789ab",
+          scholarships: "https://scholarshipamerica.org/scholarship/stem/",
+          jobs: "https://cityjobs.nyc.gov/job/123456", courses: "https://ocw.mit.edu/courses/18-06-linear-algebra/" }[kind];
+        const row = { source, url, title: "Program", snippet: "Review", meta: { deadline: "2030-02-01", asset_url: "https://example.com" } };
+        res.end(JSON.stringify({ diagnostics: [], hits: [{ ...row, url: url + "?x" }, { ...row, source: "web" }, row] }));
+        return;
+      }
       if (body.query.startsWith("catalog ") || ["MMPDS-01", "RFC 2616", "NASA 5001"].includes(body.query)) {
         const name = body.query.startsWith("catalog ") ? body.query.slice(8) : "standards";
         const source = "builtin:" + name;
@@ -690,6 +701,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    for (const kind of ["grants", "scholarships", "jobs", "courses"]) {
+      const r = await call("search", { query: "opportunity " + kind, kind });
+      assert.equal(r.hits.length, 1);
+      assert.equal(r.hits[0].deadline, "2030-02-01");
+      assert.equal(r.hits[0].asset_url, undefined);
+    }
     for (const q of ["MMPDS-01", "NASA 5001", "RFC 2616", "skills", "tools", "workflows"]) {
       const resource = ["skills", "tools", "workflows"].includes(q);
       const r = await call("search", { query: resource ? "catalog " + q : q, kind: resource ? q : "standards" });

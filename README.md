@@ -68,6 +68,29 @@ LSS checks up to 250 links and 100 media items, with labels from media and the f
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find funding, jobs and free courses
+
+A compact agent can call `search` with `{"kind":"scholarships","query":"engineering"}`. Use one catalog per search. No account or key is required.
+
+| Kind | What to try | Where to check the result |
+| --- | --- | --- |
+| `grants` | `agriculture` | [Simpler.Grants.gov](https://simpler.grants.gov/search) lists open US federal opportunities. Check the agency, award range and who may apply. |
+| `scholarships` | `engineering` | [Scholarship America](https://scholarshipamerica.org/students/browse-scholarships/) lists awards by education level. Open the program for eligibility and application instructions. |
+| `jobs` | `software engineer` or a job ID | [NYC public jobs](https://data.cityofnewyork.us/resource/kpav-sd4t.json) searches across external postings. Check the description excerpt, employer, pay period and minimum qualifications. |
+| `jobs` | `linear \| engineer` | To search another [public Ashby board](https://developers.ashbyhq.com/docs/public-job-posting-api), replace `linear` with the board name from its URL. Search all words across listed titles, locations and descriptions. |
+| `courses` | `linear algebra` or `18.06` | [MIT OpenCourseWare](https://ocw.mit.edu/) offers free course materials. Search words and numbers from course URLs. |
+
+```sh
+lss search --sources builtin:grants --json -- "agriculture"
+lss search --sources builtin:scholarships --json -- "engineering"
+lss search --sources builtin:jobs --json -- "linear | engineer"
+lss search --sources builtin:courses --json -- "18.06"
+```
+
+Use public terms only. The grant, scholarship and NYC catalogs receive the query. For courses and Ashby, the CLI fetches the MIT index or the named board and matches locally. A remote agent or daemon still sees your query. Each search reads one response up to 2 MB. Funding covers the first results page and NYC covers up to 50 recent matches. Large boards may exceed the limit. Check diagnostics if a source fails.
+
+Inspect `meta.deadline`, `meta.amount` and `meta.qualifications` where available. Compact agents get these fields directly. Magnus skips dates before today in UTC. An unknown deadline gives no assurance that applications are open. Verify the time zone, terms and availability on the linked listing before applying.
+
 ## Check standards and review agent resources
 
 Use one publisher catalog at a time. A compact agent can call `search` with `{"kind":"standards","query":"NASA 5001"}`. The other kinds are `skills`, `tools` and `workflows`.
