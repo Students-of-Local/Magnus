@@ -689,6 +689,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       const resource = ["skills", "tools", "workflows"].includes(q);
       const r = await call("search", { query: resource ? "catalog " + q : q, kind: resource ? q : "standards" });
       assert.equal(r.omitted, 4);
+      if (q === "RFC 2616") assert.equal(r.hits[0].url, "https://www.rfc-editor.org/info/rfc2616/");
       assert.equal(r.hits[0].blob_sha, resource ? "b".repeat(40) : undefined);
       assert.equal(r.hits[0].asset_url, undefined);
     }

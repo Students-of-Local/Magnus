@@ -157,7 +157,7 @@ fn nasa_matches(id: &str, title: &str, query: &[String]) -> bool {
     terms.all(|s| number.contains(s) || (!s.as_bytes()[0].is_ascii_digit() && title.contains(s)))
 }
 
-fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) -> Option<bool> {
+fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) -> Option<usize> {
     let doc = Html::parse_document(html);
     let rows = Selector::parse("table.cols-8 tbody tr").unwrap();
     let cells = Selector::parse("td").unwrap();
@@ -220,20 +220,30 @@ fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) ->
     }
     // Accept only the site's sequential page numbers. Never follow a supplied origin.
     let mut next = false;
-    let mut later = false;
-    for link in doc.select(&Selector::parse("a[aria-label='Next page'], a[rel~='next'], a.usa-pagination__next-page, a[href^='?page=']").unwrap()) {
+    let mut last = page;
+    let controls =
+        "a[aria-label='Next page'], a[rel~='next'], a.usa-pagination__next-page, a[href^='?page=']";
+    for link in doc.select(&Selector::parse(controls).unwrap()) {
         let href = link.attr("href")?;
         let explicit = link.attr("aria-label") == Some("Next page")
-            || link.attr("rel").is_some_and(|r| r.split_whitespace().any(|v| v == "next"))
+            || link
+                .attr("rel")
+                .is_some_and(|r| r.split_whitespace().any(|v| v == "next"))
             || link.text().any(|t| t.trim().eq_ignore_ascii_case("next"));
-        if explicit && href != format!("?page={}",page+1) { return None; }
-        if href.contains('&') && !explicit { continue; } // table sort links
+        if explicit && href != format!("?page={}", page + 1) {
+            return None;
+        }
+        if href.contains('&') && !explicit {
+            continue;
+        } // table sort links
         let n = href.strip_prefix("?page=")?.parse::<usize>().ok()?;
-        if n > 3 || href != format!("?page={n}") { return None; }
+        if n > 3 || href != format!("?page={n}") {
+            return None;
+        }
         next |= n == page + 1;
-        later |= n > page;
+        last = last.max(n);
     }
-    (next == later).then_some(next)
+    (next || last == page).then_some(last)
 }
 
 fn sha(v: &Value) -> Option<&str> {
@@ -259,8 +269,12 @@ fn files(source: &str, repo: &str, commit: &str, tree: &Value, q: &str) -> Optio
     let pattern = regex::Regex::new(path_pattern).unwrap();
     let mut found = Vec::new();
     let mut eligible = false;
+    let mut paths = std::collections::HashSet::new();
     for item in tree["tree"].as_array()? {
         let path = item["path"].as_str()?;
+        if path.is_empty() || !paths.insert(path) {
+            return None;
+        }
         let blob = sha(&item["sha"])?;
         match (item["mode"].as_str()?, item["type"].as_str()?) {
             ("100644", "blob") => (),
@@ -336,10 +350,13 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
                 let mut hits = Vec::new();
                 let query = words(q);
                 let mut page = 0;
-                let mut body = get(NASA).await?;
-                while nasa(&body, page, &query, &mut hits).ok_or_else(invalid)? {
+                let mut last =
+                    nasa(&get(NASA).await?, page, &query, &mut hits).ok_or_else(invalid)?;
+                while page < last {
                     page += 1;
-                    body = get(&format!("{NASA}?page={page}")).await?;
+                    let body = get(&format!("{NASA}?page={page}")).await?;
+                    let advertised = nasa(&body, page, &query, &mut hits).ok_or_else(invalid)?;
+                    last = last.max(advertised);
                 }
                 hits.sort_by(|a, b| b.published_at.cmp(&a.published_at));
                 Some(hits)
@@ -398,9 +415,11 @@ mod tests {
         };
         let hits = search(STANDARDS, "NASA 8739", 1, |url| async move {
             let html = if url == NASA {
-                row(5001) + r#"<a rel="next" href="?page=1">Next</a>"#
+                row(5001) + r#"<a rel="next" href="?page=1">Next</a><a href="?page=2">3</a>"#
+            } else if url == format!("{NASA}?page=1") {
+                row(5002) // This page has no controls, but page 0 promised a third page.
             } else {
-                assert_eq!(url, format!("{NASA}?page=1"));
+                assert_eq!(url, format!("{NASA}?page=2"));
                 row(8739)
             };
             body(url, html)
@@ -412,7 +431,7 @@ mod tests {
         for (link, expected) in [
             (
                 r#"<a aria-label="Next page" href="?page=1">Next</a>"#,
-                Some(true),
+                Some(1),
             ),
             (
                 r#"<a rel="next" href="https://example.org/">Next</a>"#,
@@ -454,12 +473,16 @@ mod tests {
     fn pinned_files_exclude_links_and_rank_exact_names() {
         let id = "a".repeat(40);
         let entry = |name: &str, mode: &str| json!({"type":"blob","mode":mode,"path":format!("src/{name}/README.md"),"sha":id});
-        let mut data = json!({"truncated":false,"tree":[entry("gitx","100644"),entry("git","120000"),entry("git?","100644"),entry("git","100644")]});
+        let mut data = json!({"truncated":false,"tree":[entry("gitx","100644"),entry("git-link","120000"),entry("git?","100644"),entry("git","100644")]});
         let (kind, repo) = REPOS[1];
         let matches = |t: &Value| files(kind, repo, &id, t, "git");
         let hits = matches(&data).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits[0].url.ends_with(&format!("/{id}/src/git/README.md")));
+        let mut duplicate = data.clone();
+        duplicate["tree"][0]["path"] = duplicate["tree"][3]["path"].clone();
+        duplicate["tree"][0]["sha"] = json!("b".repeat(40));
+        assert!(matches(&duplicate).is_none());
         let mut malformed = data.clone();
         malformed["tree"][3]["mode"] = Value::Null;
         assert!(matches(&malformed).is_none());
