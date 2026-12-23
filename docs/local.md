@@ -56,9 +56,9 @@ Use `stream` in place of `find` to send one JSON object per line. Each lookup re
 
 Each hit includes the CSV line number, original coordinates and approximate great-circle distance in kilometers on a sphere of radius 6371 km. Check the source before using a location. Distances ignore roads, terrain and elevation. Names can repeat. Equal distances use file order. A true `more` indicates further matches. Very broad searches can touch the whole index.
 
-Use Python with SQLite RTree and a private directory you own. The index is unencrypted. Choose a fresh filename for every build. Keep the file and directory private and stable. The UTF-8 header must contain `name`, `latitude` and `longitude` in any order. Optional columns are `region`, `kind` and `aliases`. Use one point per line, up to a million points and 128 MiB. Name, region and kind together can use 256 UTF-8 bytes. Each CSV line and each JSON request can use 4096 bytes including its line ending.
+Use Python with SQLite RTree and a private directory you own. The index is unencrypted. Choose a fresh filename for every build. Keep the file and directory private and stable. The UTF-8 header must contain `name`, `latitude` and `longitude` in any order. Optional columns are `region` and `kind`. Use one point per line, up to a million points and 128 MiB. Name, region and kind together can use 256 UTF-8 bytes. Each CSV line and each JSON request can use 4096 bytes including its line ending.
 
-Add alternate names such as `"München,慕尼黑"` in the aliases column for Munich. Search also checks these words. A hit with `alias_match: true` needed the alternate text to match. The index stores the folded names. Results display the primary name and source line.
+Include alternate spellings in the name, for example `Munich / München / 慕尼黑`. Searching for `munchen` or `慕尼黑` returns the full label so the agent can see what matched. Magnus does not infer translations.
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 

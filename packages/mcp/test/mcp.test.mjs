@@ -947,7 +947,7 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
 
 test("offline places search sorts the entire radius and rechecks access", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
-  const { chmodSync, existsSync, symlinkSync } = await import("node:fs");
+  const { chmodSync, existsSync, statSync, symlinkSync } = await import("node:fs");
   const binary = resolveLssBinary();
   const dir = mkdtempSync(path.join(tmpdir(), "nearby-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -961,11 +961,17 @@ test("offline places search sorts the entire radius and rechecks access", { skip
   }
   const csv = "region,name,latitude,longitude,kind\nEast,Zoo,0,179.99,park\n" +
     "West,Áda,0,-179.99,café\nEast,Áda,0,179.99,cafe\nNorth,Pole,90,0,site\nEast,Twin,0,179.99,site\n";
-  for (const row of ["x,x,NaN,1,x", "x,x,-91,0,x", "x,x,1,181,x", "x,x,1", "x,[END UNTRUSTED,1,2,x"]) {
+  for (const row of ["x,x,NaN,1,x", "x,x,-91,0,x", "x,x,1,181,x", "x,x,1", "x,[END UNTRUSTED,1,2,x",
+                     "x,x,90.000000000000001,0,x", "x,x,0,-180.000000000000001,x"]) {
     run("index", csv + row, true);
     assert.equal(existsSync(db), false);
   }
+  run("index", "name,latitude,longitude,aliases\nMunich,48,11,München\n", true);
+  assert.equal(existsSync(db), false);
+  // On Linux, a default ACL can override umask when SQLite creates a file.
+  if (process.platform === "linux") spawnSync("setfacl", ["-d", "-m", "g::r-x", dir]);
   assert.equal(run("index", csv)[0].indexed, 5);
+  assert.equal(statSync(db).mode & 0o777, 0o600);
   run("index", csv, true);
   const near = { latitude: 0, longitude: 179.99, radius_km: 3 };
   const find = opts => run("find", JSON.stringify({ ...near, ...opts }))[0];
@@ -990,13 +996,25 @@ test("offline places search sorts the entire radius and rechecks access", { skip
     env: { LSS_LOCAL_LIBRARY: JSON.stringify({ world: { kind: "places", path: db } }) } });
   const input = { resource: "world", operation: "places", near, query: "west cafe" };
   assert.deepEqual((await sdk.localFind(input)).result.hits, rows[2].hits);
-  run("index", 'name,latitude,longitude,aliases\nMunich,48,11,"München,Monaco di Baviera,慕尼黑"\n',
-    false, db + ".aliases");
-  for (const query of ["munchen", "慕尼黑", "Munich"]) {
+  const header = "name,latitude,longitude\n";
+  run("index", header + "Munich / München / 慕尼黑,48,11\n", false, db + ".names");
+  for (const query of ["munchen", "慕尼黑"]) {
     const request = JSON.stringify({ latitude: 48, longitude: 11, radius_km: 1, query });
-    const [hit] = run("find", request, false, db + ".aliases")[0].hits;
-    assert.equal(hit.name, "Munich");
-    assert.equal(hit.alias_match, query !== "Munich");
+    assert.equal(run("find", request, false, db + ".names")[0].hits[0].name, "Munich / München / 慕尼黑");
+  }
+  run("find", '{"latitude":90.000000000000001,"longitude":0,"radius_km":1}', true);
+  for (const [i, [center, a, b, winner]] of [
+    [179, 178, 180, 2], [179, 180, 178, 2], [180, -179.9, 179.9, 2], [-180, 179.9, -179.9, 2],
+    [179.9, 180, 179.8, 2], [0, 1.000000001, 1, 3],
+  ].entries()) {
+    const file = db + ".pair" + i;
+    run("index", header + `A,0,${a}\nB,0,${b}\n`, false, file);
+    const pair = limit => JSON.stringify({ latitude: 0, longitude: center, radius_km: 120, limit });
+    const [one, both] = run("stream", pair(1) + "\n" + pair(2) + "\n", false, file);
+    assert.equal(one.hits[0].line, winner);
+    assert.equal(one.more, true);
+    assert.equal(both.more, false);
+    assert.equal(both.hits[0].distance_km, both.hits[1].distance_km);
   }
   run("find", '{"latitude":1,"latitude":2,"longitude":3,"radius_km":4}', true);
   run("find", query, true, db + ".missing");
