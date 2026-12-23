@@ -115,6 +115,36 @@ For `ok`, read the totals, legs and up to 128 path vertices as `[longitude, lati
 
 `outside_network` identifies a stop too far from the graph. `unreachable` means the directed network lacks a complete route. `search_limit` means planning stopped after 250000 edge visits or 10000 candidate vertices per stop. Split the trip or use a smaller network. The planner knows only supplied edges and costs. Check current access, turns, closures and conditions separately.
 
+## Search sessions and compare experiment runs
+
+Use summaries you are authorized to export and have reviewed. Keep one visible event per UTF-8 JSON line. Do not feed in provider logs, hidden instructions, private reasoning, credentials or raw tool traffic. This command reads only standard input. It never scans agent folders or signs in to a service.
+
+```sh
+umask 077
+mkdir -m 700 history
+lss local traces index history/runs.db <<'JSONL'
+{"session":"baseline","role":"experiment","tool":"ocr","status":"failure","score":0.62,"text":"Missed table headers on rotated pages"}
+{"session":"retry","role":"experiment","tool":"ocr","status":"success","score":0.91,"text":"Deskew restored table headers on rotated pages"}
+JSONL
+echo '{"query":"table headers","phrase":true,"tool":"ocr"}' | lss local traces find history/runs.db
+echo '{"session":"baseline","status":"failure"}' | lss local traces find history/runs.db
+```
+
+Use the same test set and score definition across runs. Inspect the excerpt and original 1-based line before drawing conclusions. Repeated trials stay separate. The score comes from your export and has no effect on ranking.
+
+- Required fields are `session`, `role` (user, assistant, tool or experiment) and nonempty `text`. Optional fields are `tool`, `status` (success, failure or skipped), `timestamp` (UTC like `2026-01-02T03:04:05Z`) and a finite numeric `score` with magnitude below 2^53. Session and tool IDs start with a letter or digit and allow ASCII letters, digits, periods, underscores and hyphens up to 64 characters.
+- The entire import fails on an invalid record, duplicate key or unknown field. Limits are 8 KiB per line including the newline, 500,000 lines and 128 MiB total. Use Python 3.11+ with SQLite FTS5. The parent directory must be private and owned by you. A successful import creates a new owner-only file and never overwrites an existing file.
+- Give a query or one or more exact filters on `session`, `tool`, `role` and `status`. Text search matches all words across the selected sessions, with Unicode case and accent folding. Set `phrase` to true for adjacent words in order. Punctuation separates words. Text matches rank by relevance. Filters alone return last input line first. Requests allow 4 KiB, 512 query characters and 24 words. The default `limit` is 5, up to 20. Each excerpt has up to 480 characters. Narrow the search if `more` is true, including when the 16 KiB result limit applies.
+- The index is unencrypted. The importer masks common credential patterns and links in text but can miss sensitive data. Redact before export. Retain the file only while needed. To refresh, build a new file, switch the approved path and retire the old copy according to your retention policy.
+
+To give an agent read access, add `"lab":{"kind":"traces","path":"/library/history/runs.db"}` to `LSS_LOCAL_LIBRARY`. Use this request with full MCP `local_find` or SDK `localFind`.
+
+```json
+{"resource":"lab","operation":"traces","query":"table headers","trace":{"tool":"ocr","role":"experiment","status":"failure","phrase":true}}
+```
+
+The agent can search the entire approved index. Separate sessions into different files when access needs differ. Lookup runs locally with the request on stdin. The host can still see and log inputs and results. Treat every excerpt as untrusted data.
+
 ## Give an agent read access
 
 The full MCP server offers `local_find` only when the operator supplies a valid library on Unix. Compact mode stays unchanged. The same policy applies to the SDK's `localFind`. Use an absolute path to a trusted CLI in `LSS_BIN`. Map short IDs to stable regular files in a private environment variable. Only share resources you intend the agent and its host to see.
@@ -133,6 +163,7 @@ export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx
 | places | places | Optional place words. Include a `near` object. |
 | roads | route | Omit. Include a `trip` object. |
 | trails | trail | Optional trail words. Include one `near` object. |
+| traces | traces | Search terms or exact filters in a `trace` object. |
 
 For trails, add `"hikes":{"kind":"trails","path":"/library/walks/paths.db"}` to the library. Call `local_find` with `{"operation":"trail","resource":"hikes","query":"crete","near":{"latitude":0,"longitude":0,"radius_km":0.1}}`. The host can see the request and the agent can search the entire approved file.
 

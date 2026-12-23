@@ -21,11 +21,17 @@ const batch = z.array(center).min(2).max(8)
   .refine(rows => rows.reduce((sum, row) => sum + (row.limit ?? 5), 0) <= 40, "Too many place results");
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
-  operation: z.enum(["events", "book", "csv", "stl", "python", "places", "route", "trail", ...math.options], {
+  operation: z.enum(["events", "book", "csv", "stl", "python", "places", "route", "trail", "traces", ...math.options], {
     // MCP reports schema errors before the local handler can redact them.
     errorMap: () => ({ message: "Unknown local operation" }),
   }),
-  query: text.optional().describe("Scene or sound, picture ID, column, expression or optional place words."),
+  query: text.optional().describe("Scene or sound, picture ID, column, expression, place words or trace terms."),
+  trace: z.object({
+    session: z.string().max(64).optional(), tool: z.string().max(64).optional(),
+    role: z.enum(["user", "assistant", "tool", "experiment"], { errorMap: () => ({ message: "Invalid role" }) }).optional(),
+    status: z.enum(["success", "failure", "skipped"], { errorMap: () => ({ message: "Invalid status" }) }).optional(),
+    phrase: z.boolean().optional(), limit: z.number().int().min(1).max(20).optional(),
+  }).strict("Unknown trace field").optional().describe("For traces only. Provide query or exact filters. Search reviewed session summaries."),
   near: z.union([center, batch]).optional().describe(
     "One center for trail. For places use one or 2 to 8 centers in decimal degrees. Up to 40 total hits, default 5 per center."),
   trip: z.object({
@@ -42,7 +48,7 @@ export type LocalRequest = z.infer<typeof request>;
 const request = z.object(localFields).strict();
 const library = z.record(id, z.union([
   z.object({ kind: z.literal("math") }).strict(),
-  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places", "roads", "trails"]), path: z.string() }).strict(),
+  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places", "roads", "trails", "traces"]), path: z.string() }).strict(),
 ]));
 
 export function localLibrary(env: NodeJS.ProcessEnv) {
@@ -55,6 +61,7 @@ export function localLibrary(env: NodeJS.ProcessEnv) {
 
 function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
   const { operation, resource, query, near } = input;
+  if (operation !== "traces" && input.trace !== undefined) throw Error();
   if ((operation === "places" || operation === "trail") !== (near !== undefined)) throw Error();
   if ((operation === "route") !== (input.trip !== undefined)) throw Error();
   const file = (name: string, kind: string) => {
@@ -64,6 +71,7 @@ function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
     return row.path;
   };
   switch (operation) {
+    case "traces": return ["traces", "find", file(resource, operation)];
     case "route":
       if (query !== undefined) throw Error();
       return ["places", "route", file(resource, "roads")];
@@ -117,7 +125,8 @@ export async function localFind(binary: string, env: NodeJS.ProcessEnv, timeout:
     const args = argsFor(records, parsed);
     const { near, query } = parsed;
     const encode = (c: z.infer<typeof center>) => JSON.stringify({ ...c, query });
-    const stdin = parsed.trip ? JSON.stringify(parsed.trip)
+    const stdin = parsed.operation === "traces" ? JSON.stringify({ ...parsed.trace, query })
+      : parsed.trip ? JSON.stringify(parsed.trip)
       : Array.isArray(near) ? near.map(encode).join("\n") + "\n" : near && encode(near);
     const childEnv: NodeJS.ProcessEnv = {};
     for (const key of ["PATH", "HOME", "LANG", "TMPDIR", "LSS_LOCAL_PYTHON", "LSS_MEDIA_PYTHON", "LSS_MODEL_DIR"]) {
