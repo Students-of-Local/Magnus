@@ -1,6 +1,7 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
 pub(super) mod audio;
 pub(super) mod books;
+pub(super) mod catalogs;
 mod hub;
 pub(super) mod inventory;
 pub(super) mod phase;
@@ -26,6 +27,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || catalogs::selected(&source)
             || source.starts_with(phase::SOURCE)
             || source.starts_with(scans::SOURCE)
             || source.starts_with(records::SOURCE)
@@ -42,6 +44,13 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if catalogs::selected(&source) && !catalogs::valid(&source, query) {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use MMPDS, NASA and topic, RFC and number, or an agent catalog with a name."
+                .into(),
+        });
+    }
     if source.starts_with(phase::SOURCE)
         && (source != phase::SOURCE || phase::request(query).is_none())
     {

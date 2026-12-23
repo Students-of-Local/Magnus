@@ -405,6 +405,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           ...Array(6).fill(hit)] }));
         return;
       }
+      if (body.query.startsWith("catalog ")) {
+        const name = body.query.slice(8);
+        const source = "builtin:" + name;
+        assert.deepEqual(body.sources, [source]);
+        const url = name === "standards" ? "https://www.mmpds.org/mmpds-2026-released/" :
+          "https://github.com/openai/skills/blob/" + "a".repeat(40) + "/skills/.curated/pdf/SKILL.md";
+        const row = { source, url, title: "Review", snippet: "Inspect", meta: { blob_sha: "b".repeat(40), asset_url: "https://wrong.example/" } };
+        res.end(JSON.stringify({ diagnostics: [{source,ok:true}], hits: [
+          { ...row, source: "github" }, { ...row, url: url + "?private=1" }, { ...row, url: "https://wrong.example/" }, row] }));
+        return;
+      }
       if (body.query.startsWith("7782-39-0")) {
         assert.deepEqual(body.sources, ["builtin:nist"]);
         const record = { title:"D2 (7782-39-0)", source:"builtin:nist",
@@ -662,6 +673,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    for (const kind of ["standards","skills"]) {
+      const r = await call("search", { query: "catalog " + kind, kind });
+      assert.equal(r.omitted, 3);
+      assert.equal(r.hits[0].blob_sha, kind === "skills" ? "b".repeat(40) : undefined);
+      assert.equal(r.hits[0].asset_url, undefined);
+    }
     const nist = await call("search", { query: "7782-39-0 triple equilibrium", kind: "nist" });
     assert.equal(nist.omitted, 2);
     assert.equal(nist.hits[0].matching_rows, 6);

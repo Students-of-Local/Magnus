@@ -24,7 +24,16 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
+// Restrict agent discovery to review pages from the requested publisher.
+const catalogs = {
+  standards: /^https:\/\/(?:www\.mmpds\.org\/mmpds-\d{4}-released\/|www\.rfc-editor\.org\/info\/rfc[1-9]\d{0,4}\/|standards\.nasa\.gov\/standard\/NASA\/NASA-[A-Z0-9_-]+)$/,
+  skills: /^https:\/\/github\.com\/openai\/skills\/blob\/[a-f0-9]{40}\/skills\/\.curated\/[A-Za-z0-9][\w.-]{0,99}\/SKILL\.md$/,
+  tools: /^https:\/\/github\.com\/modelcontextprotocol\/servers\/blob\/[a-f0-9]{40}\/src\/[A-Za-z0-9][\w.-]{0,99}\/README\.md$/,
+  workflows: /^https:\/\/github\.com\/actions\/starter-workflows\/blob\/[a-f0-9]{40}\/(?:automation|ci|code-scanning|deployments|pages)\/[A-Za-z0-9][\w.-]{0,99}\.yml$/,
+};
+
 const sources = {
+  standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
   music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
@@ -130,12 +139,12 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Public leads. Choose kind, editions or siteLanguage, or omit for broad search. uk_records: 1200-1299 Waleton Botle. Check failed sources and verify leads.",
+  server.tool("search", "Public leads. Pick at most one of kind, editions, siteLanguage. Verify sources.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
-      fast: z.boolean().optional().describe("Broad: 1.2s/source. Video: smaller pool without filters."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata website by language, e.g. ja"),
+      fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("standards: MMPDS, NASA topic, RFC number. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics, e.g. en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -143,9 +152,10 @@ export function compactTools(server: McpServer, client: LssClient) {
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast && !kind ? 1200 : kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : catalog || kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -175,6 +185,9 @@ export function compactTools(server: McpServer, client: LssClient) {
               [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
                 /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
           }
+          const blob = h.meta?.blob_sha;
+          if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
+            (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
           const nist = kind === "nist";
           if (nist && (h.source !== "builtin:nist" ||
               !/^https:\/\/webbook\.nist\.gov\/cgi\/cbook\.cgi\?ID=C[1-9]\d{4,9}&Mask=4(?:#Thermo-Phase)?$/.test(h.url))) continue;
@@ -185,7 +198,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = kind === "music" ? {
+          const details = catalog ? (kind === "standards" ? {} : { blob_sha: blob }) : kind === "music" ? {
             duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,
           } : kind === "radio" ? {
             country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
@@ -212,13 +225,13 @@ export function compactTools(server: McpServer, client: LssClient) {
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
-          const lead = { title: nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: h.published_at, snippet: nist ? h.snippet : short(h.snippet, 240) };
+            date: h.published_at, snippet: nist || catalog ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },
@@ -231,7 +244,7 @@ export function compactTools(server: McpServer, client: LssClient) {
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
   let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
-  server.tool("read", "Public URL. Use manual for vehicle topics, find for text (+captions for YouTube), links for names or * for all. Use next as cursor.",
+  server.tool("read", "Public URL. manual: vehicle topic. find: text (+captions on YouTube). links: words or *. cursor: next.",
     { url: readUrl, cursor: z.string().max(60).optional(),
       links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
       find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
