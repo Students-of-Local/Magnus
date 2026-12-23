@@ -138,6 +138,102 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
     def load(self, fmt, raw, batch="tree", ok=True):
         return self.cli("import", batch, "--format", fmt, doc=raw, ok=ok)
 
+    def test_page_citations_preserve_physical_locations(self):
+        data = "\ufeff\fThe lunar\r\nsurface.\f \r\n\fÉva visits the lunar\nsurface in May.\f"
+        self.assertEqual(self.load("pages", data.encode()), {"indexed": 2, "pages": 4})
+        self.load("notes", b"lunar surface", "notes")
+        self.load("pages", b"lunar surface", "other")
+        opts = ["--local", "--source", "pages", "--batch", "tree"]
+        first, missing = self.cli("search-many", *opts, "--phrase", "--order", "index",
+                                  doc=["lunar surface", "surface Eva"])
+        self.assertEqual([h["locator"] for h in first["hits"]], ["page 2", "page 4"])
+        self.assertEqual(missing["hits"], [])
+        self.assertFalse(self.cli("search", "surface Eva", *opts, "--near", "0")["hits"])
+        hit, = self.cli("search", "Eva lunar", *opts, "--near", "2")["hits"]
+        self.assertEqual(hit, self.cli("search", "Eva lunar", *opts, "--near", "2",
+                                       "--order", "index")["hits"][0])
+        self.assertIn("[Éva]", hit["excerpt"])
+        page = self.cli("show-page", hit["page_ref"])
+        self.assertEqual(page, dict(safety_notice=first["safety_notice"], batch="tree",
+                                    locator="page 4", record="Éva visits the lunar surface in May."))
+        self.assertNotIn("page_ref", self.cli("search", "--local", "--source", "notes",
+                                             "surface")["hits"][0])
+
+    def test_page_ref_fails_closed_on_replacement(self):
+        def resolve(ref):
+            return self.cli("show-page", ref)["record"]
+        self.load("pages", b"alpha")
+        ref = self.cli("search", "alpha", "--local")["hits"][0]["page_ref"]
+        for bad in ["secretvalue", "0." + "a" * 64, f"{2**63}." + "b" * 64, ref + "x"]:
+            self.cli("show-page", bad, ok=False)
+        for fmt, text in [("pages", b"changed"), ("pages", b"\falpha"), ("notes", b"alpha")]:
+            self.load(fmt, text)
+            self.assertIsNone(resolve(ref))
+        self.db = self.db.with_name("other.db")
+        self.load("pages", b"alpha", "different")
+        self.assertIsNone(resolve(ref))
+        self.db = self.db.with_name("public.db")
+        self.cli("add", "public", doc=clip)
+        self.cli("show-page", ref, ok=False)
+        self.load("pages", b"alpha", ok=False)
+        self.cli("search", "--source", "pages", "alpha", ok=False)
+
+    def test_page_redaction_bounds_and_atomicity(self):
+        self.load("pages", b"password:\r\n\f\fsecretvalue\nalpha\nBearer\nsecretvalue\fomega")
+        self.assertNotIn(b"secretvalue", self.db.read_bytes())
+        for query, locator in [("alpha", "page 3"), ("omega", "page 4")]:
+            self.assertEqual(self.cli("search", query, "--local")["hits"][0]["locator"], locator)
+        full = b"alpha" + b'"' * 6140
+        loaded = self.load("pages", b"\f" * 19999 + full + b"\f")
+        self.assertEqual(loaded, dict(pages=20000, indexed=1))
+        ref = self.cli("search", "alpha", "--local")["hits"][0]["page_ref"]
+        for bad in [b"\f" * 20000 + b"x", b"x\n\f" + full + b'"', b"\f \f", b"x\0",
+                    b"\xff", b"%PDF-1.7\n", b"x" + b" " * (8 * 1024 * 1024)]:
+            self.load("pages", bad, ok=False)
+        self.assertEqual(self.cli("show-page", ref)["record"], full.decode())
+
+    def test_page_stream_and_indexed_reopening(self):
+        import runpy
+        self.load("pages", b"ordinary\f" * 10000 + b"needle\nhere\fneedle\nthere")
+        query = dict(query="needle", order="index", limit=1, source="pages")
+        proc = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                              input=b"".join(json.dumps(q).encode() + b"\n" for q in
+                                             [query, dict(query, after=10001)]),
+                              capture_output=True, timeout=5, check=True)
+        first, last = map(json.loads, proc.stdout.splitlines())
+        self.assertEqual(first["next_after"], 10001)
+        self.assertFalse(last["more"])
+        last_hit, = last["hits"]
+        self.assertEqual(last_hit["locator"], "page 10002")
+        self.assertEqual(self.cli("show-page", last_hit["page_ref"])["record"], "needle there")
+        with closing(sqlite3.connect(self.db)) as db:
+            ticks = []
+            db.set_progress_handler(lambda: ticks.append(1), 100)
+            read = runpy.run_path(str(tool))["read_page"]
+            self.assertEqual(read(db, 10002, last_hit["page_ref"])["record"], "needle there")
+            self.assertLess(len(ticks), 20)
+            db.execute("SELECT body FROM evidence WHERE locator='page 10002'").fetchall()
+            self.assertGreater(len(ticks), 100)
+
+    def test_page_references_fit_the_stream_budget(self):
+        text = "needle " + "雪" * 4092
+        self.load("pages", ((text + "\f") * 20).encode(), "x" * 48)
+        query = dict(query="needle", limit=20, order="index")
+        found = []
+        while True:
+            result = self.cli("search-stream", doc=json.dumps(query).encode() + b"\n")
+            self.assertTrue(result["hits"])
+            self.assertLess(len(result["hits"]), 20)
+            found.extend(h["locator"] for h in result["hits"])
+            self.assertLessEqual(len(found), 20)
+            if not result["more"]:
+                break
+            query["after"] = result["next_after"]
+        self.assertEqual(found, [f"page {n}" for n in range(1, 21)])
+        request = {"page_ref": result["hits"][-1]["page_ref"]}
+        page = self.cli("search-stream", doc=json.dumps(request).encode() + b"\n")
+        self.assertEqual((page["record"], page["locator"]), (text, "page 20"))
+
     def test_follow_unique_tree_references(self):
         tree = b"""0 HEAD
 1 GEDC
@@ -654,6 +750,13 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 self.assertTrue(line.endswith(b"\n") and len(line) <= 16384)
                 return json.loads(line)
             try:
+                self.load("pages", b"lunar\nsurface", "book")
+                ref = ask({"query": "lunar surface", "source": "pages"})["hits"][0]["page_ref"]
+                for bad in [{"page_ref": None}, {"page_ref": "secretvalue"}, {"page_ref": ref, "query": "lunar"}]:
+                    self.assertEqual(ask(bad), {"error": "invalid_request"})
+                self.assertEqual(ask({"page_ref": ref}), self.cli("show-page", ref))
+                self.load("pages", b"updated", "book")
+                self.assertIsNone(ask({"page_ref": ref})["record"])
                 query = dict(query="Eva Oak", near=1, batch="village", source="notes", limit=1)
                 self.assertEqual(ask(query)["hits"][0]["locator"], "line 1")
                 self.assertFalse(ask(dict(query, near=0))["hits"])
@@ -674,11 +777,13 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 if os.name == "posix":
                     self.db.chmod(0o644)
                     self.assertEqual(ask({"query":"Pine"}), {"error":"index_unavailable"})
+                    self.assertEqual(ask({"page_ref": ref}), {"error":"index_unavailable"})
                     self.db.chmod(0o600)
                 self.assertTrue(ask({"query":"Pine"})["hits"])
                 self.db.rename(self.db.with_name("saved.db"))
                 self.cli("add", "sample", doc=clip)
                 self.assertEqual(ask({"query":"piano"}), {"error":"index_unavailable"})
+                self.assertEqual(ask({"page_ref": ref}), {"error":"index_unavailable"})
             finally:
                 proc.stdin.close()
                 status = proc.wait(timeout=5)
