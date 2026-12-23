@@ -32,6 +32,14 @@ const catalogs = {
   workflows: /^https:\/\/github\.com\/actions\/starter-workflows\/blob\/[a-f0-9]{40}\/(?:automation|ci|code-scanning|deployments|pages)\/[A-Za-z0-9][\w.-]{0,99}\.yml$/,
 };
 
+function standardMatches(query: string, url: string) {
+  const q = query.trim();
+  const rfc = /^rfc\s*([1-9]\d{0,4})$/i.exec(q);
+  if (rfc) return url === "https://www.rfc-editor.org/info/rfc" + rfc[1] + "/";
+  if (/^nasa(?:[ -]|$)/i.test(q)) return url.startsWith("https://standards.nasa.gov/");
+  return /mmpds|^mil-hdbk-5j?$/i.test(q) && url.startsWith("https://www.mmpds.org/");
+}
+
 const sources = {
   standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
   music: ["builtin:music"], radio: ["builtin:radio"],
@@ -187,6 +195,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           }
           const blob = h.meta?.blob_sha;
           if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
+            (kind === "standards" && !standardMatches(query, h.url)) ||
             (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
           const nist = kind === "nist";
           if (nist && (h.source !== "builtin:nist" ||

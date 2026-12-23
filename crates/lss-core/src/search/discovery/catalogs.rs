@@ -96,7 +96,10 @@ fn rfc(url: &str, data: &Value) -> Option<Vec<SearchHit>> {
         let mut ids = Vec::new();
         for v in data[key].as_array()? {
             let s = v.as_str()?;
-            s.strip_prefix("RFC")?.parse::<u32>().ok()?;
+            let n = s.strip_prefix("RFC")?;
+            if !(1..=5).contains(&n.len()) || !n.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
             ids.push(s);
         }
         if ids.is_empty() {
@@ -106,11 +109,14 @@ fn rfc(url: &str, data: &Value) -> Option<Vec<SearchHit>> {
     };
     let replaced = refs("obsoleted_by")?;
     let updates = refs("updated_by")?;
-    let summary = format!(
-        "RFC Editor. Obsoleted by {replaced}. Updated by {updates}. {}. {}.",
-        data["status"].as_str()?,
-        data["pub_date"].as_str()?
-    );
+    let status = data["status"].as_str()?;
+    let date = data["pub_date"].as_str()?;
+    let summary =
+        format!("RFC Editor. {status}. {date}. Obsoleted by {replaced}. Updated by {updates}.");
+    // Never silently drop the tail of a notice or a successor list.
+    if status.is_empty() || date.is_empty() || super::clean(&summary, 600) != summary {
+        return None;
+    }
     let mut h = hit(
         STANDARDS,
         "standard",
@@ -118,9 +124,37 @@ fn rfc(url: &str, data: &Value) -> Option<Vec<SearchHit>> {
         format!("https://www.rfc-editor.org/info/{key}/"),
         &summary,
     )?;
+    h.meta.insert("status".into(), json!(status));
     h.meta.insert("obsoleted_by".into(), json!(replaced));
     h.meta.insert("updated_by".into(), json!(updates));
     Some(vec![h])
+}
+
+fn nasa_matches(id: &str, title: &str, query: &[String]) -> bool {
+    let number = words(id);
+    let title = words(title);
+    // A structured identifier must match in order, within the number column.
+    let mut terms = query.iter().skip(1).peekable();
+    let mut fields = number.iter().skip(1);
+    if terms
+        .peek()
+        .is_some_and(|s| matches!(s.as_str(), "std" | "hdbk" | "spec"))
+    {
+        if terms.next() != fields.next() {
+            return false;
+        }
+    } else {
+        fields.next();
+    }
+    while terms
+        .peek()
+        .is_some_and(|s| s.as_bytes()[0].is_ascii_digit())
+    {
+        if terms.next() != fields.next() {
+            return false;
+        }
+    }
+    terms.all(|s| number.contains(s) || (!s.as_bytes()[0].is_ascii_digit() && title.contains(s)))
 }
 
 fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) -> Option<bool> {
@@ -144,11 +178,20 @@ fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) ->
             || path != format!("/standard/NASA/{}", id.replace('.', ""))
             || title.is_empty()
             || version.is_empty()
+            || version.len() > 64
+            || !version.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+            || id.len() > 80
+            || change.len() > 32
         {
             return None;
         }
-        let fields = words(&format!("{id} {title}"));
-        if !query.iter().all(|t| fields.contains(t)) {
+        let date = date.parse::<NaiveDate>().ok()?;
+        for d in [&changed, &reviewed] {
+            if !d.is_empty() {
+                d.parse::<NaiveDate>().ok()?;
+            }
+        }
+        if !nasa_matches(&id, &title, query) {
             continue;
         }
         let mut info = format!("NASA NTSS. Version {version}. Document {date}.");
@@ -168,19 +211,29 @@ fn nasa(html: &str, page: usize, query: &[String], hits: &mut Vec<SearchHit>) ->
             format!("https://standards.nasa.gov{path}"),
             &info,
         )?;
-        h.published_at = Some(date.parse::<NaiveDate>().ok()?.to_string());
+        h.published_at = Some(date.to_string());
         h.meta.insert("version".into(), json!(version));
         hits.push(h);
     }
     if seen == 0 {
         return None;
     }
-    let next = first(doc.root_element(), "a[aria-label='Next page']");
-    match next {
-        Some(a) if page < 3 && a.attr("href")? == format!("?page={}", page + 1) => Some(true),
-        Some(_) => None,
-        None => Some(false),
+    // Accept only the site's sequential page numbers. Never follow a supplied origin.
+    let mut next = false;
+    let mut later = false;
+    for link in doc.select(&Selector::parse("a[aria-label='Next page'], a[rel~='next'], a.usa-pagination__next-page, a[href^='?page=']").unwrap()) {
+        let href = link.attr("href")?;
+        let explicit = link.attr("aria-label") == Some("Next page")
+            || link.attr("rel").is_some_and(|r| r.split_whitespace().any(|v| v == "next"))
+            || link.text().any(|t| t.trim().eq_ignore_ascii_case("next"));
+        if explicit && href != format!("?page={}",page+1) { return None; }
+        if href.contains('&') && !explicit { continue; } // table sort links
+        let n = href.strip_prefix("?page=")?.parse::<usize>().ok()?;
+        if n > 3 || href != format!("?page={n}") { return None; }
+        next |= n == page + 1;
+        later |= n > page;
     }
+    (next == later).then_some(next)
 }
 
 fn sha(v: &Value) -> Option<&str> {
@@ -207,10 +260,13 @@ fn files(source: &str, repo: &str, commit: &str, tree: &Value, q: &str) -> Optio
     let mut found = Vec::new();
     let mut eligible = false;
     for item in tree["tree"].as_array()? {
-        if item["mode"] != "100644" || item["type"] != "blob" {
-            continue;
-        }
         let path = item["path"].as_str()?;
+        let blob = sha(&item["sha"])?;
+        match (item["mode"].as_str()?, item["type"].as_str()?) {
+            ("100644", "blob") => (),
+            ("100755" | "120000", "blob") | ("040000", "tree") | ("160000", "commit") => continue,
+            _ => return None,
+        }
         let Some(m) = pattern.captures(path) else {
             continue;
         };
@@ -230,11 +286,16 @@ fn files(source: &str, repo: &str, commit: &str, tree: &Value, q: &str) -> Optio
                 "{repo} at {commit}. Inspect code, dependencies and permissions before use. Listing does not guarantee safety."
             ),
         )?;
-        h.meta.insert("blob_sha".into(), json!(sha(&item["sha"])?));
-        found.push((terms != query, !query.iter().all(|t| terms.contains(t)), h));
+        h.meta.insert("blob_sha".into(), json!(blob));
+        let rank = (
+            !name.eq_ignore_ascii_case(q.trim()),
+            terms != query,
+            !query.iter().all(|t| terms.contains(t)),
+        );
+        found.push((rank, h));
     }
-    found.sort_by_key(|(a, b, _)| (*a, *b));
-    eligible.then(|| found.into_iter().map(|(_, _, h)| h).collect())
+    found.sort_by_key(|(rank, _)| *rank);
+    eligible.then(|| found.into_iter().map(|(_, h)| h).collect())
 }
 
 pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
@@ -337,7 +398,7 @@ mod tests {
         };
         let hits = search(STANDARDS, "NASA 8739", 1, |url| async move {
             let html = if url == NASA {
-                row(5001) + r#"<a aria-label="Next page" href="?page=1">Next</a>"#
+                row(5001) + r#"<a rel="next" href="?page=1">Next</a>"#
             } else {
                 assert_eq!(url, format!("{NASA}?page=1"));
                 row(8739)
@@ -346,7 +407,34 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(hits[0].title, "NASA-STD-8739 Equipment");
         assert!(hits[0].snippet.contains("2026-01-05"));
+        for (link, expected) in [
+            (
+                r#"<a aria-label="Next page" href="?page=1">Next</a>"#,
+                Some(true),
+            ),
+            (
+                r#"<a rel="next" href="https://example.org/">Next</a>"#,
+                None,
+            ),
+            (r#"<a href="?page=2">3</a>"#, None),
+        ] {
+            assert_eq!(nasa(&(row(5001) + link), 0, &[], &mut vec![]), expected);
+        }
+        assert!(
+            nasa(
+                &row(5001).replace(">B<", ">B\u{202e}<"),
+                0,
+                &[],
+                &mut vec![]
+            )
+            .is_none()
+        );
+        for q in ["NASA-STD-8739.8", "NASA 8739.8"] {
+            assert!(nasa_matches("NASA-STD-8739.8", "Equipment", &words(q)));
+            assert!(!nasa_matches("NASA-STD-8739.1", "Equipment 8", &words(q)));
+        }
         assert!(nasa(&row(5001).replace("/NASA/", "/fake/"), 0, &[], &mut vec![]).is_none());
     }
 
@@ -357,6 +445,9 @@ mod tests {
         assert_eq!(h[0].meta["obsoleted_by"], "RFC7230");
         assert!(rfc(&reference("RFC 9110").unwrap(), &d).is_none());
         assert!(reference("RFC 55?token=a").is_none());
+        let mut long = d;
+        long["updated_by"] = json!(vec!["RFC9110"; 100]);
+        assert!(rfc(&reference("RFC2616").unwrap(), &long).is_none());
     }
 
     #[test]
@@ -369,6 +460,15 @@ mod tests {
         let hits = matches(&data).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits[0].url.ends_with(&format!("/{id}/src/git/README.md")));
+        let mut malformed = data.clone();
+        malformed["tree"][3]["mode"] = Value::Null;
+        assert!(matches(&malformed).is_none());
+        let names =
+            json!({"truncated":false,"tree":[entry("git-ci","100644"),entry("git_ci","100644")]});
+        assert_eq!(
+            files(kind, repo, &id, &names, "GIT_CI").unwrap()[0].title,
+            "git_ci"
+        );
         data["truncated"] = json!(true);
         assert!(matches(&data).is_none());
     }
