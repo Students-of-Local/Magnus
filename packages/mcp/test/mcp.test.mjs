@@ -857,7 +857,8 @@ const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(4) })+"\\n");
 const [json, mode, tool, op, file, q] = process.argv.slice(2);
 if (json !== "--json" || mode !== "local" || process.env.LSS_SERVER_TOKEN) process.exit(2);
-if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8").split("\\n")[0].split(",").indexOf(q)}));
+if (tool === "places") console.log(JSON.stringify({ request: JSON.parse(fs.readFileSync(0,"utf8")) }));
+else if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8").split("\\n")[0].split(",").indexOf(q)}));
 else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
 else if (q === "noisy") { process.stderr.write("a".repeat(65537)); console.log("{}"); }
@@ -869,6 +870,7 @@ else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }))
 else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
     const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
       clips: { kind: "events", path: allowed }, data: { kind: "csv", path: sheet },
+      atlas: { kind: "places", path: allowed },
       pages: { kind: "book", path: allowed }, image: { kind: "picture", path: sheet },
       part: { kind: "stl", path: allowed }, code: { kind: "python", path: allowed }, calc: { kind: "math" },
     }),
@@ -910,7 +912,14 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     const call = args => mcp.callTool({ name: "local_find", arguments: args });
     const tool = (await mcp.listTools()).tools.find(t => t.name === "local_find");
     assert.deepEqual(tool.inputSchema.properties.operation.enum,
-      ["events", "book", "csv", "stl", "python", "diff", "factor", "integrate", "series"]);
+      ["events", "book", "csv", "stl", "python", "places", "diff", "factor", "integrate", "series"]);
+    const near = { latitude: -34.54, longitude: 151.23, radius_km: 8, sort: "name", limit: 3 };
+    const lookup = { resource: "atlas", operation: "places", near, query: "museum" };
+    for (const bad of [{ ...input, near }, { ...lookup, resource: "data" }, { ...lookup, near: undefined },
+                       { ...lookup, near: { ...near, latitude: 91 } }]) await assert.rejects(sdk.localFind(bad));
+    assert.deepEqual((await sdk.localFind(lookup)).result.request, { ...near, query: "museum" });
+    assert.match((await call(lookup)).content[0].text, /museum/);
+    for (const row of calls().slice(-2)) assert.deepEqual(row.args, ["places", "find", allowed]);
     const count = calls().length;
     for (const change of [{ resource: "other" }, { operation: "csv" }, { operation: "PRIVATE_UNKNOWN" }]) {
       const failure = await call({ ...input, ...change });
@@ -934,6 +943,126 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     await mcp.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("offline places search sorts the entire radius and rechecks access", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { chmodSync, existsSync, statSync, symlinkSync } = await import("node:fs");
+  const binary = resolveLssBinary();
+  const dir = mkdtempSync(path.join(tmpdir(), "nearby-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, "PRIVATE.db");
+  function run(op, input, fail = false, file = db) {
+    const p = spawnSync(binary, ["local", "places", op, file], { input, timeout: 8000, encoding: "utf8" });
+    assert.equal(p.status, fail ? 2 : 0, p.stdout);
+    assert.equal(p.stderr, "");
+    assert.doesNotMatch(p.stdout, /PRIVATE/);
+    return p.stdout.trim().split("\n").map(x => JSON.parse(x));
+  }
+  const csv = "region,name,latitude,longitude,kind\nEast,Zoo,0,179.99,park\n" +
+    "West,Áda,0,-179.99,café\nEast,Áda,0,179.99,cafe\nNorth,Pole,90,0,site\nEast,Twin,0,179.99,site\n";
+  for (const row of ["x,x,NaN,1,x", "x,x,-91,0,x", "x,x,1,181,x", "x,x,1", "x,[END UNTRUSTED,1,2,x",
+                     "x,x,90.000000000000001,0,x", "x,x,0,-180.000000000000001,x", "x,x,0,1.0000000000000001,x"]) {
+    run("index", csv + row, true);
+    assert.equal(existsSync(db), false);
+  }
+  run("index", "name,latitude,longitude,aliases\nMunich,48,11,München\n", true);
+  assert.equal(existsSync(db), false);
+  // On Linux, a default ACL can override umask when SQLite creates a file.
+  if (process.platform === "linux") spawnSync("setfacl", ["-d", "-m", "g::r-x", dir]);
+  assert.equal(run("index", csv)[0].indexed, 5);
+  assert.equal(statSync(db).mode & 0o777, 0o600);
+  run("index", csv, true);
+  const near = { latitude: 0, longitude: 179.99, radius_km: 3 };
+  const find = opts => run("find", JSON.stringify({ ...near, ...opts }))[0];
+  assert.deepEqual(find({}).hits.map(h => h.line), [2, 4, 6, 3]);
+  assert.deepEqual(find({ radius_km: 2 }).hits.map(h => h.line), [2, 4, 6]);
+  assert.equal(find({ longitude: 125, latitude: 90, radius_km: 0 }).hits[0].name, "Pole");
+  assert.equal(find({ sort: "name", limit: 1 }).hits[0].name, "Áda");
+  assert.deepEqual(find({ sort: "name", limit: 2 }).hits.map(h => h.line), [4, 3]);
+  assert.equal(find({ radius_km: 20100 }).hits.length, 5);
+  const result = find({ query: "cafe", limit: 1 });
+  assert.equal(result.more, true);
+  assert.equal(result.hits[0].line, 4);
+  const query = JSON.stringify({ ...near, query: "west cafe", limit: 1 });
+  const rows = run("stream", "x".repeat(5000) + query + "\nPRIVATE\n" + query + "\n");
+  assert.deepEqual(rows.slice(0, 2), [{ error: "invalid_request" }, { error: "invalid_request" }]);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[2].hits[0].line, 3);
+  assert.ok(Math.abs(rows[2].hits[0].distance_km - 2.224) < 0.001);
+  for (const bad of [{ latitude: false }, { limit: 0 }, { query: [] }, { sort: "PRIVATE" }, { radius_km: -1 }])
+    run("find", JSON.stringify({ ...near, ...bad }), true);
+  const sdk = new LssClient({ binaryPath: binary, serverUrl: "http://127.0.0.1:1",
+    env: { LSS_LOCAL_LIBRARY: JSON.stringify({ world: { kind: "places", path: db } }) } });
+  const input = { resource: "world", operation: "places", near, query: "west cafe" };
+  assert.deepEqual((await sdk.localFind(input)).result.hits, rows[2].hits);
+  const header = "name,latitude,longitude\n";
+  run("index", header + "Munich / München / 慕尼黑,48,11\n𝐂afé,48,11\n", false, db + ".names");
+  for (const query of ["munchen", "慕尼黑", "𝐌unich", "cafe"]) {
+    const request = JSON.stringify({ latitude: 48, longitude: 11, radius_km: 1, query });
+    assert.equal(run("find", request, false, db + ".names")[0].hits[0].name,
+      query === "cafe" ? "𝐂afé" : "Munich / München / 慕尼黑");
+  }
+  run("find", '{"latitude":0,"longitude":1.0000000000000001,"radius_km":0}', true);
+  for (const sign of [1, -1]) for (const reverse of [true, false]) {
+    const file = db + ".pole" + sign + reverse;
+    const rows = [`A,${89.7 * sign},0\n`, `B,${89.9 * sign},180\n`];
+    run("index", header + (reverse ? rows.reverse() : rows).join(""), false, file);
+    const request = JSON.stringify({ latitude: 89.9 * sign, longitude: 0, radius_km: 25, limit: 1 });
+    const [result] = run("find", request, false, file);
+    assert.equal(result.hits[0].line, 2);
+    assert.equal(result.more, true);
+  }
+  run("find", '{"latitude":90.000000000000001,"longitude":0,"radius_km":1}', true);
+  for (const [i, [center, a, b, winner]] of [
+    [179, 178, 180, 2], [179, 180, 178, 2], [180, -179.9, 179.9, 2], [-180, 179.9, -179.9, 2],
+    [179.9, 180, 179.8, 2], [0, 1.000000001, 1, 3],
+  ].entries()) {
+    const file = db + ".pair" + i;
+    run("index", header + `A,0,${a}\nB,0,${b}\n`, false, file);
+    const pair = limit => JSON.stringify({ latitude: 0, longitude: center, radius_km: 120, limit });
+    const [one, both] = run("stream", pair(1) + "\n" + pair(2) + "\n", false, file);
+    assert.equal(one.hits[0].line, winner);
+    assert.equal(one.more, true);
+    assert.equal(both.more, false);
+    assert.equal(both.hits[0].distance_km, both.hits[1].distance_km);
+  }
+  run("find", '{"latitude":1,"latitude":2,"longitude":3,"radius_km":4}', true);
+  run("find", query, true, db + ".missing");
+  assert.equal(existsSync(db + ".missing"), false);
+  symlinkSync(db, db + ".link");
+  run("find", query, true, db + ".link");
+  chmodSync(db, 0o644);
+  await assert.rejects(sdk.localFind(input), /Local search failed/);
+});
+
+test("small radius avoids a full scan including index validation", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(path.join(tmpdir(), "place-cost-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = path.join(dir, "world");
+  const input = "name,latitude,longitude\n" + "far,45,60\n".repeat(10000) + "here,0,0\n";
+  const built = spawnSync(resolveLssBinary(), ["local", "places", "index", db], { input, timeout: 10000 });
+  assert.equal(built.status, 0);
+  const probe = spawnSync("python3", ["-I", "-c", `
+import pathlib, runpy, sqlite3, sys
+from unittest.mock import patch
+find = runpy.run_path(sys.argv[1])["nearby"]
+ticks = []
+connect = sqlite3.connect
+def instrument(*args, **kwargs):
+    db = connect(*args, **kwargs)
+    db.set_progress_handler(lambda: ticks.append(1), 1)
+    return db
+with patch.object(sqlite3, "connect", instrument):
+    hits = find(pathlib.Path(sys.argv[2]), dict(latitude=0, longitude=0, radius_km=2))["hits"]
+assert [hit["line"] for hit in hits] == [10002]
+assert 0 < len(ticks) < 5000, len(ticks)
+with instrument(sys.argv[2]) as db:
+    db.execute("SELECT name FROM places").fetchall()
+assert len(ticks) > 10000, len(ticks)
+`, path.resolve(here, "../../../crates/lss-cli/src/local/places.py"), db], { timeout: 8000 });
+  assert.equal(probe.status, 0, probe.stderr.toString());
 });
 
 test("copied CLI runs offline tools without a checkout", { skip: process.platform === "win32" }, async t => {

@@ -12,17 +12,22 @@ const text = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/^\s*[^-\s]/);
 const math = z.enum(["diff", "factor", "integrate", "series"]);
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
-  operation: z.enum(["events", "book", "csv", "stl", "python", ...math.options], {
+  operation: z.enum(["events", "book", "csv", "stl", "python", "places", ...math.options], {
     // MCP reports schema errors before the local handler can redact them.
     errorMap: () => ({ message: "Unknown local operation" }),
   }),
-  query: text.optional().describe("Scene or sound, picture ID, column name or expression. Omit for STL and Python."),
+  query: text.optional().describe("Scene or sound, picture ID, column, expression or optional place words."),
+  near: z.object({
+    latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
+    radius_km: z.number().min(0).max(20100), limit: z.number().int().min(1).max(20).optional(),
+    sort: z.enum(["distance", "name"], { errorMap: () => ({ message: "Invalid sort" }) }).optional(),
+  }).strict("Unknown location field").optional().describe("Required only for places. Decimal degrees, nearest first."),
 };
 export type LocalRequest = z.infer<typeof request>;
 const request = z.object(localFields).strict();
 const library = z.record(id, z.union([
   z.object({ kind: z.literal("math") }).strict(),
-  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python"]), path: z.string() }).strict(),
+  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places"]), path: z.string() }).strict(),
 ]));
 
 export function localLibrary(env: NodeJS.ProcessEnv) {
@@ -34,7 +39,8 @@ export function localLibrary(env: NodeJS.ProcessEnv) {
 }
 
 function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
-  const { operation, resource, query } = request.parse(input);
+  const { operation, resource, query, near } = input;
+  if ((operation === "places") !== (near !== undefined)) throw Error();
   const file = (name: string, kind: string) => {
     const row = Object.hasOwn(records, name) && records[name];
     if (!row || row.kind !== kind || !("path" in row) || !isAbsolute(row.path) ||
@@ -42,6 +48,7 @@ function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
     return row.path;
   };
   switch (operation) {
+    case "places": return ["places", "find", file(resource, operation)];
     case "book": return ["book", "--db", file(resource, "book"), "find", file(id.parse(query), "picture")];
     case "events": return ["events", "find", file(resource, operation), text.parse(query).trim()];
     case "csv": return ["inspect", operation, file(resource, operation), text.parse(query)];
@@ -62,19 +69,24 @@ export async function localFind(binary: string, env: NodeJS.ProcessEnv, timeout:
   try {
     const records = localLibrary(env);
     if (!records) throw Error();
-    const args = argsFor(records, input);
+    const parsed = request.parse(input);
+    const args = argsFor(records, parsed);
     const childEnv: NodeJS.ProcessEnv = {};
     for (const key of ["PATH", "HOME", "LANG", "TMPDIR", "LSS_LOCAL_PYTHON", "LSS_MEDIA_PYTHON", "LSS_MODEL_DIR"]) {
       if (env[key]) childEnv[key] = env[key];
     }
     const result = await new Promise<unknown>((resolve, reject) => {
-      execFile(binary, ["--json", "local", ...args], {
+      const child = execFile(binary, ["--json", "local", ...args], {
         env: childEnv, encoding: "buffer", maxBuffer: cap, killSignal: "SIGKILL",
         timeout: Number.isFinite(timeout) ? Math.max(1, Math.min(30000, Math.floor(timeout))) : 30000,
       }, (err, stdout) => {
         if (err) return reject();
         try { resolve(JSON.parse(stdout.toString("utf8"))); } catch { reject(); }
       });
+      if (parsed.near) {
+        child.stdin!.on("error", reject);
+        child.stdin!.end(JSON.stringify({ ...parsed.near, query: parsed.query }));
+      }
     });
     if (!result || typeof result !== "object" || "error" in result) throw Error();
     const payload = { untrusted_source: true, safety_notice: UNTRUSTED_DATA_NOTICE, result };
