@@ -23,7 +23,7 @@ const PRIVATE_MODE_UA: &str =
 
 /// Socket-time DNS resolver enforcing SSRF and `.onion` DNS-leak boundaries on every connect
 /// and every redirect hop, eliminating DNS-rebinding TOCTOU windows while preserving HTTP/2 pooling.
-struct SafePublicResolver;
+pub(crate) struct SafePublicResolver;
 
 impl Resolve for SafePublicResolver {
     fn resolve(&self, name: Name) -> Resolving {

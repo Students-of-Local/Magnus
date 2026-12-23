@@ -15,6 +15,7 @@ Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/
 | A topic | `lss search --sources builtin:frontier "solar eclipse"` | Ranked links from several public sources |
 | A question | `lss answer "How is a leap second announced?"` | Passages with numbered citations |
 | A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
+| A link to keep | [`lss save --direct URL`](#save-a-web-page-or-download-a-file) | A new Markdown file or a download |
 | A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
 | A scan, picture or recording | [`lss local --help`](docs/local.md) | Page regions, searchable PDFs, tables and time-coded clips |
 
@@ -92,6 +93,29 @@ The CLI skips web configuration and reads no file contents. There is no cache or
 Search catalog metadata with `lss search '"Apollo 11"' --sources archive --json`. To locate one public page near a date, use `lss search "2019-07-20 https://www.nasa.gov/" --sources builtin:wayback --timeout-ms 12000 --json`. Use the same query and source in full MCP search. The lookup sends the date and original URL to the Internet Archive. Use a canonical, public URL without a query string or fragment.
 
 Check `meta.captured_at` against `meta.requested_date`. The nearest available capture may be on a different day. Its timestamp describes the archive copy. Verify the page before citing it. Plain search requests only the locator. Research and highlights may open the result. The existing `wayback` source lists CDX captures.
+
+## Save a web page or download a file
+
+Ask your agent to “save this article as Markdown” or “download the PDF at this link.” Give it the public URL. For a page you only need to read, use `scrape` or compact `read`.
+
+```sh
+mkdir -p downloads
+lss save --direct https://www.mmpds.org/mmpds-2026-released/ -o downloads --name changes
+lss save --direct https://www.faa.gov/documentLibrary/media/Advisory_Circular/AC25.613-1.pdf -o downloads --name guidance --json
+```
+
+The first command creates `changes.md` with the source and readable text. The second writes `guidance.pdf` and returns a receipt with filename, byte count, SHA-256, warning count and final source. Add `--original` for HTML source as `.html.txt`. Omit `--name` for a name based on the saved bytes. Pick another name if the file already exists. A name starts with a letter or digit and allows up to 64 ASCII letters, digits, hyphens and underscores. Use an existing directory you control.
+
+For full or compact MCP and the SDK, set `LSS_SAVE_DIR` to an absolute directory on the machine running the CLI. Restart the server. The optional `save` tool and `client.save` accept the same input.
+
+```json
+{"url":"https://www.mmpds.org/mmpds-2026-released/","name":"changes"}
+```
+
+- **Public connection.** Use `--direct` in the CLI or set `LSS_SAVE_DIRECT=1` on the agent host. The site sees your IP. Each request runs locally even when search uses a daemon. The agent cannot select a route or directory through this tool. Other full-server tools such as `download` have separate controls.
+- **Private connection.** Without direct permission or with private mode on, `save` requires a trusted local Tor SOCKS5h endpoint. Set `LSS_TOR_SOCKS_URL` (default `socks5h://127.0.0.1:9050`) and set `LSS_SAVE_TRUST_TOR=1` only after verifying that it blocks nonpublic destinations when resolving names. There is no direct retry. The endpoint can see destinations. Use public links without secrets. The host sees the URL and saved content. Receipts drop query strings and fragments. Pipe one URL to `lss save -` to keep it off the command line.
+- **Limits.** One GET per hop, up to six redirects. The default transfer deadline is 20 seconds. Only complete, uncompressed HTTP 200 responses are accepted. Limits are 96 MiB per file and 4 MiB for UTF-8 HTML and extracted Markdown. Unknown files get `.bin`. Extraction can omit navigation and dynamic content. For a JavaScript shell, try `lss scrape --browser` where authorized.
+- **Trust.** Save scans before publishing and blocks critical findings. A digest lets you compare bytes. Check authorship separately. Treat files and links as untrusted even when the scan reports zero warnings. Nothing runs automatically.
 
 ## Private search for people and agents
 

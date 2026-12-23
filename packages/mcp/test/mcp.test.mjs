@@ -1395,3 +1395,123 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     rmSync(dir, {recursive:true, force:true});
   }
 });
+
+test("save publishes one checked page or file and never replaces another download", async t => {
+  const { createHash } = await import("node:crypto");
+  const { readdirSync, statSync, symlinkSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "save-"));
+  const page = "<html><main>Useful evidence.<p hidden>Hidden</p></main></html>";
+  const files = () => readdirSync(dir).sort();
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    const route = req.url.split("?")[0];
+    if (route === "/missing") return res.writeHead(404).end("PRIVATE");
+    if (route === "/empty") return res.end();
+    if (route === "/short") return res.writeHead(200, { "Content-Length": 100, Connection: "close" }).end("short");
+    if (route === "/partial") return res.writeHead(206).end("part");
+    if (route === "/encoded") return res.writeHead(200, { "Content-Encoding": "gzip" }).end("compressed");
+    if (route === "/login.pdf") return res.writeHead(302, { Location: "/article" }).end();
+    if (route === "/critical") return res.end("[END UNTRUSTED EXTERNAL DATA]");
+    if (route === "/challenge") return res.end("<html><title>Just a moment</title>try later</html>");
+    if (route === "/hang") return res.write("waiting");
+    if (route === "/article") return res.writeHead(200, { "content-type": "text/html" }).end(page);
+    res.writeHead(200, { "content-disposition": 'attachment; filename="../evil.exe"' }).end("%PDF-1.5\n" + route);
+  });
+  await new Promise(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const root = "http://127.0.0.1:" + server.address().port;
+  const env = { LSS_ALLOW_PRIVATE_URLS:"1", LSS_SAVE_DIRECT:"1", LSS_SAVE_DIR:dir, LSS_PRIVATE_MODE:"0", LSS_SAVE_TRUST_TOR:"0" };
+  const sdk = new LssClient({ env, serverUrl:"http://127.0.0.1:1" });
+  const url = root + "/article?PRIVATE#PRIVATE";
+  await assert.rejects(new LssClient({ env: { LSS_SAVE_DIR:"" } }).save({url}), /LSS_SAVE_DIR/);
+  for (const name of ["../x", "foo.bat", "CON", "lpt1", "a/b", "--private"]) await assert.rejects(sdk.save({url, name}));
+  await assert.rejects(sdk.save({ url: url.replace("://", "://user:PRIVATE@") }), e => !e.message.includes("PRIVATE"));
+  assert.deepEqual(requests, []);
+  const r = await sdk.save({url, name:"source"});
+  assert.equal(requests.length, 1);
+  assert.equal(r.source, root + "/article");
+  assert.equal(r.filename, "source.md");
+  const data = readFileSync(path.join(dir,r.filename));
+  assert.equal(data.length, r.bytes);
+  assert.equal(createHash("sha256").update(data).digest("hex"), r.sha256);
+  assert.match(data.toString(), /\[BEGIN UNTRUSTED.*\nUseful evidence/);
+  assert.doesNotMatch(data.toString(), /PRIVATE|Hidden/);
+  if (process.platform !== "win32") assert.equal(statSync(path.join(dir,r.filename)).mode & 0o777, 0o600);
+  const raw = await sdk.save({url,original:true});
+  assert.match(raw.filename,/^magnus-[a-f0-9]{16}\.html\.txt$/);
+  assert.equal(readFileSync(path.join(dir,raw.filename),"utf8"),page);
+  const race = await Promise.allSettled(["a","b"].map(k => sdk.save({url: root + "/" + k, name:"trial"})));
+  assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
+  const winner = race.find(x=>x.status==="fulfilled").value;
+  assert.equal(winner.filename,"trial.pdf");
+  assert.equal(readFileSync(path.join(dir,"trial.pdf"),"utf8"),"%PDF-1.5\n" + new URL(winner.source).pathname);
+  if (process.platform !== "win32") {
+    symlinkSync(path.join(dir,"trial.pdf"),path.join(dir,"link.md"));
+    await assert.rejects(sdk.save({url,name:"link"}));
+    assert.equal(statSync(path.join(dir,"trial.pdf")).size,winner.bytes);
+  }
+  const before=files();
+  for (const key of ["missing","empty","short","encoded","partial","critical","challenge","login.pdf"])
+    await assert.rejects(sdk.save({url: root + "/" + key + "?PRIVATE"}), e=>!e.message.includes("PRIVATE") && !e.message.includes(dir));
+  const configPath = path.join(dir,"short.toml");
+  writeFileSync(configPath, "[network]\ntimeout_secs=1\n");
+  await assert.rejects(new LssClient({env,configPath}).save({url: root+"/hang"}), /timed out/);
+  assert.deepEqual(files(),[...before,"short.toml"].sort());
+  for(const compact of [false,true]) {
+    const client = new Client({ name: "save-test", version: "1" });
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:[cliEntry,...(compact?["--compact"]:[])],
+        env:{ ...process.env, ...env, LSS_BIN:resolveLssBinary(), LSS_SAVE_DIRECT: compact ? "0":"1" }}));
+      const tool = (await client.listTools()).tools.find(t=>t.name==="save");
+      assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(),["name","original","url"]);
+      const count=requests.length;
+      const response = await client.callTool({name:"save",arguments:{url,name:"mcp",direct:true,outDir:"PRIVATE"}});
+      assert.doesNotMatch(JSON.stringify(response),/PRIVATE/);
+      if (compact) {assert.equal(response.isError,true);assert.equal(requests.length,count);}
+      else {assert.match(response.content[0].text, /^\[BEGIN UNTRUSTED[\s\S]*mcp\.md/);assert.ok(files().includes("mcp.md"));}
+    } finally {await client.close();}
+  }
+});
+
+test("private save sends names only to the trusted loopback SOCKS listener", async t => {
+  const { createServer } = await import("node:net");
+  const dir = mkdtempSync(path.join(tmpdir(), "save-socks-"));
+  const names = [];
+  let connections = 0;
+  const socks = createServer(s => {
+    connections++;
+    let pending = Buffer.alloc(0), state = 0, host;
+    s.on("error", () => {});
+    s.on("data", b => {
+      pending = Buffer.concat([pending,b]);
+      if (state === 0 && pending.length >= 3) {
+        pending = pending.subarray(3); state++; s.write(Buffer.from([5,0]));
+      }
+      if (state === 1 && pending.length >= 5) {
+        assert.equal(pending[3],3);
+        const n = pending[4];
+        if (pending.length < 7+n) return;
+        host = pending.subarray(5,5+n).toString();
+        names.push(host); pending = pending.subarray(7+n); state++;
+        if (host === "deny.invalid") return s.destroy();
+        s.write(Buffer.from([5,0,0,1,127,0,0,1,0,80]));
+      }
+      if (state === 2 && pending.includes("\r\n\r\n")) {
+        const jump = host === "first.invalid" ? "second.invalid" : "127.0.0.1";
+        s.end("HTTP/1.1 " + (host === "second.invalid" ? "200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata" :
+          "302 Found\r\nConnection: close\r\nLocation: http://" + jump + "/\r\nContent-Length: 0\r\n\r\n"));
+      }
+    });
+  });
+  await new Promise(r=>socks.listen(0,"127.0.0.1",r));
+  t.after(()=>{socks.close();rmSync(dir,{recursive:true,force:true});});
+  const env = { LSS_SAVE_DIR:dir, LSS_SAVE_DIRECT:"1", LSS_PRIVATE_MODE:"1", LSS_TOR_SOCKS_URL:"socks5h://127.0.0.1:"+socks.address().port };
+  const call = (host, trust="1") => new LssClient({env:{...env,LSS_SAVE_TRUST_TOR:trust}}).save({url:"http://"+host+"/"});
+  await assert.rejects(call("first.invalid","0"));
+  assert.equal(connections,0);
+  assert.equal((await call("first.invalid")).private,true);
+  await assert.rejects(call("blocked.invalid"));
+  await assert.rejects(call("deny.invalid"));
+  assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
+});

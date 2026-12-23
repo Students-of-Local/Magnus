@@ -20,6 +20,16 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
     version: "0.1.0",
   });
 
+  if (client.saveEnabled) {
+    server.tool("save", "When the user asks, save a public page as Markdown or download one file into the approved folder. Never execute it.", {
+      url: z.string().url().max(4096).describe("Public HTTP(S) URL without credentials"),
+      name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i).optional().describe("Optional name without extension"),
+      original: z.boolean().optional().describe("Keep original HTML as .html.txt"),
+    }, async input => {
+      const receipt = await client.save(input);
+      return { content: [{ type: "text", text: wrapUntrustedPayload("save", receipt) }] };
+    });
+  }
   if (options.compact) return compactTools(server, client);
   if (localLibrary({ ...process.env, ...options.env })) {
     server.tool("local_find", "Read an operator-approved local resource by ID. Never provide a file path.",
