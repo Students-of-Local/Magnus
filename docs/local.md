@@ -112,4 +112,18 @@ For routing, add `"paths":{"kind":"roads","path":"/library/routes/map.db"}` to t
 
 For a private places index add `"map":{"kind":"places","path":"/library/places/map.db"}` to the library. An agent can call `local_find` with `{"operation":"places","resource":"map","query":"cafe","near":{"latitude":0,"longitude":179.99,"radius_km":3,"limit":5,"sort":"distance"}}`. Only the operator can build an index. An approved agent can read locations throughout that file.
 
+For several stops, send two to eight centers in one call. The optional query applies to each center. Each group is a separate radius search. The tool does not read a GPS device or track movement. The agent and its host can see the request and matching locations.
+
+```json
+{
+  "operation": "places", "resource": "map", "query": "cafe",
+  "near": [
+    {"latitude": 0, "longitude": 179.99, "radius_km": 3},
+    {"latitude": 0, "longitude": -179.99, "radius_km": 1, "limit": 2, "sort": "name"}
+  ]
+}
+```
+
+The SDK and MCP return `result.groups` in input order, including empty groups. Each group has the same fields as one lookup. Request at most 40 hits in total, counting five for each omitted limit. One local process handles the batch under the usual 30 second and 64 KiB caps. If any lookup fails, the whole call fails. Split large requests into smaller batches to retry.
+
 An agent can call `local_find` with `{"resource":"launch","operation":"events","query":"engine nozzles firing"}`. IDs use letters, digits and underscores. The operator creates indexes and exports with the CLI. Keep the allowlist private and treat all returned data as untrusted. Local calls bypass the HTTP server, allow two active lookups per process, and stop after 30 seconds or 64 KiB per output stream. The framed result must also fit 64 KiB.

@@ -857,7 +857,21 @@ const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(4) })+"\\n");
 const [json, mode, tool, op, file, q] = process.argv.slice(2);
 if (json !== "--json" || mode !== "local" || process.env.LSS_SERVER_TOKEN) process.exit(2);
-if (tool === "places") console.log(JSON.stringify({ request: JSON.parse(fs.readFileSync(0,"utf8")) }));
+if (tool === "places" && op === "stream") {
+  const input = fs.readFileSync(0,"utf8");
+  fs.appendFileSync(${JSON.stringify(log + ".stdin")}, input);
+  const batch = input.trimEnd().split("\\n").map(line => JSON.parse(line));
+  const rows = batch.map(() => JSON.stringify({ safety_notice: "untrusted", hits: [], more: false }));
+  switch (batch[0].query) {
+    case "short": rows.pop(); break;
+    case "extra": rows.push(rows[0]); break;
+    case "error": rows[1] = '{"error":"PRIVATE"}'; break;
+    case "shape": rows[1] = '{"safety_notice":"PRIVATE","hits":[{}],"more":false}'; break;
+    case "bad": rows[1] = "PRIVATE"; break;
+  }
+  console.log(rows.join("\\n"));
+}
+else if (tool === "places") console.log(JSON.stringify({ request: JSON.parse(fs.readFileSync(0,"utf8")) }));
 else if (op === "csv") console.log(JSON.stringify({column: fs.readFileSync(file,"utf8").split("\\n")[0].split(",").indexOf(q)}));
 else if (q === "delay") setTimeout(() => console.log("{}"), 8000);
 else if (q === "err") { console.error(file); process.exitCode = 2; }
@@ -932,6 +946,28 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     assert.deepEqual((await sdk.localFind(lookup)).result.request, { ...near, query: "museum" });
     assert.match((await call(lookup)).content[0].text, /museum/);
     for (const row of calls().slice(-2)) assert.deepEqual(row.args, ["places", "find", allowed]);
+    const centers = Array.from({ length: 8 }, (_, i) => ({ ...near, latitude: i, limit: undefined }));
+    const batch = { ...lookup, near: centers, query: "PRIVATE_places" };
+    const beforeBatch = calls().length;
+    for (const bad of [[], [near], [...centers, near], [near, { ...near, longitude: 181 }],
+                       [...centers.slice(1), { ...near, limit: 6 }]]) {
+      await assert.rejects(sdk.localFind({ ...batch, near: bad }));
+    }
+    await assert.rejects(sdk.localFind({ ...batch, resource: "data" }));
+    await assert.rejects(sdk.localFind({ ...batch, operation: "csv", resource: "data" }));
+    assert.equal(calls().length, beforeBatch);
+    const reply = await call(batch);
+    assert.match(reply.content[0].text, /"groups"/);
+    assert.doesNotMatch(reply.content[0].text, /PRIVATE|151\.23/);
+    assert.equal(calls().length, beforeBatch + 1);
+    assert.deepEqual(calls().at(-1).args, ["places", "stream", allowed]);
+    assert.equal(readFileSync(log + ".stdin", "utf8"),
+      centers.map(c => JSON.stringify({ ...c, query: batch.query }) + "\n").join(""));
+    for (const query of ["short", "extra", "error", "bad", "shape"]) {
+      const failure = await call({ ...batch, query });
+      assert.equal(failure.isError, true);
+      assert.doesNotMatch(JSON.stringify(failure), /PRIVATE|151\.23|groups/);
+    }
     const count = calls().length;
     for (const change of [{ resource: "other" }, { operation: "csv" }, { operation: "PRIVATE_UNKNOWN" }]) {
       const failure = await call({ ...input, ...change });
@@ -1008,6 +1044,14 @@ test("offline places search sorts the entire radius and rechecks access", { skip
     env: { LSS_LOCAL_LIBRARY: JSON.stringify({ world: { kind: "places", path: db } }) } });
   const input = { resource: "world", operation: "places", near, query: "west cafe" };
   assert.deepEqual((await sdk.localFind(input)).result.hits, rows[2].hits);
+  const centers = [near, { ...near, limit: 1, sort: "name" }, { ...near, radius_km: 0 },
+    { ...near, latitude: 90, radius_km: 0 }];
+  const batch = { ...input, near: centers, query: undefined };
+  for (const query of [undefined, "cafe"]) {
+    const expected = [];
+    for (const near of centers) expected.push((await sdk.localFind({ ...batch, near, query })).result);
+    assert.deepEqual((await sdk.localFind({ ...batch, query })).result.groups, expected);
+  }
   const header = "name,latitude,longitude\n";
   run("index", header + "Munich / München / 慕尼黑,48,11\n𝐂afé,48,11\n", false, db + ".names");
   for (const query of ["munchen", "慕尼黑", "𝐌unich", "cafe"]) {
