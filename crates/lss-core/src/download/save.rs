@@ -45,11 +45,11 @@ fn client(cfg: &Config, private: bool) -> Result<Client> {
         .no_zstd()
         .redirect(redirect::Policy::none())
         .referer(false)
-        .user_agent(concat!(
-            env!("CARGO_PKG_NAME"),
-            "/",
-            env!("CARGO_PKG_VERSION")
-        ));
+        .user_agent(if private {
+            crate::http::PRIVATE_MODE_UA
+        } else {
+            &cfg.network.user_agent
+        });
     if private {
         let p = Url::parse(&cfg.proxy.tor_socks_url).map_err(|_| error(ROUTE))?;
         if std::env::var("LSS_SAVE_TRUST_TOR").as_deref() != Ok("1")
@@ -73,29 +73,41 @@ fn client(cfg: &Config, private: bool) -> Result<Client> {
     builder.build().map_err(|_| error(FETCH))
 }
 
-fn html_prefix(bytes: &[u8]) -> bool {
-    let start = bytes
+// Inspect the joined chunks once, at EOF or when the page budget is exhausted.
+// None means the entire prefix could still precede an HTML document.
+fn html_prefix(bytes: &[u8]) -> Option<bool> {
+    let mut start = bytes
         .strip_prefix(&[0xef, 0xbb, 0xbf])
         .unwrap_or(bytes)
         .trim_ascii_start();
-    const TAGS: &[&str] = &[
+    while let Some(body) = start.strip_prefix(b"<!--") {
+        let end = body.windows(3).position(|s| s == b"-->")?;
+        start = body[end + 3..].trim_ascii_start();
+    }
+    if b"<!--".starts_with(start) {
+        return None;
+    }
+    for tag in [
         "<!doctype html",
         "<html",
         "<head",
         "<body",
-        "<!--",
         "<title",
         "<main",
         "<script",
         "<form",
         "<article",
         "<div",
-    ];
-    TAGS.iter().any(|p| {
-        start
-            .get(..p.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(p.as_bytes()))
-    })
+    ] {
+        let n = tag.len().min(start.len());
+        if start[..n].eq_ignore_ascii_case(&tag.as_bytes()[..n]) {
+            let b = *start.get(tag.len())?;
+            if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 async fn receive(
@@ -134,17 +146,21 @@ async fn receive(
         if n > limit(*html) {
             return Err(too_big());
         }
-        let sniff = !*html && bytes.len() < 1024;
-        bytes.extend_from_slice(&chunk);
-        if sniff && html_prefix(&bytes[..bytes.len().min(1024)]) {
-            *html = true;
-            if n > page_cap {
+        if !*html && bytes.len() <= page_cap && n > page_cap {
+            bytes.extend_from_slice(&chunk[..page_cap - bytes.len()]);
+            if html_prefix(&bytes) != Some(false) {
                 return Err(too_big());
             }
+            bytes.extend_from_slice(&chunk[chunk.len() - (n - page_cap)..]);
+        } else {
+            bytes.extend_from_slice(&chunk);
         }
     }
     if bytes.is_empty() || size.is_some_and(|n| n != bytes.len() as u64) {
         return Err(error(FETCH));
+    }
+    if bytes.len() <= page_cap && html_prefix(&bytes) == Some(true) {
+        *html = true;
     }
     Ok(bytes)
 }
@@ -331,8 +347,7 @@ pub async fn save(
             MAX_HTML + 1,
         );
         if page.challenge_detected.is_some()
-            || page.js_heavy_detected
-            || page.markdown.trim().is_empty()
+            || (!original && (page.js_heavy_detected || page.markdown.trim().is_empty()))
         {
             return Err(error(
                 "Blocked or empty page. Check access or use a rendered scrape.",
@@ -343,12 +358,10 @@ pub async fn save(
             ext = "md";
             // The trusted closing delimiter is itself a critical signature in remote text.
             // Scan both external representations before adding our own delimiters.
-            warnings += scan(page.markdown.as_bytes(), ext)?.findings.len();
-            bytes = format!(
-                "Source: {source}\n\n{}\n",
-                wrap_untrusted_content("page", &page.markdown)
-            )
-            .into_bytes();
+            let literal = source.replace('!', "%21").replace(char::from(96), "%60");
+            let body = format!("Source: `{literal}`\n\n{}", page.markdown);
+            warnings += scan(body.as_bytes(), ext)?.findings.len();
+            bytes = format!("{}\n", wrap_untrusted_content("page", &body)).into_bytes();
             if bytes.len() > MAX_HTML {
                 return Err(error("Extracted page too large."));
             }
@@ -373,7 +386,18 @@ pub async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn sniff_after_preamble_and_require_complete_tags() {
+        assert_eq!(html_prefix(b"<!-- a --><header>"), Some(false));
+        assert_eq!(
+            html_prefix(b"\xef\xbb\xbf  <!-- a --> <HtML lang='en'>"),
+            Some(true)
+        );
+        assert_eq!(html_prefix(b"  <!-- a --> <ht"), None);
+        assert_eq!(html_prefix(&[b' '; 4096]), None);
+    }
 
     #[tokio::test]
     async fn stream_limits_reject_one_extra_byte_and_broken_framing() {
@@ -383,12 +407,19 @@ mod tests {
             (true, "3\r\nabc\r\n0\r\n\r\n", true),
             (true, "4\r\nabcd\r\n0\r\n\r\n", false),
             (false, "3\r\nabc\r\n", false),
+            (false, "2\r\n  \r\n4\r\n<htm\r\n0\r\n\r\n", false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                stream.read_exact(&mut [0; 3]).await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                while lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some_and(|line| !line.is_empty())
+                {}
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{wire}").as_bytes()).await.unwrap();
                 stream.shutdown().await.unwrap();
             });
