@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1724,4 +1724,105 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   unlinkSync(db + "hard");
   chmodSync(db, 0o644);
   run("find", '{"session":"run1"}', true);
+});
+
+test("local exports require a separate grant, verify artifacts and recover after failures", { skip: !process.getuid }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "exports-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binaryPath = path.join(dir, "cli.cjs"), input = path.join(dir, "private-source");
+  writeFileSync(input, "source");
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
+const [json,local,action,...args] = process.argv.slice(2);
+assert.deepEqual([json,local], ["--json","local"]);
+assert(!process.env.LSS_EXPORT_LIBRARY && !process.env.LSS_SERVER_URL && !process.env.LSS_CONFIG);
+const source_sha256 = "a".repeat(64), content = "private-marker";
+const hash = require("node:crypto").createHash("sha256").update(content).digest("hex");
+if (action === "capture") {
+  const [file,dest,flag,page,plural,count,...rest] = args;
+  assert.deepEqual([path.basename(file),flag,plural,count], ["private-source","--page","--pages","1"]);
+  fs.mkdirSync(dest);
+  if (page === "3") { console.error(file); console.log(content); process.exit(1); }
+  if (page === "4") process.stdout.write(" ".repeat(4097));
+  if (page === "5") {
+    require("node:child_process").spawn(process.execPath, ["-e",
+      "setTimeout(()=>require('node:fs').writeFileSync(process.argv[1],'late'),800)",file], {stdio:"inherit"});
+    setInterval(()=>{},1000);
+    return;
+  }
+  const outputs = {}, table = rest.includes("--table");
+  const names = ["page-"+page+".png"];
+  if (table) {
+    assert.deepEqual(rest,["--box","0","50","800","900","--table","--lang","eng+fra"]);
+    names.push("cells.csv","cells.json");
+  } else if (rest.includes("--ocr")) {
+    names.push("reading.txt","transcript.txt","searchable.pdf","page-1.txt","page-1.tsv","page-1.pdf");
+  } else assert.deepEqual(rest,[]);
+  for (const name of names) {
+    fs.writeFileSync(path.join(dest,name),content);
+    outputs[name] = page === "2" ? source_sha256 : hash;
+  }
+  fs.writeFileSync(path.join(dest,"provenance.json"), JSON.stringify({source_sha256,outputs}));
+  console.log(JSON.stringify({pages:1,cells:table?3:null,empty_ocr_pages:[],empty_table_ocr:false,content}));
+} else {
+  assert.equal(action,"events");
+  const [verb,index,file,start,end,dest] = args;
+  assert.deepEqual([verb,path.basename(index),path.basename(file),start,end],
+    ["extract","index","private-source","123","456"]);
+  fs.writeFileSync(dest,content);
+  console.log(JSON.stringify({start_ms:123,end_ms:456,sound:dest.endsWith(".wav"),source_sha256,clip_sha256:hash,content}));
+}
+`, { mode: 0o700 });
+  const index = path.join(dir, "index");
+  writeFileSync(index, "index");
+  const rows = { doc: { kind: "scan", path: input, lang: "eng+fra" },
+    film: { kind: "video", path: input, index }, sound: { kind: "audio", path: input, index } };
+  const env = { LSS_BIN: binaryPath, LSS_EXPORT_DIR: dir, LSS_EXPORT_LIBRARY: JSON.stringify(rows),
+    LSS_SERVER_URL: "http://127.0.0.1:1", LSS_CONFIG: "private", PATH: process.env.PATH };
+  const make = (extra, timeoutMs) => new LssClient({ binaryPath, env: { ...env, ...extra }, timeoutMs, serverUrl: env.LSS_SERVER_URL });
+  const sdk = make(), image = { resource: "doc", format: "image" };
+  const clip = { resource: "film", format: "clip", start_ms: 123, end_ms: 456 };
+  assert.equal(make({ LSS_EXPORT_LIBRARY: "", LSS_LOCAL_LIBRARY: env.LSS_EXPORT_LIBRARY, LSS_SAVE_DIR: dir }).exportEnabled, false);
+  chmodSync(dir, 0o755);
+  assert.equal(sdk.exportEnabled, false);
+  chmodSync(dir, 0o700);
+  symlinkSync(input, path.join(dir,"link"));
+  assert.equal(make({ LSS_EXPORT_LIBRARY: JSON.stringify({ doc: { kind:"scan", path:path.join(dir,"link") } }) }).exportEnabled, false);
+  for (const bad of [{ resource:"constructor" }, { resource:"../file" }, { path:input }, { pages:7 },
+    { box:[0,0,0,1] }, { format:"table",pages:2 }, { start_ms:0 }, { page:2 }, { page:3 }, { page:4 },
+    { ...clip,end_ms:120124 }, { ...clip,page:1 }, { ...clip,resource:"doc" }]) {
+    await assert.rejects(sdk.localExport({ ...image, ...bad }), /^Error: Local export failed\.[^/]*$/);
+  }
+  const slow = make({}, 350).localExport({ ...image, page:5 });
+  await assert.rejects(sdk.localExport(image), /busy/);
+  await assert.rejects(slow, /Local export failed/);
+  const folders = () => readdirSync(dir).filter(name => name.startsWith("export-"));
+  assert.deepEqual(folders(), []);
+  const table = await sdk.localExport({ ...image, format:"table", box:[0,50,800,900] });
+  assert.equal(table.cells, 3);
+  assert.match(table.filename, /\/cells.csv$/);
+  assert.match((await sdk.localExport(clip)).filename, /\/clip.mp4$/);
+  assert.match((await sdk.localExport({ ...clip, resource:"sound" })).filename, /\/clip.wav$/);
+  for (const flags of [[], ["--compact"]]) {
+    const client = new Client({ name:"local-exports", version:"1" });
+    await client.connect(new StdioClientTransport({ command:process.execPath, args:[cliEntry,...flags], env }));
+    try {
+      const call = args => client.callTool({ name:"local_export", arguments:{ ...image, ...args } });
+      for (const args of [{ resource:"unknown" }, { page:3 }, { dest:dir }, { format:"private-marker" }]) {
+        const result = await call(args);
+        assert(result.isError);
+        assert(!JSON.stringify(result).includes(dir) && !JSON.stringify(result).includes("private-marker"));
+      }
+      const result = await call({ format:"ocr" }), text = result.content[0].text;
+      assert.match(text, /^\[BEGIN UNTRUSTED/);
+      assert(!text.includes(dir) && !text.includes("private-marker"));
+      assert.match(text, /export-[a-zA-Z0-9]+\/pages\/searchable.pdf/);
+      assert.match(text, /reading.txt/);
+    } finally { await client.close(); }
+  }
+  assert.equal(readFileSync(input, "utf8"), "source");
+  assert.equal(folders().length, 5);
+  for (let n = 5; n < 32; n++) mkdirSync(path.join(dir, "export-" + n));
+  await assert.rejects(sdk.localExport(image), /Local export failed/);
+  assert.equal(folders().length, 32);
 });

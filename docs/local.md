@@ -37,6 +37,37 @@ Start and end use milliseconds. Inspect the full interval around a candidate. [M
 
 For [data inspection and symbolic math](local-analysis.md), try `lss local inspect csv samples.csv temperature`, `lss local inspect stl part.stl --near 6 2 0`, `lss local inspect python sample.py` or `lss local math integrate 'x**2*sin(x)'`.
 
+## Give an agent a file to hand back
+
+Use `local_export` in full or compact MCP, or `client.localExport(input)` in the SDK. This is a separate, opt-in Unix permission. Read access, web downloads and private search never grant it. The tool writes local files. It does not upload them or send the contents to the model.
+
+First prepare the [scan tools](local-capture.md) or [media tools and index](local-events.md). Start the server with a trusted absolute `LSS_BIN` and a new, private export directory. Use absolute regular files for the CLI, sources and indexes. Keep them, their parent directories, dependencies and the executable search path under your control. Final symlinks are rejected. For example, replace these paths with your own.
+
+```sh
+export LSS_BIN=/opt/search/bin/lss
+export LSS_EXPORT_DIR="$HOME/evidence"
+mkdir -m 700 "$LSS_EXPORT_DIR"
+export LSS_EXPORT_LIBRARY='{
+  "aid": {"kind":"scan","path":"/data/aid.pdf","lang":"eng"},
+  "talk": {"kind":"audio","path":"/data/talk.wav","index":"/data/talk.idx"},
+  "flight": {"kind":"video","path":"/data/launch.mp4","index":"/data/launch.idx"}
+}'
+```
+
+Give the agent just the approved IDs. Each allows extraction across that entire source. To return the financial aid instructions, crop a figure, copy a ruled table or make a clip, pass one of these requests.
+
+```jsonl
+{"resource":"aid","format":"ocr","page":2,"pages":3}
+{"resource":"aid","format":"image","page":4,"box":[100,250,900,750]}
+{"resource":"aid","format":"table","page":3}
+{"resource":"talk","format":"clip","start_ms":91680,"end_ms":94500}
+{"resource":"flight","format":"clip","start_ms":11000,"end_ms":16500}
+```
+
+Open `filename` relative to `LSS_EXPORT_DIR`. The receipt includes the source hash and each file's relative name, size and SHA-256. Check the source hash against your search hit and inspect the result before sharing. OCR yields a searchable PDF plus text and page files. Check empty-page and empty-table warnings. Crops use thousandths of a page from the top left. The default is one page starting at page 1. Request up to six consecutive pages or one table page. Clips use milliseconds, up to 120 seconds, as WAV audio or silent MP4. A changed recording needs a new index.
+
+Use a dedicated folder with a disk quota. The server runs one export at a time per process, checks for 32 existing `export-*` entries before starting, and accepts up to 512 MiB per result. Temporary work can take extra space. Files are unencrypted and persist until you move or remove them. If a job fails, check the local tools, ranges, disk space and time budget. Try a smaller range.
+
 ## Find nearby places offline
 
 Build a point index once from a CSV you trust. This example looks across the international date line for a place whose name or category matches “cafe”. The sample coordinates are fictional.
@@ -147,7 +178,7 @@ The agent can search the entire approved index. Separate sessions into different
 
 ## Give an agent read access
 
-The full MCP server offers `local_find` only when the operator supplies a valid library on Unix. Compact mode stays unchanged. The same policy applies to the SDK's `localFind`. Use an absolute path to a trusted CLI in `LSS_BIN`. Map short IDs to stable regular files in a private environment variable. Only share resources you intend the agent and its host to see.
+The full MCP server offers `local_find` only when the operator supplies a valid library on Unix. Compact mode omits `local_find`. The same policy applies to the SDK's `localFind`. Use an absolute path to a trusted CLI in `LSS_BIN`. Map short IDs to stable regular files in a private environment variable. Only share resources you intend the agent and its host to see.
 
 ```sh
 export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx"},"atlas":{"kind":"book","path":"/library/books.db"},"detail":{"kind":"picture","path":"/library/fragment.jpg"},"compute":{"kind":"math"}}'

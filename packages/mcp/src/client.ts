@@ -1,3 +1,4 @@
+import { exportConfig, localExport, type ExportRequest } from "./export.js";
 import { localFind, type LocalRequest } from "./local.js";
 import { spawn } from "node:child_process";
 import { existsSync, statSync, lstatSync } from "node:fs";
@@ -80,6 +81,14 @@ export class LssClient {
   private readonly timeoutMs: number;
   private readonly env?: NodeJS.ProcessEnv;
 
+  private readonly exportBinary: string;
+
+  get exportEnabled() { return !!exportConfig(this.exportBinary, { ...process.env, ...this.env }); }
+
+  localExport(input: ExportRequest) {
+    return localExport(this.exportBinary, { ...process.env, ...this.env }, this.timeoutMs, input);
+  }
+
   /** Read only explicitly configured local inputs, even when a daemon is configured. */
   localFind(input: LocalRequest) {
     return localFind(this.binary, { ...process.env, ...this.env }, this.timeoutMs, input);
@@ -87,6 +96,7 @@ export class LssClient {
 
   constructor(options: LssClientOptions = {}) {
     this.binary = resolveLssBinary(options.binaryPath);
+    this.exportBinary = options.binaryPath ?? process.env.LSS_BIN ?? "";
     this.serverUrl = options.serverUrl?.replace(/\/+$/, "");
     this.configPath = options.configPath;
     this.timeoutMs = options.timeoutMs ?? 90_000;
