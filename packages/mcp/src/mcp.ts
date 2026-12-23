@@ -386,11 +386,11 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "download",
-    "Privacy-first downloader: routes through configured BYOK Debrid first (server-side), otherwise Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe), otherwise a verified proxy from the proxy pool, failing closed unless direct=true is explicitly passed.",
+    "Download public files. Prefer save when available. HTTP files require an approved local Tor listener or trusted static proxy unless direct access is explicitly allowed. Media and provider tools have separate rules.",
     {
       urlOrMagnet: z.string().min(1).describe("Direct file URL (EPUB/PDF/ZIP), video URL, or magnet URI"),
       outDir: z.string().optional().describe("Destination directory (default '.')"),
-      filename: z.string().optional().describe("Optional sandboxed relative filename (no '..')"),
+      filename: z.string().optional().describe("One new filename without a path"),
       tor: z.boolean().optional().describe("Force Tor SOCKS5h even if Debrid is configured"),
       direct: z.boolean().optional().describe("Explicitly opt out of privacy routing if no Debrid/Tor/proxy is available"),
       media: z.boolean().optional().describe("Use yt-dlp for video/audio platforms"),

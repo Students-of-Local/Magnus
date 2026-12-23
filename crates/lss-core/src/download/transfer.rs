@@ -1,0 +1,363 @@
+//! HTTP file transfers. The only commit point is the final no-clobber rename.
+use super::{Config, LssError, Path, PathBuf, Result, ScanReport, ThreatSeverity, save, scanner};
+use crate::security::{is_private_or_reserved_ip, validate_url_syntax};
+use reqwest::{Client, header};
+use std::{net::IpAddr, time::Duration};
+use tokio::time::timeout;
+use url::{Position, Url};
+
+pub(super) fn origin(raw: &str) -> String {
+    Url::parse(raw)
+        .ok()
+        .filter(|u| u.has_host())
+        .map(|u| {
+            format!(
+                "{}://{}",
+                u.scheme(),
+                &u[Position::BeforeHost..Position::AfterPort]
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn fail() -> LssError {
+    LssError::Config(
+        "File download rejected. Check the public URL, route, size and response.".into(),
+    )
+}
+
+fn route(cfg: &Config, proxy: Option<&str>) -> Result<Option<Url>> {
+    let Some(raw) = proxy else {
+        return if cfg.network.private_mode {
+            Err(fail())
+        } else {
+            Ok(None)
+        };
+    };
+    let url = Url::parse(raw).map_err(|_| fail())?;
+    // Trust one configured listener, never a pool entry just because it answered a probe.
+    if raw == cfg.proxy.tor_socks_url
+        && super::parse_socks_socket_addr(raw).is_some()
+        && std::env::var("LSS_SAVE_TRUST_TOR").as_deref() == Ok("1")
+    {
+        return Ok(Some(url));
+    }
+    if !cfg.network.private_mode
+        && matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| !is_private_or_reserved_ip(ip))
+        && cfg.proxy.static_proxies.iter().any(|s| s == raw)
+        && std::env::var("LSS_DOWNLOAD_TRUST_PROXY").as_deref() == Ok("1")
+    {
+        return Ok(Some(url));
+    }
+    Err(LssError::Config("Verify the configured public-only resolver and set LSS_SAVE_TRUST_TOR for local Tor or LSS_DOWNLOAD_TRUST_PROXY for a static proxy.".into()))
+}
+
+async fn fetch(
+    client: Client,
+    mut url: Url,
+    local: bool,
+    redirects: usize,
+    cap: usize,
+) -> Result<(Vec<u8>, String)> {
+    for _ in 0..=redirects.min(6) {
+        validate_url_syntax(url.as_str(), local).map_err(|_| fail())?;
+        let host = url.host_str().ok_or_else(fail)?;
+        if host.ends_with('.')
+            || host.ends_with(".onion")
+            || url.as_str().len() > 4096
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(fail());
+        }
+        let res = client
+            .get(url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|_| fail())?;
+        if matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let next = res
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| url.join(s).ok())
+                .ok_or_else(fail)?;
+            if host == "api.x.com" || (url.scheme() == "https" && next.scheme() != "https") {
+                return Err(fail());
+            }
+            url = next;
+            continue;
+        }
+        let bytes = save::receive(res, &mut false, false, cap, cap)
+            .await
+            .map_err(|_| fail())?;
+        return Ok((bytes, origin(url.as_str())));
+    }
+    Err(fail())
+}
+
+fn enforce(scan: &ScanReport, length: u64) -> Result<()> {
+    if scan.bytes_scanned < length {
+        return Err(fail());
+    }
+    if scan
+        .findings
+        .iter()
+        .any(|f| f.severity == ThreatSeverity::Critical)
+    {
+        return Err(LssError::Config(
+            "Critical scan finding. File rejected before publication.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_error() -> LssError {
+    LssError::Config(
+        "Use a writable directory and a new filename. Existing files are never replaced.".into(),
+    )
+}
+
+async fn stage(dir: &Path, data: Vec<u8>) -> Result<tempfile::TempPath> {
+    tokio::task::spawn_blocking({
+        let dir = dir.to_owned();
+        move || {
+            use std::io::Write;
+            std::fs::create_dir_all(&dir).map_err(|_| write_error())?;
+            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| write_error())?;
+            file.write_all(&data).map_err(|_| write_error())?;
+            Ok(file.into_temp_path())
+        }
+    })
+    .await
+    .map_err(|_| write_error())?
+}
+
+pub(super) async fn stream_http_to_disk(
+    raw: &str,
+    dir: &Path,
+    name: &str,
+    proxy: Option<&str>,
+    max: u64,
+    cfg: &Config,
+) -> Result<(PathBuf, u64, ScanReport, String)> {
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+        || crate::security::sanitize_external_text(name, 255) != name
+    {
+        return Err(LssError::InvalidArgument {
+            field: "filename".into(),
+            message: "Use a single visible filename without a path.".into(),
+        });
+    }
+    let dest = dir.join(name);
+    if dest.symlink_metadata().is_ok() {
+        return Err(write_error());
+    }
+    let url = Url::parse(raw).map_err(|_| fail())?;
+    let client = save::transfer_client(cfg, route(cfg, proxy)?).map_err(|_| fail())?;
+    let limit = Duration::from_secs(cfg.network.timeout_secs.max(120));
+    let cap = usize::try_from(max).unwrap_or(usize::MAX);
+    let (bytes, source) = timeout(
+        limit,
+        fetch(
+            client,
+            url,
+            proxy.is_none() && cfg.network.allow_private_urls,
+            cfg.network.max_redirects,
+            cap,
+        ),
+    )
+    .await
+    .map_err(|_| fail())??;
+    let size = bytes.len() as u64;
+    let label = name.to_owned();
+    let (bytes, report) = timeout(
+        limit,
+        tokio::task::spawn_blocking(move || {
+            let report = scanner::scan_bytes(&bytes, &label, None);
+            (bytes, report)
+        }),
+    )
+    .await
+    .map_err(|_| fail())?
+    .map_err(|_| fail())?;
+    enforce(&report, size)?;
+    // A cancelled blocking task may finish writing its private temporary file.
+    // It cannot publish it. Dropping the returned TempPath discards only that file.
+    let staged = stage(dir, bytes).await?;
+    staged.persist_noclobber(&dest).map_err(|_| write_error())?;
+    Ok((dest, size, report, source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn config() -> Config {
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        cfg
+    }
+
+    async fn reply(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn complete_or_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = config();
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde",
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc",
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-2/4\r\nContent-Length: 3\r\n\r\nabc",
+        ] {
+            let raw = format!("{}/?id=private-marker", reply(response).await);
+            let err = stream_http_to_disk(&raw, tmp.path(), "item", None, 4, &cfg)
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().contains("private-marker"));
+            assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        }
+        let ok =
+            reply("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+                .await;
+        let url = format!("{ok}/book?id=private-marker");
+        let (file, n, mut scan, source) =
+            stream_http_to_disk(&url, tmp.path(), "item", None, 4, &cfg)
+                .await
+                .unwrap();
+        assert_eq!(source, ok);
+        assert_eq!(n, 3);
+        scan.bytes_scanned = 2;
+        assert!(enforce(&scan, n).is_err());
+        assert!(
+            stream_http_to_disk(&url, tmp.path(), "item", None, 4, &cfg)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, tmp.path().join("link")).unwrap();
+            let url = reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz").await;
+            assert!(
+                stream_http_to_disk(&url, tmp.path(), "link", None, 4, &cfg)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_body_leaves_no_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let cfg = config();
+        let mut request = Box::pin(stream_http_to_disk(
+            &url,
+            tmp.path(),
+            "file",
+            None,
+            64,
+            &cfg,
+        ));
+        let mut peer = tokio::select! {
+            _ = &mut request => panic!(),
+            peer = listener.accept() => peer.unwrap().0,
+        };
+        tokio::select! {
+            _ = &mut request => panic!(),
+            result = async {
+                let mut buf = [0; 2048];
+                peer.read_exact(&mut buf[..3]).await.unwrap();
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nabc").await
+            } => result.unwrap(),
+        }
+        drop(request);
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_and_cancelled_writes_cannot_replace_the_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let dest = dir.join("winner");
+        let (a, b) = tokio::join!(
+            stage(dir, b"first".to_vec()),
+            stage(dir, b"second".to_vec())
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let mut pending = Box::pin(async {
+            let cancelled = stage(dir, b"cancelled".to_vec()).await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            cancelled.persist_noclobber(&dest).unwrap();
+        });
+        tokio::select! {
+            _ = &mut pending => panic!(),
+            result = staged => result.unwrap(),
+        }
+        a.persist_noclobber(&dest).unwrap();
+        assert!(b.persist_noclobber(&dest).is_err());
+        drop(pending);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn proxy_resolves_names_and_cannot_redirect_to_private_hosts() {
+        let cfg = Config::default();
+        let url = Url::parse("http://download.invalid/item").unwrap();
+        for (response, ok) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", true),
+            (
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
+        ] {
+            let proxy = reply(response).await;
+            assert!(route(&cfg, Some(&proxy)).is_err());
+            let client = save::transfer_client(&cfg, Some(Url::parse(&proxy).unwrap())).unwrap();
+            assert_eq!(fetch(client, url.clone(), false, 2, 4).await.is_ok(), ok);
+        }
+        let mut cfg = cfg;
+        cfg.network.private_mode = true;
+        assert!(route(&cfg, None).is_err());
+        assert!(super::super::parse_socks_socket_addr("socks5://127.0.0.1:9050").is_none());
+        assert!(!super::super::looks_like_streaming_media_url(
+            "https://example.org/doc?next=youtu.be/clip"
+        ));
+        assert_eq!(
+            origin("https://user:private-marker@example.org/secret?test"),
+            "https://example.org"
+        );
+    }
+}

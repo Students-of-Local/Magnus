@@ -37,20 +37,6 @@ impl Resolve for NoDns {
 }
 
 fn client(cfg: &Config, private: bool) -> Result<Client> {
-    let mut builder = Client::builder()
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .redirect(redirect::Policy::none())
-        .referer(false)
-        .user_agent(if private {
-            crate::http::PRIVATE_MODE_UA
-        } else {
-            &cfg.network.user_agent
-        });
     if private {
         let p = Url::parse(&cfg.proxy.tor_socks_url).map_err(|_| error(ROUTE))?;
         if std::env::var("LSS_SAVE_TRUST_TOR").as_deref() != Ok("1")
@@ -65,6 +51,27 @@ fn client(cfg: &Config, private: bool) -> Result<Client> {
         {
             return Err(error(ROUTE));
         }
+        return transfer_client(cfg, Some(p));
+    }
+    transfer_client(cfg, None)
+}
+
+pub(super) fn transfer_client(cfg: &Config, proxy: Option<Url>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .redirect(redirect::Policy::none())
+        .referer(false)
+        .user_agent(if proxy.is_some() {
+            crate::http::PRIVATE_MODE_UA
+        } else {
+            &cfg.network.user_agent
+        });
+    if let Some(p) = proxy {
         builder = builder
             .dns_resolver(Arc::new(NoDns))
             .proxy(Proxy::all(p).map_err(|_| error(ROUTE))?);
@@ -129,7 +136,7 @@ fn html_prefix(bytes: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-async fn receive(
+pub(super) async fn receive(
     mut res: reqwest::Response,
     html: &mut bool,
     sniff: bool,

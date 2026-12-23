@@ -556,7 +556,7 @@ async fn private_search_fails_closed_blocks_onion_dns_leaks_and_download_quarant
     let clean = strip_tracking_params(&dirty);
     assert_eq!(clean.as_str(), "https://example.com/item?id=42");
 
-    // 4. Downloading a malware/EICAR payload automatically quarantines & deletes the file on disk!
+    // 4. Downloading a malware/EICAR payload is rejected before publication.
     cfg.network.allow_private_urls = true;
     let tmp = tempfile::tempdir().unwrap();
     let dl_err = download_secure(
@@ -572,7 +572,7 @@ async fn private_search_fails_closed_blocks_onion_dns_leaks_and_download_quarant
     )
     .await
     .unwrap_err();
-    assert!(dl_err.to_string().contains("quarantined and deleted"));
+    assert!(dl_err.to_string().contains("Critical scan finding"));
     assert!(!tmp.path().join("eicar.bin").exists());
 }
 
