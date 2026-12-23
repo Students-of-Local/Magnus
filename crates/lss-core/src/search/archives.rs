@@ -98,7 +98,7 @@ pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
         .map(Vec::as_slice)
         .unwrap_or(std::slice::from_ref(raw));
     let mut formats = Vec::new();
-    for label in labels.iter().take(128).filter_map(Value::as_str) {
+    for label in labels.iter().filter_map(Value::as_str) {
         if label.len() > 48 {
             continue;
         }
@@ -128,17 +128,49 @@ pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
     }
 }
 
+pub(super) fn catalog_url(query: &str, limit: usize, media: bool) -> String {
+    let (license, max) = if media {
+        ("&fl[]=licenseurl", 25)
+    } else {
+        ("", 30)
+    };
+    format!(
+        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator{license}&fl[]=format&rows={}&page=1&output=json",
+        urlencoding_component(query),
+        limit.clamp(1, max)
+    )
+}
+
+#[test]
+fn file_formats_requested_by_both_catalog_searches() {
+    for (media, rows) in [(false, "30"), (true, "25")] {
+        let url = url::Url::parse(&catalog_url("map&rows=90", 100, media)).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(k, v)| k == "q" && v == "map&rows=90")
+        );
+        assert!(url.query_pairs().any(|(k, v)| k == "rows" && v == rows));
+        let fields = url
+            .query_pairs()
+            .filter(|(k, _)| k == "fl[]")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let license = if media { " licenseurl" } else { "" };
+        assert_eq!(
+            fields,
+            format!("identifier title description mediatype date creator{license} format")
+        );
+    }
+}
+
 /// Internet Archive full-text & media catalog search (books, PDFs, audio, video, datasets, leaks).
 pub async fn search_internet_archive(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=format&rows={}&page=1&output=json",
-        urlencoding_component(query),
-        limit.clamp(1, 30)
-    );
+    let url = catalog_url(query, limit, false);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -204,6 +236,13 @@ fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
 
 #[test]
 fn file_formats_match_books_by_catalog_evidence() {
+    for count in [127, 128] {
+        let mut formats = vec!["Metadata"; count];
+        formats.push("EPUB");
+        let mut meta = BTreeMap::new();
+        add_formats(&serde_json::json!({"format":formats}), &mut meta);
+        assert_eq!(meta["file_formats"], serde_json::json!(["epub"]));
+    }
     let page = serde_json::json!({"response":{"docs":[
         {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index"]},
         {"identifier":"manual.pdf", "format":["ACS Encrypted PDF","Item Tile"]},

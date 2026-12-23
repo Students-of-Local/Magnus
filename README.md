@@ -301,7 +301,7 @@ lss search --sources archive_video 'Prelinger filetype:mp4'
 
 Internet Archive results link to the catalog record. Look in `meta.file_formats` for recognized editions and media formats, including PDF, EPUB, MP3, MP4 and captions. Encrypted format labels alone do not qualify. Check the record for access and license terms.
 
-`filetype:` and `ext:` also accept a filename suffix, a bracketed title label such as `[PDF]`, a recognized MIME type or an explicit file link from a provider. A format match is a lead. Search does not download the file or verify its contents.
+Give `filetype:` or `ext:` an extension such as `pdf`. Search looks for that format in filenames, bracketed title labels such as `[PDF]`, recognized MIME types and provider file links. A format match is a lead. Search does not download the file or verify its contents.
 
 ### Search one section of a public manual
 

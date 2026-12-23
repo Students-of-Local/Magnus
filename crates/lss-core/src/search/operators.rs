@@ -164,24 +164,36 @@ fn web_url(raw: &str) -> Option<Url> {
 }
 
 fn file_path(url: &Url, path: &str, ext: &str) -> bool {
-    if matches!(
-        url.host_str().map(|h| h.trim_end_matches('.')),
-        Some("archive.org" | "www.archive.org")
-    ) && (path.starts_with("/details/")
-        || path
-            .strip_prefix("/download/")
-            .is_some_and(|id| !id.contains('/')))
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if matches!(host, "archive.org" | "www.archive.org")
+        && (path.starts_with("/details/") || path.strip_prefix("/download/") == Some(name))
     {
         return false;
     }
-    let name = path.rsplit('/').next().unwrap_or_default();
-    // The publisher uses extensionless PDF routes, including versioned records.
-    if ext == "pdf"
-        && url.host_str() == Some("arxiv.org")
-        && let Some(id) = path.strip_prefix("/pdf/")
-        && super::archives::papers::lookup(id).is_some_and(|(found, _)| found == id)
-    {
-        return true;
+    // Some publishers serve files without a conventional extension.
+    match (ext, host) {
+        ("pdf", "arxiv.org")
+            if path.strip_prefix("/pdf/").is_some_and(|id| {
+                super::archives::papers::lookup(id).is_some_and(|(found, _)| found == id)
+            }) =>
+        {
+            return true;
+        }
+        ("pdf", "europepmc.org") if path == "/backend/ptpmcrender.fcgi" => {
+            return url
+                .query_pairs()
+                .any(|(k, v)| k == "blobtype" && v == "pdf");
+        }
+        ("epub", "www.gutenberg.org" | "gutenberg.org")
+            if path.starts_with("/ebooks/")
+                && [".epub3.images", ".epub.images", ".epub.noimages"]
+                    .iter()
+                    .any(|s| name.ends_with(s)) =>
+        {
+            return true;
+        }
+        _ => {}
     }
     // A compound suffix such as tar.gz can begin at any noninitial dot.
     name.match_indices('.')
@@ -192,23 +204,12 @@ fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
     let field = |key: &str| hit.meta.get(key).and_then(|v| v.as_str());
     let attachment =
         |raw: &str| web_url(raw).is_some_and(|url| file_path(&url, &path_key(url.path()), ext));
-    if file_path(url, path, ext)
-        || field("asset_url").is_some_and(attachment)
-        || hit
-            .meta
-            .get("media_urls")
-            .and_then(|v| v.as_array())
-            .is_some_and(|urls| urls.iter().filter_map(|v| v.as_str()).any(attachment))
-        || hit
-            .meta
-            .get("file_formats")
-            .and_then(|v| v.as_array())
-            .is_some_and(|formats| formats.iter().any(|v| v.as_str() == Some(ext)))
-        || hit.title.to_ascii_lowercase().contains(&format!("[{ext}]"))
-    {
-        return true;
-    }
-
+    let direct = if url.host_str() == Some("web.archive.org") && path.starts_with("/web/") {
+        // Site filters apply to the replay. Its filename belongs to the original host.
+        field("original_url").is_some_and(attachment)
+    } else {
+        file_path(url, path, ext)
+    };
     // Only explicit rendition fields count. Generic links can lead to landing pages.
     let link = match ext {
         "pdf" => field("pdf_url"),
@@ -218,7 +219,25 @@ fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
         "zip" => field("mp3_zip_url"),
         _ => None,
     };
-    if link.and_then(web_url).is_some() {
+    let strings = |key: &str| {
+        hit.meta
+            .get(key)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+    };
+    if direct
+        || link.is_some_and(attachment)
+        || field("asset_url").is_some_and(attachment)
+        || strings("media_urls").any(attachment)
+        || strings("file_formats").any(|s| s == ext)
+        || hit.title.to_ascii_lowercase().contains(&format!("[{ext}]"))
+        || (ext == "pdf"
+            && path
+                .strip_prefix("/pdf/")
+                .is_some_and(|id| super::archives::papers::exact(hit, id)))
+    {
         return true;
     }
     let Some(mime) = field("mime") else {
@@ -238,6 +257,9 @@ fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
             | ("png", "image/png")
             | ("svg", "image/svg+xml")
             | ("mp3", "audio/mpeg")
+            | ("m4a", "audio/mp4")
+            | ("vtt", "text/vtt")
+            | ("srt", "application/x-subrip")
             | ("mp4", "video/mp4")
             | ("webm", "video/webm")
             | ("ogg", "audio/ogg")
@@ -514,6 +536,40 @@ mod tests {
             ParsedQuery::parse("map ext:tar.gz", &[], &[], None)
                 .matches_hit(&sample_hit("https://example.org/map.tar.gz", "Map"))
         );
+    }
+
+    #[test]
+    fn file_formats_check_rendition_links_and_replay_originals() {
+        let accepts = |h: &SearchHit, q| ParsedQuery::parse(q, &[], &[], None).matches_hit(h);
+        let mut h = sample_hit("https://example.org/item", "Map");
+        for (url, ok) in [
+            ("https://example.org/map.pdf.html", false),
+            ("https://example.org/info?q=map.pdf", false),
+            ("https://example.org/maps.PDF", true),
+        ] {
+            h.meta.insert("pdf_url".into(), url.into());
+            assert_eq!(accepts(&h, "ext:pdf"), ok, "{url}");
+        }
+        h.meta.clear();
+        for (mime, query, ok) in [
+            ("text/vtt; charset=utf-8", "ext:vtt", true),
+            ("text/vtt2", "ext:vtt", false),
+            ("audio/mp4", "ext:m4a", true),
+            ("audio/mp4x", "ext:m4a", false),
+        ] {
+            h.meta.insert("mime".into(), mime.into());
+            assert_eq!(accepts(&h, query), ok);
+        }
+        for (path, ok) in [
+            ("details/manual.pdf", false),
+            ("download/book/manual.pdf", true),
+        ] {
+            let orig = format!("https://archive.org/{path}");
+            h.url = format!("https://web.archive.org/web/20261201000000/{orig}");
+            h.meta.insert("original_url".into(), orig.into());
+            assert_eq!(accepts(&h, "site:web.archive.org ext:pdf"), ok);
+            assert!(!accepts(&h, "site:archive.org/details/ ext:pdf"));
+        }
     }
 
     #[test]

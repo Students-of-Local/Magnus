@@ -414,11 +414,7 @@ pub async fn search_archive_media(
         return Ok(Vec::new());
     }
     let scoped_q = format!("({clean_query}) AND mediatype:{mt}");
-    let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&fl[]=licenseurl&fl[]=format&rows={}&page=1&output=json",
-        urlencoding_component(&scoped_q),
-        limit.clamp(1, 25)
-    );
+    let url = super::archives::catalog_url(&scoped_q, limit, true);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
