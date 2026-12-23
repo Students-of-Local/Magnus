@@ -457,12 +457,13 @@ pub async fn meta_search(
     let books = discovery && sources[0] == discovery::books::SOURCE;
     let nist = discovery && sources[0] == discovery::phase::SOURCE;
     let catalog = discovery && discovery::catalogs::selected(&sources[0]);
-    if books || nist || catalog {
+    let opportunities = discovery && discovery::opportunities::selected(&sources[0]);
+    if books || nist || catalog || opportunities {
         network.max_redirects = 0;
         network.allow_private_urls = false;
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
     }
-    if catalog {
+    if catalog || opportunities {
         network.max_body_bytes = network.max_body_bytes.min(2_000_000);
     }
     if nist {

@@ -17,7 +17,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   const server = new McpServer({
     name: "local-studio-search",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   if (client.saveEnabled) {
@@ -48,7 +48,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
         .array(z.string())
         .optional()
         .describe(
-          "Use one alone: builtin:frontier for broad discovery, builtin:docs for Python, NumPy, SciPy or pandas followed by a symbol, builtin:news for UN News (7 days), builtin:recent for recent Europe PMC papers, builtin:hf:models or builtin:hf:datasets for Hub search, reddit:NAME for posts, builtin:wiki:en:ja for linked English to Japanese topics (replace both codes). Examples include web, social, archives, books, papers, datasets, models, ml, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, marginalia, tavily, wikipedia, hn, reddit, bluesky, bsky, github, huggingface, hf_models, zenodo, dataverse, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
+          "Use one alone: builtin:grants (US), builtin:scholarships, builtin:courses (MIT), builtin:jobs (NYC or Ashby slug | terms), builtin:frontier for broad discovery, builtin:docs for Python, NumPy, SciPy or pandas followed by a symbol, builtin:news for UN News (7 days), builtin:recent for recent Europe PMC papers, builtin:hf:models or builtin:hf:datasets for Hub search, reddit:NAME for posts, builtin:wiki:en:ja for linked English to Japanese topics (replace both codes). Examples include web, social, archives, books, papers, datasets, models, ml, video, assets, broll, images, sfx, gems, commerce, all, ddg, bing, searxng, marginalia, tavily, wikipedia, hn, reddit, bluesky, bsky, github, huggingface, hf_models, zenodo, dataverse, loc, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, openalex, pmc, gutenberg, librivox, openlibrary, doab, catalog, documentcloud, courtlistener, amazon, x, media, rumble, twitch, odysee, podcasts",
         ),
       limit: z.number().int().min(1).max(30).optional().describe("Max fused hits (default 12)"),
       timeRange: z.string().optional().describe("Optional SearXNG time range: day, week, month, year"),

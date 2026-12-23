@@ -40,7 +40,19 @@ function standardMatches(query: string, url: string) {
   return /mmpds|^mil-hdbk-5j?$/i.test(q) && url.startsWith("https://www.mmpds.org/");
 }
 
+const opportunities = {
+  grants: /^https:\/\/simpler\.grants\.gov\/opportunity\/[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}$/,
+  scholarships: /^https:\/\/scholarshipamerica\.org\/scholarship\/[a-zA-Z0-9][a-zA-Z0-9-]{0,199}\/$/,
+  jobs: /^https:\/\/cityjobs\.nyc\.gov\/job\/\d{1,10}$/,
+  courses: /^https:\/\/ocw\.mit\.edu\/courses\/[a-zA-Z0-9][a-zA-Z0-9-]{0,199}\/$/,
+};
+function jobBoard(query: string, url: string) {
+  const match = /^https:\/\/jobs\.ashbyhq\.com\/([a-zA-Z0-9][a-zA-Z0-9-]{0,159})\/[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}$/.exec(url);
+  return match && match[1] === query.split("|")[0]?.trim();
+}
+
 const sources = {
+  grants: ["builtin:grants"], scholarships: ["builtin:scholarships"], jobs: ["builtin:jobs"], courses: ["builtin:courses"],
   standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
   music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
@@ -152,7 +164,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata website by language, e.g. ja"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("standards: MMPDS, NASA topic, RFC number. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA topic, RFC number. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics, e.g. en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -160,6 +172,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
@@ -197,6 +210,9 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
             (kind === "standards" && !standardMatches(query, h.url)) ||
             (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
+          if (opportunity && (h.source !== selected[0] || !(kind === "jobs" && query.includes("|")
+            ? jobBoard(query, h.url) : opportunity.test(h.url)))) continue;
+          if (kind === "jobs" && /^\d+$/.test(query) && h.url !== "https://cityjobs.nyc.gov/job/" + query) continue;
           const nist = kind === "nist";
           if (nist && (h.source !== "builtin:nist" ||
               !/^https:\/\/webbook\.nist\.gov\/cgi\/cbook\.cgi\?ID=C[1-9]\d{4,9}&Mask=4(?:#Thermo-Phase)?$/.test(h.url))) continue;
@@ -207,7 +223,12 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = catalog ? (kind === "standards" ? {} : { blob_sha: blob }) : kind === "music" ? {
+          const details = opportunity ? {
+            amount: z.string().max(120).safeParse(h.meta?.amount).data,
+            deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
+            preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
+            qualifications: z.string().max(600).safeParse(h.meta?.qualifications).data,
+          } : catalog ? (kind === "standards" ? {} : { blob_sha: blob }) : kind === "music" ? {
             duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,
           } : kind === "radio" ? {
             country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
