@@ -28,20 +28,38 @@ def require(condition):
         raise ValueError
 
 
-def redact_fields(text, *, pages=False):
-    # Preserve physical line numbers even if the value starts on a later line.
-    def mask(match):
-        if pages:
-            return "[redacted]" + re.sub(r"[^\n\f]+", "", match[0])
-        return "[redacted]" + "\n" * match[0].count("\n")
+FIELD = r"""(?i)\b(?:bearer\s+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)"""
 
-    # An authorization scheme may end a line or page before its value.
+
+def redact_fields(text):
+    # Preserve physical line numbers even if the value starts on a later line.
     return re.sub(
-        r"""(?im)\b(?:bearer\s+|authorization\b["']?\s*[:=]\s*(?:["']?(?:bearer|basic|token|digest)\s+)?"""
-        r"""|(?:cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
-        mask,
+        FIELD + r"[^\r\n]*",
+        lambda m: "[redacted]" + "\n" * m[0].count("\n"),
         text,
     )
+
+
+def redact_pages(text):
+    # Look for labels even inside an earlier field's value. A second label,
+    # opening quote or authorization scheme can precede a page break.
+    prefix = re.compile(r"""(?i)(?:["']\s*)?(?:(?:bearer|basic|token|digest)\s+)?(?:["']\s*)?""")
+    line = re.compile(r"[^\r\n\f]*")
+    out = io.StringIO()
+    end = 0
+    for field in re.finditer(FIELD, text):
+        value = prefix.match(text, field.end()).end()
+        if value <= end:
+            continue
+        if field.start() >= end:
+            out.write(text[end:field.start()])
+            out.write("[redacted]")
+        # Only scan the new part of overlapping spans. Preserve even blank pages.
+        stop = line.match(text, value).end()
+        out.write("\f" * text.count("\f", max(end, field.start()), stop))
+        end = stop
+    out.write(text[end:])
+    return out.getvalue()
 
 
 def printable(text):
@@ -262,10 +280,7 @@ def local_rows(raw, fmt):
     content = raw.decode("utf-8-sig")
     if fmt == "pages":
         require(not content.lstrip().startswith("%PDF-"))
-        # Mask before splitting so a field label can protect a value on
-        # the next page. End a populated field at its own page boundary.
-        text = printable(content).replace("\f", "\n\f\n")
-        for number, page in enumerate(redact_fields(text, pages=True).split("\f"), 1):
+        for number, page in enumerate(redact_pages(printable(content)).split("\f"), 1):
             if body := clean(page):
                 yield "", body, f"page {number}"
         return

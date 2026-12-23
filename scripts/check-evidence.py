@@ -169,6 +169,10 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         for fmt, text in [("pages", b"changed"), ("pages", b"\falpha"), ("notes", b"alpha")]:
             self.load(fmt, text)
             self.assertIsNone(resolve(ref))
+        import runpy
+        page_ref = runpy.run_path(str(tool))["page_ref"]
+        self.assertIsNone(resolve(page_ref(1, ("tree", "line 1", "alpha"))))
+        self.assertIsNone(resolve(page_ref(2, ("tree", "page 1", "alpha"))))
         self.db = self.db.with_name("other.db")
         self.load("pages", b"alpha", "different")
         self.assertIsNone(resolve(ref))
@@ -212,6 +216,22 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         page = self.cli("show-page", hit["page_ref"])
         self.assertEqual(page["record"], "landmark ??keep [link]] tail")
         self.assertNotIn(b"secretvalue", self.db.read_bytes())
+
+    def test_overlapping_and_quoted_page_fields(self):
+        for label in [b'password: "', b"token='", b'password: first token:',
+                      b"cookie: first secret: second Authorization: Basic", b"Bearer token: '"]:
+            for gap in [b"\f", b" \r\n", b"\n\f\f\n"]:
+                data = label + gap + b'secretvalue"\nlandmark'
+                self.load("pages", data)
+                self.assertNotIn(b"secretvalue", self.db.read_bytes())
+                self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
+                hit, = self.cli("search", "--local", "landmark")["hits"]
+                self.assertEqual(hit["locator"], "page " + str(1 + gap.count(b"\f")))
+                self.assertNotIn("secretvalue", self.cli("show-page", hit["page_ref"])["record"])
+                self.load("pages", data.replace(b"secretvalue", b"another"))
+                self.assertIsNotNone(self.cli("show-page", hit["page_ref"])["record"])
+        self.load("notes", b"Authorization: Basic\nlandmark")
+        self.assertEqual(self.cli("search", "--local", "landmark")["hits"][0]["locator"], "line 2")
 
     def test_page_stream_and_indexed_reopening(self):
         import runpy
