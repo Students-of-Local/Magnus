@@ -124,6 +124,11 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
 
   try {
     await mcp.connect(transport);
+    const { execFileSync } = await import("node:child_process");
+    const { version } = JSON.parse(readFileSync(path.resolve(here, "../package.json"), "utf8"));
+    assert.equal(mcp.getServerVersion()?.version, version);
+    const cliVersion = execFileSync(resolveLssBinary(), ["--version"], { encoding: "utf8", timeout: 10000 });
+    assert.equal(cliVersion.trim(), "lss " + version);
     const listed = await mcp.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
