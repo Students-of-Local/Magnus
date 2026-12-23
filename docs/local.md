@@ -64,6 +64,32 @@ Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra preci
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 
+## Plan a trip offline
+
+Use a trusted network for one travel mode. Build it once from directed road or trail segments. Include both directions only when both are allowed. This example has a short path through node 2 and a longer, faster path straight to node 3.
+
+```sh
+mkdir -m 700 routes
+lss local places roads routes/map.db <<'CSV'
+from,from_lat,from_lon,to,to_lat,to_lon,meters,seconds
+1,0,0,2,0,0.001,120,60
+2,0,0.001,3,0,0.002,120,60
+1,0,0,3,0,0.002,300,90
+CSV
+printf '%s\n' '{"stops":[{"latitude":0,"longitude":0},{"latitude":0,"longitude":0.002}],"by":"time"}' |
+  lss local places route routes/map.db
+```
+
+Keep the header in this order. Use positive integer node IDs up to 9007199254740991. Each ID needs consistent decimal coordinates. Use positive whole meters and seconds up to 10000000 per edge. The same CSV size, private directory and coordinate rules apply as for places. Add vertices along curves. The output joins the vertices you supply.
+
+Pass two to eight stops, including coordinates from place search. Each uses the nearest network vertex within `snap_m` (default 100 meters, range 0 to 1000). Equal offsets prefer the lower ID. Inspect the matched stops and their offsets in input order. Offsets are excluded from costs. Snapping can land on the wrong side of a barrier. Use exact vertices and zero tolerance for a known intersection.
+
+The default `by` is `distance`. Use `time` for the lowest supplied duration. Ties favor the other cost, then input order. Set `optimize` to true to try every order of the middle stops while keeping both ends fixed. Repeat the starting stop at the end for a loop. The order and leg endpoints are zero-based input indexes. Passing a stop en route does not count as a scheduled visit.
+
+For `ok`, read the totals, legs and up to 128 path vertices as `[longitude, latitude]`. Each `edge_lines` entry identifies the CSV line between consecutive vertices. Each leg's `end_vertex` counts from zero along the whole trip. While `next_start` is a number, repeat the request with that value as `path_start`. Skip the shared first vertex when appending pages. Keep the map and other parameters unchanged.
+
+`outside_network` identifies a stop too far from the graph. `unreachable` means the directed network lacks a complete route. `search_limit` means planning stopped after 250000 edge visits or 10000 candidate vertices per stop. Split the trip or use a smaller network. The planner knows only supplied edges and costs. Check current access, turns, closures and conditions separately.
+
 ## Give an agent read access
 
 The full MCP server offers `local_find` only when the operator supplies a valid library on Unix. Compact mode stays unchanged. The same policy applies to the SDK's `localFind`. Use an absolute path to a trusted CLI in `LSS_BIN`. Map short IDs to stable regular files in a private environment variable. Only share resources you intend the agent and its host to see.
@@ -80,6 +106,9 @@ export LSS_LOCAL_LIBRARY='{"launch":{"kind":"events","path":"/library/scenes.idx
 | stl or python | Same as kind | Omit |
 | math | diff, integrate, series or factor | Expression in x |
 | places | places | Optional place words. Include a `near` object. |
+| roads | route | Omit. Include a `trip` object. |
+
+For routing, add `"paths":{"kind":"roads","path":"/library/routes/map.db"}` to the library. Call `local_find` with `{"operation":"route","resource":"paths","trip":{"stops":[{"latitude":0,"longitude":0},{"latitude":0,"longitude":0.002}]}}`. The agent can query the entire approved network. Its host can see the stops and route.
 
 For a private places index add `"map":{"kind":"places","path":"/library/places/map.db"}` to the library. An agent can call `local_find` with `{"operation":"places","resource":"map","query":"cafe","near":{"latitude":0,"longitude":179.99,"radius_km":3,"limit":5,"sort":"distance"}}`. Only the operator can build an index. An approved agent can read locations throughout that file.
 

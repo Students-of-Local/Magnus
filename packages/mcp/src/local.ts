@@ -12,7 +12,7 @@ const text = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/^\s*[^-\s]/);
 const math = z.enum(["diff", "factor", "integrate", "series"]);
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
-  operation: z.enum(["events", "book", "csv", "stl", "python", "places", ...math.options], {
+  operation: z.enum(["events", "book", "csv", "stl", "python", "places", "route", ...math.options], {
     // MCP reports schema errors before the local handler can redact them.
     errorMap: () => ({ message: "Unknown local operation" }),
   }),
@@ -22,12 +22,21 @@ export const localFields = {
     radius_km: z.number().min(0).max(20100), limit: z.number().int().min(1).max(20).optional(),
     sort: z.enum(["distance", "name"], { errorMap: () => ({ message: "Invalid sort" }) }).optional(),
   }).strict("Unknown location field").optional().describe("Required only for places. Decimal degrees, nearest first."),
+  trip: z.object({
+    stops: z.array(z.object({
+      latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
+    }).strict("Unknown stop field")).min(2).max(8),
+    by: z.enum(["distance", "time"], { errorMap: () => ({ message: "Invalid route cost" }) }).optional(),
+    snap_m: z.number().min(0).max(1000).optional(), optimize: z.boolean().optional(),
+    path_start: z.number().int().min(0).max(1750000).optional().describe("Use next_start to continue the same route."),
+  }).strict("Unknown trip field").optional().describe(
+    "Route only. Use a roads ID and 2 to 8 GPS stops. Default shortest distance, 100 m snap. Optimize reorders middle stops."),
 };
 export type LocalRequest = z.infer<typeof request>;
 const request = z.object(localFields).strict();
 const library = z.record(id, z.union([
   z.object({ kind: z.literal("math") }).strict(),
-  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places"]), path: z.string() }).strict(),
+  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places", "roads"]), path: z.string() }).strict(),
 ]));
 
 export function localLibrary(env: NodeJS.ProcessEnv) {
@@ -41,6 +50,7 @@ export function localLibrary(env: NodeJS.ProcessEnv) {
 function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
   const { operation, resource, query, near } = input;
   if ((operation === "places") !== (near !== undefined)) throw Error();
+  if ((operation === "route") !== (input.trip !== undefined)) throw Error();
   const file = (name: string, kind: string) => {
     const row = Object.hasOwn(records, name) && records[name];
     if (!row || row.kind !== kind || !("path" in row) || !isAbsolute(row.path) ||
@@ -48,6 +58,9 @@ function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
     return row.path;
   };
   switch (operation) {
+    case "route":
+      if (query !== undefined) throw Error();
+      return ["places", "route", file(resource, "roads")];
     case "places": return ["places", "find", file(resource, operation)];
     case "book": return ["book", "--db", file(resource, "book"), "find", file(id.parse(query), "picture")];
     case "events": return ["events", "find", file(resource, operation), text.parse(query).trim()];
@@ -83,9 +96,9 @@ export async function localFind(binary: string, env: NodeJS.ProcessEnv, timeout:
         if (err) return reject();
         try { resolve(JSON.parse(stdout.toString("utf8"))); } catch { reject(); }
       });
-      if (parsed.near) {
+      if (parsed.near || parsed.trip) {
         child.stdin!.on("error", reject);
-        child.stdin!.end(JSON.stringify({ ...parsed.near, query: parsed.query }));
+        child.stdin!.end(JSON.stringify(parsed.trip ?? { ...parsed.near, query: parsed.query }));
       }
     });
     if (!result || typeof result !== "object" || "error" in result) throw Error();

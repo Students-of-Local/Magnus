@@ -870,7 +870,7 @@ else if (q === "large") console.log(JSON.stringify({ data: '"'.repeat(24000) }))
 else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`, { mode: 0o700 });
     const env = { LSS_LOCAL_LIBRARY: JSON.stringify({
       clips: { kind: "events", path: allowed }, data: { kind: "csv", path: sheet },
-      atlas: { kind: "places", path: allowed },
+      atlas: { kind: "places", path: allowed }, roads: { kind: "roads", path: sheet },
       pages: { kind: "book", path: allowed }, image: { kind: "picture", path: sheet },
       part: { kind: "stl", path: allowed }, code: { kind: "python", path: allowed }, calc: { kind: "math" },
     }),
@@ -912,7 +912,19 @@ else process.stdout.write('{"ok":true}'.padEnd(q === "over" ? 65537 : 65536));`,
     const call = args => mcp.callTool({ name: "local_find", arguments: args });
     const tool = (await mcp.listTools()).tools.find(t => t.name === "local_find");
     assert.deepEqual(tool.inputSchema.properties.operation.enum,
-      ["events", "book", "csv", "stl", "python", "places", "diff", "factor", "integrate", "series"]);
+      ["events", "book", "csv", "stl", "python", "places", "route", "diff", "factor", "integrate", "series"]);
+    const trip = { stops: [{ latitude: 12.34, longitude: 56.78 }, { latitude: 12, longitude: 56 }] };
+    const route = { operation: "route", resource: "roads", trip };
+    const before = calls().length;
+    for (const bad of [{ ...input, trip }, { ...route, resource: "atlas" }, { ...route, query: "PRIVATE" },
+                       { ...route, trip: { ...trip, optimize: 1 } }, { ...route, trip: { ...trip, by: "PRIVATE" } }]) {
+      const failure = await call(bad);
+      assert.equal(failure.isError, true);
+      assert.doesNotMatch(JSON.stringify(failure), /PRIVATE|12\.34/);
+    }
+    assert.equal(calls().length, before);
+    assert.match((await call(route)).content[0].text, /12\.34/);
+    assert.deepEqual(calls().at(-1).args, ["places", "route", sheet]);
     const near = { latitude: -34.54, longitude: 151.23, radius_km: 8, sort: "name", limit: 3 };
     const lookup = { resource: "atlas", operation: "places", near, query: "museum" };
     for (const bad of [{ ...input, near }, { ...lookup, resource: "data" }, { ...lookup, near: undefined },
@@ -1034,6 +1046,79 @@ test("offline places search sorts the entire radius and rechecks access", { skip
   run("find", query, true, db + ".link");
   chmodSync(db, 0o644);
   await assert.rejects(sdk.localFind(input), /Local search failed/);
+});
+
+test("local trips follow directed edges and optimize only the middle stops", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { existsSync, chmodSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "routes-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binaryPath = resolveLssBinary(), db = path.join(dir, "PRIVATE");
+  const run = (op, input, fail = false, file = db) => {
+    const p = spawnSync(binaryPath, ["local", "places", op, file], { input, encoding: "utf8", timeout: 8000 });
+    assert.equal(p.status, fail ? 2 : 0, p.stdout);
+    assert.equal(p.stderr, "");
+    assert.doesNotMatch(p.stdout, /PRIVATE/);
+    return JSON.parse(p.stdout);
+  };
+  const header = "from,from_lat,from_lon,to,to_lat,to_lon,meters,seconds\n";
+  const edge = (a, b, m, s) => `${a},0,${a},${b},0,${b},${m},${s}\n`;
+  const csv = header + edge(1, 2, 6, 9) + edge(1, 2, 4, 10) + edge(2, 3, 4, 10) +
+    edge(1, 3, 12, 2) + edge(3, 1, 3, 7) + "4,0,179.9999,5,0,5,20,3\n";
+  for (const row of ["1,0,2,9,0,9,2,3", edge(2, 3, 0, 1), "2,0,2,9,0,NaN,3,4"]) {
+    run("roads", csv + row, true);
+    assert(!existsSync(db));
+  }
+  assert.equal(run("roads", csv).indexed, 6);
+  run("roads", csv, true);
+  const trip = (...ids) => ({ stops: ids.map(longitude => ({ latitude: 0, longitude })) });
+  const plan = args => run("route", JSON.stringify(args));
+  const short = plan(trip(1, 3));
+  assert.deepEqual([short.meters, short.seconds, short.edge_lines], [8, 20, [3, 4]]);
+  assert.deepEqual(short.path, [[1, 0], [2, 0], [3, 0]]);
+  assert.equal(plan({ ...trip(1, 3), by: "time" }).seconds, 2);
+  const loop = trip(1, 3, 2, 1);
+  assert.deepEqual(plan(loop).order, [0, 1, 2, 3]);
+  const best = plan({ ...loop, optimize: true });
+  assert.deepEqual(best.order, [0, 2, 1, 3]);
+  assert.deepEqual(best.legs.map(l => l.meters), [4, 4, 3]);
+  assert.equal(plan(trip(2, 2)).meters, 0);
+  assert.equal(plan({ ...trip(-179.9999, 5), snap_m: 20 }).status, "outside_network");
+  assert.equal(plan({ ...trip(-179.9999, 5), snap_m: 23 }).meters, 20);
+  assert.equal(plan(trip(5, 179.9999)).status, "unreachable");
+  assert.equal(plan({ ...trip(1, 5, 2), optimize: true }).status, "unreachable");
+  for (const bad of [trip(1), trip(1, 181), { ...loop, optimize: 1 }, { ...loop, snap_m: -1 },
+                     { ...loop, by: "PRIVATE" }, { ...loop, extra: true }]) run("route", JSON.stringify(bad), true);
+  const sdk = new LssClient({ binaryPath, serverUrl: "http://127.0.0.1:1",
+    env: { LSS_LOCAL_LIBRARY: JSON.stringify({ map: { kind: "roads", path: db } }) } });
+  const request = { resource: "map", operation: "route", trip: trip(1, 3) };
+  assert.deepEqual((await sdk.localFind(request)).result, short);
+  for (const change of [{ near: {} }, { path: db }, { trip: undefined }])
+    await assert.rejects(sdk.localFind({ ...request, ...change }));
+  run("roads", header + Array.from({ length: 128 }, (_, i) => edge(i + 1, i + 2, 1, 2)).join(""), false, db + "long");
+  for (const end of [128, 129]) {
+    const r = run("route", JSON.stringify(trip(1, end)), false, db + "long");
+    assert.equal(r.meters, end - 1);
+    assert.equal(r.next_start, end === 129 ? 127 : null);
+    assert.equal(r.path.length, 128);
+    assert.equal(r.edge_lines.length, 127);
+  }
+  const page = run("route", JSON.stringify({ ...trip(1, 128, 129), path_start: 127 }), false, db + "long");
+  assert.deepEqual(page.path, [[128, 0], [129, 0]]);
+  assert.deepEqual(page.edge_lines, [129]);
+  assert.equal(page.next_start, null);
+  assert.equal(page.seconds, 256);
+  run("route", JSON.stringify({ ...trip(1, 3), path_start: 99 }), true);
+  const probe = spawnSync("python3", ["-I", "-c", `
+import pathlib, runpy, sys
+route = runpy.run_path(sys.argv[1])["route"]
+req = dict(stops=[dict(latitude=0, longitude=n) for n in [1,3,2,1]], optimize=True)
+result = route(pathlib.Path(sys.argv[2]), req, budget=2)
+assert result["status"] == "search_limit" and "order" not in result
+`, path.resolve(here, "../../../crates/lss-cli/src/local/places.py"), db], { timeout: 8000 });
+  assert.equal(probe.status, 0, probe.stderr.toString());
+  chmodSync(db, 0o644);
+  await assert.rejects(sdk.localFind(request));
 });
 
 test("small radius avoids a full scan including index validation", { skip: process.platform === "win32" }, async t => {
