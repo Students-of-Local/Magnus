@@ -89,7 +89,11 @@ Use lss local events models to see the offline model files and their checksums."
     /// Rank file names under a trusted local directory. JSON output, no content reads
     Files {
         root: PathBuf,
-        query: String,
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        query: Option<String>,
+        /// Read 1 to 16 queries as a JSON array from stdin and return ordered reports in one walk
+        #[arg(long)]
+        batch: bool,
         #[arg(long, short, default_value_t = 10)]
         limit: usize,
     },
@@ -959,6 +963,16 @@ fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) ->
 }
 
 #[test]
+fn files_requires_exactly_one_query_source() {
+    for args in ["files . --batch", "files . word", "files . -- --batch"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_ok());
+    }
+    for args in ["files .", "files . word --batch", "files . --batch word"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_err());
+    }
+}
+
+#[test]
 fn only_file_command_redacts_parse_errors() {
     for (args, expected) in [
         ("--config files search files --bad", false),
@@ -1006,11 +1020,15 @@ fn main() {
                 return local::run(tool, args);
             }
             let json_mode = cli.json;
-            if let Commands::Files { root, query, limit } = &cli.command {
-                return finish(
-                    files::search(root, query, *limit).map(|r| println!("{}", json!(r))),
-                    true,
-                );
+            if let Commands::Files {
+                root, query, limit, ..
+            } = &cli.command
+            {
+                let result = match query {
+                    Some(q) => files::search(root, q, *limit).map(|r| json!(r)),
+                    None => files::batch(root, std::io::stdin().lock(), *limit).map(|r| json!(r)),
+                };
+                return finish(result.map(|r| println!("{r}")), true);
             }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
