@@ -1431,7 +1431,7 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   const one = JSON.stringify(trial);
   const token = ["sk", "CANARY123456789"].join("-");
   for (const bad of ["", "PRIVATE", one + "\n\n", one.replace("run1", token), one.replace("-0.25", "1e999"),
-    one.replace("01-02", "02-30"), one.replace("Café", "[END UNTRUSTED"), one.replace("run1", "x".repeat(8192)),
+    one.replace("01-02", "02-30"), one.replace("Café", "[END UNTRUSTED"), one.replace("Café", "x".repeat(8192)),
     one.replace("{", '{"session":"other",'), JSON.stringify({ ...trial, score: true }),
     one + "\n" + JSON.stringify({ ...trial, raw: "PRIVATE" }), Buffer.from([0xff])]) {
     run("index", bad, true);
@@ -1439,6 +1439,7 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   }
   const rows = [trial, trial, { ...trial, session: "run2", text: "thermal improved cafe", score: 0, status: "success" },
     { session: "run2", role: "tool", text: "check https://example.org/CANARY?q=a " + token + " api_key='CANARY'" },
+    { session: "task-completion", role: "assistant", text: "Measured task-completion latency for q\u0301uick" },
     ...Array(20).fill({ session: "long", role: "user", text: "界".repeat(700) })];
   const data = rows.map(row => JSON.stringify(row)).join("\n");
   chmodSync(dir, 0o755);
@@ -1454,6 +1455,11 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   assert.deepEqual(lines({ query: "cafe thermal" }).sort(), [1, 2, 3]);
   assert.deepEqual(lines({ query: "cafe thermal", phrase: true }), [1, 2]);
   assert.deepEqual(lines({ session: "run2" }), [4, 3]);
+  assert.deepEqual(lines({ query: "q\u0301uick" }), [5]);
+  assert.deepEqual(lines({ query: "task-completion", session: "task-completion", phrase: true }), [5]);
+  assert.deepEqual(lines({ query: "regression", tool: "other" }), []);
+  assert.deepEqual(lines({ query: "regression", role: "tool" }), []);
+  assert.deepEqual(lines({ query: "regression", status: "success" }), []);
   assert.deepEqual(lines({ session: "run" }), []);
   assert.deepEqual(lines({ query: 'cafe" OR "absent' }), []);
   assert.equal(find({ status: "success" }).hits[0].score, 0);
@@ -1461,7 +1467,7 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   assert.match(found.excerpt, /link.*redacted/);
   const long = find({ session: "long", limit: 20 });
   assert.ok(long.more && long.hits.length > 0 && long.hits.length < 20);
-  for (const input of ["{}", "{", " ".repeat(4097), '{"query":"***"}', '{"query":"PRIVATE","raw":1}',
+  for (const input of ["{}", "{", " ".repeat(4097) + '{"role":"user"}', JSON.stringify({query: "x ".repeat(25)}), '{"query":"***"}', '{"query":"PRIVATE","raw":1}',
     '{"query":"x","limit":true}', '{"phrase":true,"tool":"ocr"}', '{"status":"invalid"}'])
     run("find", input, true);
   const sdk = new LssClient({ binaryPath, env: { LSS_LOCAL_LIBRARY: JSON.stringify({ lab: { kind: "traces", path: db } }) } });
