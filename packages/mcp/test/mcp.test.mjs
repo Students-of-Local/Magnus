@@ -410,6 +410,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           ...Array(6).fill(hit)] }));
         return;
       }
+      if (["42", "demo | survey"].includes(body.query)) {
+        assert.deepEqual(body.sources, ["builtin:jobs"]);
+        const urls = body.query === "42" ? ["43", "42"].map(id => "https://cityjobs.nyc.gov/job/" + id)
+          : ["other", "demo"].map(name => "https://jobs.ashbyhq.com/" + name + "/12345678-1234-abcd-0123-0123456789ab");
+        res.end(JSON.stringify({ diagnostics: [], hits: urls.map(url => ({
+          source: "builtin:jobs", url, title: "City", snippet: "Inspect roads",
+          meta: { amount: "$25 Hourly", qualifications: "College", preferred_skills: "Surveying" },
+        })) }));
+        return;
+      }
       if (body.query.startsWith("opportunity ")) {
         const kind = body.query.slice(12);
         const source = "builtin:" + kind;
@@ -701,6 +711,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    for (const query of ["42", "demo | survey"]) {
+      const r = await call("search", { kind: "jobs", query });
+      assert.equal(r.hits.length, 1);
+      assert.ok(query === "42" ? r.hits[0].url.endsWith("/42") : r.hits[0].url.includes("/demo/"));
+      assert.equal(r.hits[0].qualifications, "College");
+      assert.equal(r.hits[0].preferred_skills, "Surveying");
+      assert.equal(r.hits[0].amount, "$25 Hourly");
+    }
     for (const kind of ["grants", "scholarships", "jobs", "courses"]) {
       const r = await call("search", { query: "opportunity " + kind, kind });
       assert.equal(r.hits.length, 1);

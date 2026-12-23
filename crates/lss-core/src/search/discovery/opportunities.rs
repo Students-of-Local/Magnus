@@ -82,11 +82,13 @@ fn courses(query: &str, body: &str) -> Option<Vec<SearchHit>> {
         return None;
     }
     let words = terms(query);
-    let numbers: Vec<_> = words
-        .windows(2)
-        .filter(|pair| {
-            pair[0].bytes().all(|c| c.is_ascii_digit())
-                && pair[1].starts_with(|c: char| c.is_ascii_digit())
+    let numbers: Vec<_> = query
+        .split_whitespace()
+        .map(terms)
+        .filter(|parts| {
+            parts.len() == 2
+                && parts[0].bytes().all(|c| c.is_ascii_digit())
+                && parts[1].starts_with(|c: char| c.is_ascii_digit())
         })
         .collect();
     let mut hits = Vec::new();
@@ -142,6 +144,10 @@ fn date(raw: &str, format: &str) -> Option<Option<NaiveDate>> {
 
 fn award_date(node: Option<ElementRef<'_>>, format: &str) -> Option<Option<NaiveDate>> {
     let Some(node) = node else { return Some(None) };
+    date(bounded_field(node)?.trim(), format)
+}
+
+fn bounded_field(node: ElementRef<'_>) -> Option<String> {
     let mut raw = String::new();
     for part in node.text() {
         if raw.len() + part.len() > 64 {
@@ -149,7 +155,7 @@ fn award_date(node: Option<ElementRef<'_>>, format: &str) -> Option<Option<Naive
         }
         raw.push_str(part);
     }
-    date(raw.trim(), format)
+    Some(raw)
 }
 
 fn text(node: ElementRef<'_>) -> String {
@@ -179,15 +185,17 @@ fn grants(doc: &Html) -> Option<Vec<Listing>> {
             return None;
         }
     }
-    let amount = |cell: Option<ElementRef<'_>>| {
+    let mut amount = |cell: Option<ElementRef<'_>>| {
         let cell = cell?;
         let node = if let Some(slot) = first(cell, "template[id]") {
-            *fragments.get(slot.attr("id")?.strip_prefix("P:")?)?
+            // Each slot can supply only one amount, even if many rows reference it.
+            fragments.remove(slot.attr("id")?.strip_prefix("P:")?)?
         } else {
             cell
         };
-        let value = text(node);
-        value.starts_with('$').then_some(value)
+        let raw = bounded_field(node)?;
+        let value = raw.trim();
+        value.starts_with('$').then(|| value.to_owned())
     };
     let mut rows = std::collections::BTreeMap::new();
     let fields = selector("[data-testid^=responsive-data-]");
@@ -499,6 +507,38 @@ mod tests {
             .replace("<td data-testid='responsive-data-3-0'>Jan 1, 2027</td>", "");
         let both = lookup(GRANTS, "study", &format!("{page}{extra}")).unwrap();
         assert_eq!(both[1].meta["deadline"], "unknown");
+        let template = page.replace("$750", "<template id='P:b'></template>");
+        let repeated = (0..40)
+            .map(|n| template.replace("data-2-", &format!("data-{n}-")))
+            .collect::<String>();
+        let oversized = format!(
+            "{repeated}<div hidden id='S:b'>$1{}</div>",
+            " 123".repeat(20000)
+        );
+        let rows = lookup(GRANTS, "study", &oversized).unwrap();
+        assert_eq!(rows.len(), 40);
+        assert!(rows.iter().all(|row| row.meta["amount"] == "Minimum $50"));
+        let reused = lookup(
+            GRANTS,
+            "study",
+            &format!("{repeated}<div hidden id='S:b'>$750</div>"),
+        )
+        .unwrap();
+        assert_eq!(
+            reused
+                .iter()
+                .filter(|row| row.meta["amount"] == "$50 to $750")
+                .count(),
+            1
+        );
+        let nested_cell = page.replace(
+            "Agency",
+            "<div data-testid='responsive-data-9-4'>Agency</div>",
+        );
+        let valid = page
+            .replace("data-2-", "data-9-")
+            .replace("data-testid='responsive-data-9-4'", "");
+        assert!(lookup(GRANTS, "study", &format!("{nested_cell}{valid}")).is_none());
         let hits = lookup(GRANTS, "study", &page).unwrap();
         assert_eq!(hits[0].meta["amount"], "$50 to $750");
         let nested = page.replace("$750", "<template id='P:a'></template>")
@@ -614,6 +654,8 @@ mod tests {
         let xml = format!(
             "<sitemapindex><sitemap><loc>{MIT}18-06-linear-algebra/sitemap.xml</loc></sitemap></sitemapindex>"
         );
+        let dated = xml.replace("algebra/", "algebra-spring-2010/");
+        assert_eq!(lookup(COURSES, "18.06 2010", &dated).unwrap().len(), 1);
         for q in ["18.06", "Algebra linear"] {
             assert_eq!(
                 lookup(COURSES, q, &xml).unwrap()[0].url,

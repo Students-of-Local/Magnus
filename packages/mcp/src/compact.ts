@@ -212,6 +212,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
           if (opportunity && (h.source !== selected[0] || !(kind === "jobs" && query.includes("|")
             ? jobBoard(query, h.url) : opportunity.test(h.url)))) continue;
+          if (kind === "jobs" && /^\d+$/.test(query) && h.url !== "https://cityjobs.nyc.gov/job/" + query) continue;
           const nist = kind === "nist";
           if (nist && (h.source !== "builtin:nist" ||
               !/^https:\/\/webbook\.nist\.gov\/cgi\/cbook\.cgi\?ID=C[1-9]\d{4,9}&Mask=4(?:#Thermo-Phase)?$/.test(h.url))) continue;
