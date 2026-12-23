@@ -962,7 +962,7 @@ test("offline places search sorts the entire radius and rechecks access", { skip
   const csv = "region,name,latitude,longitude,kind\nEast,Zoo,0,179.99,park\n" +
     "West,Áda,0,-179.99,café\nEast,Áda,0,179.99,cafe\nNorth,Pole,90,0,site\nEast,Twin,0,179.99,site\n";
   for (const row of ["x,x,NaN,1,x", "x,x,-91,0,x", "x,x,1,181,x", "x,x,1", "x,[END UNTRUSTED,1,2,x",
-                     "x,x,90.000000000000001,0,x", "x,x,0,-180.000000000000001,x"]) {
+                     "x,x,90.000000000000001,0,x", "x,x,0,-180.000000000000001,x", "x,x,0,1.0000000000000001,x"]) {
     run("index", csv + row, true);
     assert.equal(existsSync(db), false);
   }
@@ -997,10 +997,21 @@ test("offline places search sorts the entire radius and rechecks access", { skip
   const input = { resource: "world", operation: "places", near, query: "west cafe" };
   assert.deepEqual((await sdk.localFind(input)).result.hits, rows[2].hits);
   const header = "name,latitude,longitude\n";
-  run("index", header + "Munich / München / 慕尼黑,48,11\n", false, db + ".names");
-  for (const query of ["munchen", "慕尼黑"]) {
+  run("index", header + "Munich / München / 慕尼黑,48,11\n𝐂afé,48,11\n", false, db + ".names");
+  for (const query of ["munchen", "慕尼黑", "𝐌unich", "cafe"]) {
     const request = JSON.stringify({ latitude: 48, longitude: 11, radius_km: 1, query });
-    assert.equal(run("find", request, false, db + ".names")[0].hits[0].name, "Munich / München / 慕尼黑");
+    assert.equal(run("find", request, false, db + ".names")[0].hits[0].name,
+      query === "cafe" ? "𝐂afé" : "Munich / München / 慕尼黑");
+  }
+  run("find", '{"latitude":0,"longitude":1.0000000000000001,"radius_km":0}', true);
+  for (const sign of [1, -1]) for (const reverse of [true, false]) {
+    const file = db + ".pole" + sign + reverse;
+    const rows = [`A,${89.7 * sign},0\n`, `B,${89.9 * sign},180\n`];
+    run("index", header + (reverse ? rows.reverse() : rows).join(""), false, file);
+    const request = JSON.stringify({ latitude: 89.9 * sign, longitude: 0, radius_km: 25, limit: 1 });
+    const [result] = run("find", request, false, file);
+    assert.equal(result.hits[0].line, 2);
+    assert.equal(result.more, true);
   }
   run("find", '{"latitude":90.000000000000001,"longitude":0,"radius_km":1}', true);
   for (const [i, [center, a, b, winner]] of [

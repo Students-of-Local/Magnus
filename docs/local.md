@@ -60,6 +60,8 @@ Use Python with SQLite RTree and a private directory you own. The index is unenc
 
 Include alternate spellings in the name, for example `Munich / München / 慕尼黑`. Searching for `munchen` or `慕尼黑` returns the full label so the agent can see what matched. Magnus does not infer translations.
 
+Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra precision that changes the decimal value when converted to a double and printed back. This prevents two different inputs from collapsing into one zero-distance match.
+
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 
 ## Give an agent read access
