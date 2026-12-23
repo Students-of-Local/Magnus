@@ -39,6 +39,7 @@ impl Resolve for NoDns {
 fn client(cfg: &Config, private: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .no_proxy()
+        .retry(reqwest::retry::never())
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -87,24 +88,42 @@ fn html_prefix(bytes: &[u8]) -> Option<bool> {
     if b"<!--".starts_with(start) {
         return None;
     }
-    for tag in [
-        "<!doctype html",
+    fn tag(input: &[u8], name: &[u8]) -> Option<bool> {
+        let n = name.len().min(input.len());
+        if !input[..n].eq_ignore_ascii_case(&name[..n]) {
+            return Some(false);
+        }
+        let b = *input.get(name.len())?;
+        Some(b.is_ascii_whitespace() || b == b'>' || b == b'/')
+    }
+    const DOCTYPE: &[u8] = b"<!doctype";
+    if tag(start, DOCTYPE)? {
+        return tag(start[DOCTYPE.len()..].trim_ascii_start(), b"html");
+    }
+    for name in [
         "<html",
         "<head",
         "<body",
         "<title",
+        "<meta",
+        "<link",
+        "<style",
+        "<base",
+        "<noscript",
         "<main",
         "<script",
         "<form",
         "<article",
         "<div",
+        "<p",
+        "<h1",
+        "<section",
+        "<nav",
+        "<iframe",
+        "<input",
     ] {
-        let n = tag.len().min(start.len());
-        if start[..n].eq_ignore_ascii_case(&tag.as_bytes()[..n]) {
-            let b = *start.get(tag.len())?;
-            if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
-                return Some(true);
-            }
+        if tag(start, name.as_bytes())? {
+            return Some(true);
         }
     }
     Some(false)
@@ -113,6 +132,7 @@ fn html_prefix(bytes: &[u8]) -> Option<bool> {
 async fn receive(
     mut res: reqwest::Response,
     html: &mut bool,
+    sniff: bool,
     cap: usize,
     page_cap: usize,
 ) -> Result<Vec<u8>> {
@@ -146,7 +166,7 @@ async fn receive(
         if n > limit(*html) {
             return Err(too_big());
         }
-        if !*html && bytes.len() <= page_cap && n > page_cap {
+        if sniff && bytes.len() <= page_cap && n > page_cap {
             bytes.extend_from_slice(&chunk[..page_cap - bytes.len()]);
             if html_prefix(&bytes) != Some(false) {
                 return Err(too_big());
@@ -159,7 +179,7 @@ async fn receive(
     if bytes.is_empty() || size.is_some_and(|n| n != bytes.len() as u64) {
         return Err(error(FETCH));
     }
-    if bytes.len() <= page_cap && html_prefix(&bytes) == Some(true) {
+    if sniff && bytes.len() <= page_cap && html_prefix(&bytes) == Some(true) {
         *html = true;
     }
     Ok(bytes)
@@ -234,7 +254,13 @@ async fn fetch(raw: &str, cfg: &Config, private: bool) -> Result<File> {
             .trim()
             .to_ascii_lowercase();
         let mut html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
-        let bytes = receive(res, &mut html, MAX_FILE, MAX_HTML).await?;
+        // XML papers and Markdown often start with HTML-like elements. Honor
+        // explicit text formats unless a file link may have led to a login page.
+        let text_file = mime.starts_with("text/")
+            || mime.ends_with("+xml")
+            || matches!(mime.as_str(), "application/xml" | "application/markdown");
+        let sniff = !html && (document || !text_file);
+        let bytes = receive(res, &mut html, sniff, MAX_FILE, MAX_HTML).await?;
         if html && document {
             return Err(error(
                 "Expected a file but received a web page. Check the download link.",
@@ -397,6 +423,10 @@ mod tests {
         );
         assert_eq!(html_prefix(b"  <!-- a --> <ht"), None);
         assert_eq!(html_prefix(&[b' '; 4096]), None);
+        assert_eq!(html_prefix(b"<!DOCTYPE \n\thTmL>"), Some(true));
+        assert_eq!(html_prefix(b"<!doctype archive>"), Some(false));
+        assert_eq!(html_prefix(b"<link rel='stylesheet'>"), Some(true));
+        assert_eq!(html_prefix(b"<meta charset='utf-8'>"), Some(true));
     }
 
     #[tokio::test]
@@ -432,7 +462,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut html = page;
-            assert_eq!(receive(res, &mut html, 6, 3).await.is_ok(), ok);
+            assert_eq!(receive(res, &mut html, !page, 6, 3).await.is_ok(), ok);
         }
     }
 }

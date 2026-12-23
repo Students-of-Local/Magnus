@@ -1352,6 +1352,8 @@ test("save publishes one checked page or file and never replaces another downloa
   const page = "<html><main>Useful evidence.<p hidden>Hidden</p></main></html>";
   const shell = '<html><body><div id="root"></div><script src="app.js"></script></body></html>';
   const records = {
+    "/paper": ["application/xml", '<article article-type="research-article"><front>Paper</front></article>'],
+    "/readme": ["text/markdown", '<div align="center">Project</div>\n\n# Installation\n'],
     "/xml": ["application/xml", "<header><title>Report</title></header>"],
     "/comment": ["application/xml", "<!-- license --><report>©</report>"],
     "/md": ["text/markdown", "<!-- license -->\n# Notes\n"],
@@ -1368,6 +1370,11 @@ test("save publishes one checked page or file and never replaces another downloa
     if (route === "/partial") return res.writeHead(206).end("part");
     if (route === "/encoded") return res.writeHead(200, { "Content-Encoding": "gzip" }).end("compressed");
     if (route in records) return res.writeHead(200, {"Content-Type":records[route][0]}).end(records[route][1]);
+    if (route.startsWith("/doctype") || route.startsWith("/meta")) {
+      const header = route.startsWith("/meta") ? '<meta charset="utf-8">' : "<!DOCTYPE  \t HTML>";
+      const padding = route.includes("large") ? " ".repeat(4 << 20) : "";
+      return res.writeHead(200, {"Content-Type":"application/octet-stream"}).end(header+"<title>Sign in</title><form>Login</form>"+padding);
+    }
     if (route === "/padded.pdf" || route === "/split.pdf") {
       res.writeHead(200, {"Content-Type":"application/octet-stream"});
       res.write(" ".repeat(route === "/split.pdf" ? 1022 : 2048) + "<ht");
@@ -1414,10 +1421,12 @@ test("save publishes one checked page or file and never replaces another downloa
     assert.equal(readFileSync(path.join(dir,saved.filename),"utf8"),body);
   }
   await assert.rejects(sdk.save({url:root+"/challenge",original:true}));
+  const beforeRace = files();
   const race = await Promise.allSettled(["a","b"].map(k => sdk.save({url: root + "/" + k, name:"trial"})));
   assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
   const winner = race.find(x=>x.status==="fulfilled").value;
   assert.equal(winner.filename,"trial.pdf");
+  assert.deepEqual(files(),[...beforeRace,winner.filename].sort());
   assert.equal(readFileSync(path.join(dir,"trial.pdf"),"utf8"),"%PDF-1.5\n" + new URL(winner.source).pathname);
   if (process.platform !== "win32") {
     symlinkSync(path.join(dir,"trial.pdf"),path.join(dir,"link.md"));
@@ -1425,6 +1434,10 @@ test("save publishes one checked page or file and never replaces another downloa
     assert.equal(statSync(path.join(dir,"trial.pdf")).size,winner.bytes);
   }
   const before=files();
+  for (const prefix of ["meta","doctype"]) {
+    await assert.rejects(sdk.save({url:root+"/"+prefix+".pdf"}), /received a web page/);
+    await assert.rejects(sdk.save({url:root+"/"+prefix+"-large"}), /size limit/);
+  }
   for (const key of ["missing","empty","short","encoded","partial","critical","challenge","login.pdf","padded.pdf","split.pdf","shell"])
     await assert.rejects(sdk.save({url: root + "/" + key + "?PRIVATE"}), e=>!e.message.includes("PRIVATE") && !e.message.includes(dir));
   const configPath = path.join(dir,"short.toml");
