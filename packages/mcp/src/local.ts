@@ -8,7 +8,8 @@ import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
 const cap = 65536;
 const id = z.string().regex(/^[A-Za-z0-9_]{1,48}$/);
 // CSV headers and picture IDs are exact keys. Validate without rewriting them.
-const text = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/^\s*[^-\s]/);
+const terms = z.string().max(512).regex(/^[^\x00-\x1f]+$/).regex(/\S/);
+const text = terms.regex(/^\s*[^-\s]/);
 const math = z.enum(["diff", "factor", "integrate", "series"]);
 const point = z.object({
   latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
@@ -25,7 +26,7 @@ export const localFields = {
     // MCP reports schema errors before the local handler can redact them.
     errorMap: () => ({ message: "Unknown local operation" }),
   }),
-  query: text.optional().describe("Scene or sound, picture ID, column, expression, place words or trace terms."),
+  query: terms.optional().describe("Scene or sound, picture ID, column, expression, place words or trace terms."),
   trace: z.object({
     session: z.string().max(64).optional(), tool: z.string().max(64).optional(),
     role: z.enum(["user", "assistant", "tool", "experiment"], { errorMap: () => ({ message: "Invalid role" }) }).optional(),
@@ -61,7 +62,10 @@ export function localLibrary(env: NodeJS.ProcessEnv) {
 
 function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
   const { operation, resource, query, near } = input;
-  if (operation !== "traces" && input.trace !== undefined) throw Error();
+  if (operation !== "traces") {
+    if (input.trace !== undefined) throw Error();
+    if (query !== undefined) text.parse(query);
+  }
   if ((operation === "places" || operation === "trail") !== (near !== undefined)) throw Error();
   if ((operation === "route") !== (input.trip !== undefined)) throw Error();
   const file = (name: string, kind: string) => {
