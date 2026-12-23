@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::thread;
@@ -13,6 +14,7 @@ type Job = (PathBuf, usize);
 type Rank = (u8, usize, String);
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Report {
     safety_notice: &'static str,
     scanned: usize,
@@ -22,20 +24,28 @@ pub struct Report {
     paths: Vec<String>,
 }
 
-struct Query<'a> {
+struct Plan<'a> {
     root: &'a Path,
+    queries: Vec<Query<'a>>,
+    limit: usize,
+}
+
+struct Query<'a> {
     phrase: &'a str,
     terms: Vec<&'a str>,
-    limit: usize,
 }
 
 #[derive(Default)]
 struct Scan {
     scanned: usize,
-    matched: usize,
     partial: bool,
+    results: Vec<Ranked>,
+}
+
+#[derive(Default)]
+struct Ranked {
+    matched: usize,
     best: BinaryHeap<Rank>,
-    folded: String,
 }
 
 fn displayable(s: &str) -> bool {
@@ -65,6 +75,17 @@ fn fold(s: &str) -> String {
     // Use standard-library expanding mappings (ß, ligatures), preserving
     // dotless i. Per-character conversion avoids context-sensitive final sigma.
     let mut out = String::with_capacity(s.len());
+    append_folded(&mut out, s);
+    out
+}
+
+fn append_folded(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        let start = out.len();
+        out.push_str(s);
+        out[start..].make_ascii_lowercase();
+        return;
+    }
     for c in s.chars().flat_map(char::to_lowercase) {
         if c == 'ı' {
             out.push(c);
@@ -72,7 +93,6 @@ fn fold(s: &str) -> String {
             out.extend(c.to_uppercase().flat_map(char::to_lowercase));
         }
     }
-    out
 }
 
 // Reject network and device paths before attempting any file operation.
@@ -85,34 +105,12 @@ fn network_path(root: &Path) -> bool {
     )
 }
 
-impl Scan {
-    fn checked_name<'a>(&mut self, raw: &'a OsStr) -> Option<&'a str> {
-        let name = raw.to_str().filter(|s| displayable(s));
-        if name.is_none() {
-            self.partial = true;
-        }
-        name
-    }
-
-    fn consider(&mut self, q: &Query, path: &str, name: &str) {
-        self.scanned += 1;
-        self.folded.clear();
-        if path.is_ascii() {
-            self.folded.push_str(path);
-            self.folded.make_ascii_lowercase();
-        } else {
-            self.folded = fold(path);
-        }
-        let folded = self.folded.as_str();
+impl Ranked {
+    fn consider(&mut self, q: &Query, limit: usize, path: &str, folded: &str, base: &str) {
         if !q.terms.iter().all(|s| folded.contains(s)) {
             return;
         }
         self.matched += 1;
-        let base = if folded.is_ascii() && path.is_ascii() {
-            &folded[path.len() - name.len()..]
-        } else {
-            folded.rsplit(std::path::MAIN_SEPARATOR).next().unwrap()
-        };
         let tier = if base == q.phrase {
             0
         } else if base.starts_with(q.phrase) {
@@ -122,7 +120,7 @@ impl Scan {
         } else {
             3
         };
-        if self.best.len() == q.limit {
+        if self.best.len() == limit {
             let (t, len, p) = self.best.peek().unwrap();
             if (tier, path.len(), path) >= (*t, *len, p.as_str()) {
                 return;
@@ -131,18 +129,47 @@ impl Scan {
         }
         self.best.push((tier, path.len(), path.into()));
     }
+}
+
+// Count directory reads on the calling thread in the serial traversal test.
+#[cfg(test)]
+thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl Scan {
+    fn new(plan: &Plan) -> Self {
+        Self {
+            results: plan.queries.iter().map(|_| Ranked::default()).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn checked_name<'a>(&mut self, raw: &'a OsStr) -> Option<&'a str> {
+        let name = raw.to_str().filter(|s| displayable(s));
+        if name.is_none() {
+            self.partial = true;
+        }
+        name
+    }
 
     fn visit(
         &mut self,
-        q: &Query,
+        plan: &Plan,
         rel: &mut PathBuf,
         depth: usize,
         send: Option<&mpsc::SyncSender<Job>>,
     ) {
-        let Ok(entries) = fs::read_dir(q.root.join(&*rel)) else {
+        #[cfg(test)]
+        READS.set(READS.get() + 1);
+        let Ok(entries) = fs::read_dir(plan.root.join(&*rel)) else {
             self.partial = true;
             return;
         };
+        // Fold the shared directory prefix once, even when it expands in UTF-8.
+        let mut folded = fold(rel.to_str().unwrap());
+        if !folded.is_empty() {
+            folded.push(std::path::MAIN_SEPARATOR);
+        }
+        let start = folded.len();
         let mut first = true;
         for entry in entries {
             let Ok(entry) = entry else {
@@ -165,7 +192,13 @@ impl Scan {
             }
             rel.push(name);
             if kind.is_file() {
-                self.consider(q, rel.to_str().unwrap(), name);
+                self.scanned += 1;
+                folded.truncate(start);
+                append_folded(&mut folded, name);
+                let path = rel.to_str().unwrap();
+                for (query, result) in plan.queries.iter().zip(&mut self.results) {
+                    result.consider(query, plan.limit, path, &folded, &folded[start..]);
+                }
             } else if kind.is_dir() {
                 #[cfg(windows)]
                 match entry.metadata() {
@@ -182,7 +215,7 @@ impl Scan {
                 } else if first
                     || !send.is_some_and(|tx| tx.try_send((rel.clone(), depth + 1)).is_ok())
                 {
-                    self.visit(q, rel, depth + 1, send);
+                    self.visit(plan, rel, depth + 1, send);
                 }
                 first = false;
             }
@@ -191,19 +224,47 @@ impl Scan {
     }
 }
 
-pub fn search(root: &Path, query: &str, limit: usize) -> Result<Report> {
-    let workers = thread::available_parallelism()
+fn workers() -> usize {
+    thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(12);
-    with_workers(root, query, limit, workers)
+        .min(12)
 }
 
-fn with_workers(root: &Path, query: &str, limit: usize, workers: usize) -> Result<Report> {
+pub fn search(root: &Path, query: &str, limit: usize) -> Result<Report> {
+    Ok(with_workers(root, &[query], limit, workers())?.remove(0))
+}
+
+pub fn batch(root: &Path, input: impl Read, limit: usize) -> Result<Vec<Report>> {
+    const MAX_INPUT: usize = 32 * 1024;
+    let invalid =
+        || LssError::Config("expected a JSON array of 1..16 queries within 32 KiB".into());
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() > MAX_INPUT {
+        return Err(invalid());
+    }
+    let terms: Vec<String> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !(1..=16).contains(&terms.len()) {
+        return Err(invalid());
+    }
+    let queries: Vec<_> = terms.iter().map(String::as_str).collect();
+    with_workers(root, &queries, limit, workers())
+}
+
+fn with_workers(
+    root: &Path,
+    queries: &[&str],
+    limit: usize,
+    workers: usize,
+) -> Result<Vec<Report>> {
     #[cfg(windows)]
     if network_path(root) {
         return Err(LssError::Config("expected a local directory path".into()));
     }
-    if !(1..=100).contains(&limit) || query.len() > 256 || query.trim().is_empty() {
+    if !(1..=100).contains(&limit) || queries.iter().any(|q| q.len() > 256 || q.trim().is_empty()) {
         return Err(LssError::Config(
             "expected 1..256 query bytes and limit 1..100".into(),
         ));
@@ -215,57 +276,70 @@ fn with_workers(root: &Path, query: &str, limit: usize, workers: usize) -> Resul
             "expected a local directory, excluding links".into(),
         ));
     }
-    let phrase = fold(query.trim());
-    let q = &Query {
+    let phrases: Vec<_> = queries.iter().map(|q| fold(q.trim())).collect();
+    let plan = &Plan {
         root: &root,
-        phrase: &phrase,
-        terms: phrase.split_whitespace().collect(),
+        queries: phrases
+            .iter()
+            .map(|phrase| Query {
+                phrase,
+                terms: phrase.split_whitespace().collect(),
+            })
+            .collect(),
         limit,
     };
     let (tx, rx) = mpsc::sync_channel::<Job>(workers * 4);
     let rx = Mutex::new(rx);
-    let mut total = Scan::default();
+    let mut total = Scan::new(plan);
     thread::scope(|scope| {
         let pool: Vec<_> = (1..workers)
             .map_while(|_| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || {
-                        let mut scan = Scan::default();
+                        let mut scan = Scan::new(plan);
                         loop {
                             let job = rx.lock().unwrap().recv();
                             let Ok((mut path, depth)) = job else {
                                 return scan;
                             };
-                            scan.visit(q, &mut path, depth, None);
+                            scan.visit(plan, &mut path, depth, None);
                         }
                     })
                     .ok()
             })
             .collect();
-        total.visit(q, &mut PathBuf::new(), 0, (!pool.is_empty()).then_some(&tx));
+        total.visit(
+            plan,
+            &mut PathBuf::new(),
+            0,
+            (!pool.is_empty()).then_some(&tx),
+        );
         drop(tx);
         for handle in pool {
-            let mut part = handle.join().unwrap();
+            let part = handle.join().unwrap();
             total.scanned += part.scanned;
-            total.matched += part.matched;
             total.partial |= part.partial;
-            total.best.append(&mut part.best);
+            for (out, mut local) in total.results.iter_mut().zip(part.results) {
+                out.matched += local.matched;
+                out.best.append(&mut local.best);
+                while out.best.len() > limit {
+                    out.best.pop();
+                }
+            }
         }
     });
-    Ok(Report {
-        safety_notice: UNTRUSTED_DATA_NOTICE,
-        scanned: total.scanned,
-        matched: total.matched,
-        partial: total.partial,
-        truncated: total.matched > limit,
-        paths: total
-            .best
-            .into_sorted_vec()
-            .into_iter()
-            .take(limit)
-            .map(|r| r.2)
-            .collect(),
-    })
+    Ok(total
+        .results
+        .into_iter()
+        .map(|r| Report {
+            safety_notice: UNTRUSTED_DATA_NOTICE,
+            scanned: total.scanned,
+            matched: r.matched,
+            partial: total.partial,
+            truncated: r.matched > limit,
+            paths: r.best.into_sorted_vec().into_iter().map(|r| r.2).collect(),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -283,6 +357,74 @@ mod tests {
         }
         let _cleanup = Remove(root.clone());
         check(&root);
+    }
+
+    #[test]
+    fn batch_shares_one_walk_and_keeps_independent_rankings() {
+        fixture("many", |root| {
+            for file in [
+                "Straße/ﬁle.txt",
+                "Straße/deep/file.txt",
+                "Straße/file.txt.bak",
+                "b/file.txt",
+                "c/file.txt",
+                "file.txt",
+                "d/ς",
+                ".skip/file.txt",
+            ] {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "miss").unwrap();
+            }
+            let segment = format!("strasse{}file", std::path::MAIN_SEPARATOR);
+            let queries = ["file.txt", &segment, "Σ", "miss", "deep FILE", "file.txt"];
+            READS.set(0);
+            let serial = with_workers(root, &queries, 2, 1).unwrap();
+            assert_eq!(READS.get(), 6);
+            assert_eq!(serial[0].matched, 6);
+            assert_eq!(serial[0].paths[0], "file.txt");
+            assert!(serial[0].truncated);
+            assert_eq!(serial[1].matched, 2);
+            assert_eq!(serial[2].matched, 1);
+            assert_eq!(serial[3].matched, 0);
+            assert_eq!(serial[4].matched, 1);
+            assert_eq!(serial[5], serial[0]);
+            assert_eq!(serial, with_workers(root, &queries, 2, 4).unwrap());
+            let input = serde_json::to_vec(&queries).unwrap();
+            assert_eq!(serial, batch(root, &input[..], 2).unwrap());
+            for (q, report) in queries.iter().zip(serial) {
+                assert_eq!(report, search(root, q, 2).unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn batch_bounds_input_before_walking_without_echoing_it() {
+        fixture("bounds", |root| {
+            let mut full = serde_json::to_vec(&["sentinel"; 16]).unwrap();
+            full.resize(32768, b' ');
+            READS.set(0);
+            assert_eq!(batch(root, &full[..], 100).unwrap().len(), 16);
+            assert_eq!(READS.get(), 1);
+            full.extend_from_slice(&[b' '; 100]);
+            let mut remaining = &full[..];
+            assert!(batch(root, &mut remaining, 1).is_err());
+            assert_eq!(remaining.len(), 99);
+            for bytes in [
+                b"[]".to_vec(),
+                b"[1]".to_vec(),
+                b"[\xFF]".to_vec(),
+                br#"["sentinel", "  "]"#.to_vec(),
+                br#"["sentinel"] []"#.to_vec(),
+                serde_json::to_vec(&["sentinel"; 17]).unwrap(),
+                serde_json::to_vec(&["sentinel", &"é".repeat(129)]).unwrap(),
+            ] {
+                let err = batch(root, &bytes[..], 10).unwrap_err();
+                assert!(!err.to_string().contains("sentinel"));
+            }
+            assert!(batch(root, &full[..32768], 0).is_err());
+            assert_eq!(READS.get(), 1);
+        });
     }
 
     #[test]
@@ -373,10 +515,10 @@ mod tests {
                 fs::write(p, "").unwrap();
             }
             for q in ["ΟΣ", "οσ", "ος"] {
-                let r = with_workers(root, q, 3, 1).unwrap();
+                let r = with_workers(root, &[q], 3, 1).unwrap().remove(0);
                 assert_eq!(r.matched, 3);
                 assert!(r.paths[0].ends_with("ΟΣ"));
-                assert_eq!(r.paths, with_workers(root, q, 3, 4).unwrap().paths);
+                assert_eq!(r.paths, with_workers(root, &[q], 3, 4).unwrap()[0].paths);
             }
         });
     }
@@ -392,6 +534,10 @@ mod tests {
                 let r = search(root, "file", n).unwrap();
                 assert!(r.partial);
                 assert_eq!(r.truncated, n == 1);
+                let reports = batch(root, &br#"["file","missing"]"#[..], n).unwrap();
+                assert_eq!(reports[0], r);
+                assert!(reports[1].partial);
+                assert!(!reports[1].truncated);
             }
         });
     }

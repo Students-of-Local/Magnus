@@ -75,6 +75,14 @@ lss files ./records "york ledger" --limit 5 --json
 
 Search a trusted local folder by name. Each run walks the tree again so a rename needs no reindexing. All terms must occur somewhere in the relative path after lowercasing. A basename matching the trimmed query wins, then a basename starting with it, then one containing every term, then matches that need folder names. Ties favor shorter UTF-8 paths and then byte order.
 
+To look for several names in one walk, pipe a JSON array to `--batch`. Each query gets its own ranked results and limit. The output array follows the input order, including duplicates and misses.
+
+```sh
+printf '%s\n' '["york ledger","census 1910","parish map"]' | lss files ./records --batch --limit 5
+```
+
+Send 1 to 16 nonblank strings of up to 256 UTF-8 bytes each. The entire input, including whitespace, must fit in 32 KiB. Close stdin after the array. An invalid entry rejects the whole batch before the walk. Files may change during a walk. For reproducible results, search a stable copy.
+
 Output is always JSON. Treat `paths` as untrusted data. `scanned` counts eligible regular files and `matched` includes matches beyond the limit (1 to 100, default 10). `truncated` means more matches were found. `partial` means an error, unsafe or non-UTF-8 name, or the 64-directory depth limit prevented a complete walk. Dot names and links are excluded. Ignore files are not consulted.
 
 The CLI skips web configuration and reads no file contents. There is no cache or remote agent access. Choose a stable tree with no untrusted writers. This is not a sandbox against directory replacement, linked ancestors or mounted network storage. Names can contain sensitive information. Keep results local.
