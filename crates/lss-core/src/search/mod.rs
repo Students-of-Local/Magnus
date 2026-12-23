@@ -452,10 +452,14 @@ pub async fn meta_search(
     }
     let books = discovery && sources[0] == discovery::books::SOURCE;
     let nist = discovery && sources[0] == discovery::phase::SOURCE;
-    if books || nist {
+    let catalog = discovery && discovery::catalogs::selected(&sources[0]);
+    if books || nist || catalog {
         network.max_redirects = 0;
         network.allow_private_urls = false;
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
+    }
+    if catalog {
+        network.max_body_bytes = network.max_body_bytes.min(2_000_000);
     }
     if nist {
         network.max_body_bytes = network.max_body_bytes.min(1_000_000);
@@ -588,6 +592,10 @@ pub async fn meta_search(
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                         }).await
                     }
+                    _ if catalog => discovery::catalogs::search(&src_name,&q,per_source,|url|{
+                        let (client,net)=(&c,&cfg_clone.network);
+                        async move {crate::http::fetch_bounded_with_transport(client,&url,net,None,via_tor_flag,priv_flag).await}
+                    }).await,
                     _ if discovery => discovery::search_with_index(index_budget,&src_name,&q,per_source,async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,webbook.unwrap_or(&cfg_clone.network),None,via_tor_flag,priv_flag).await
                     }).await,
@@ -885,7 +893,7 @@ pub async fn meta_search(
     .await;
 
     // Optional live BM25 passage highlights on top results (fetched concurrently).
-    if opts.with_highlights && !nist && !fused.is_empty() {
+    if opts.with_highlights && !nist && !catalog && !fused.is_empty() {
         let top_urls: Vec<String> = fused.iter().take(4).map(|h| h.url.clone()).collect();
         let scrape_opts = crate::crawl::ScrapeOptions {
             use_proxy: opts.use_proxy,

@@ -405,6 +405,29 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           ...Array(6).fill(hit)] }));
         return;
       }
+      if (body.query.startsWith("catalog ") || ["MMPDS-01", "RFC 2616", "NASA 5001"].includes(body.query)) {
+        const name = body.query.startsWith("catalog ") ? body.query.slice(8) : "standards";
+        const source = "builtin:" + name;
+        assert.deepEqual(body.sources, [source]);
+        const commit = "a".repeat(40);
+        const urls = {
+          "MMPDS-01": "https://www.mmpds.org/mmpds-2026-released/",
+          "NASA 5001": "https://standards.nasa.gov/standard/NASA/NASA-STD-5001",
+          "RFC 2616": "https://www.rfc-editor.org/info/rfc2616/",
+          skills: "https://github.com/openai/skills/blob/" + commit + "/skills/.curated/pdf/SKILL.md",
+          tools: "https://github.com/modelcontextprotocol/servers/blob/" + commit + "/src/filesystem/README.md",
+          workflows: "https://github.com/actions/starter-workflows/blob/" + commit + "/ci/rust.yml",
+        };
+        const url = urls[body.query] ?? urls[name];
+        const row = { source, url, title: "Review", snippet: "Inspect", meta: { blob_sha: "b".repeat(40), asset_url: "https://wrong.example/" } };
+        const invalid = name === "standards"
+          ? [{ ...row, url: "https://www.rfc-editor.org/info/rfc9110/" },
+            { ...row, url: body.query === "MMPDS-01" ? urls["NASA 5001"] : urls["MMPDS-01"] }]
+          : [{ ...row, meta: {} }, { ...row, meta: { blob_sha: "xyz" } }];
+        res.end(JSON.stringify({ diagnostics: [{source,ok:true}], hits: [
+          { ...row, source: "github" }, { ...row, url: url + "?private=1" }, ...invalid, row] }));
+        return;
+      }
       if (body.query.startsWith("7782-39-0")) {
         assert.deepEqual(body.sources, ["builtin:nist"]);
         const record = { title:"D2 (7782-39-0)", source:"builtin:nist",
@@ -662,6 +685,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     await call("read", { url, captions: "en", find: "word" }, true);
     await call("read", { url: video, captions: "en" }, true);
     await call("read", { url, cursor: "old", find: "word" }, true);
+    for (const q of ["MMPDS-01", "NASA 5001", "RFC 2616", "skills", "tools", "workflows"]) {
+      const resource = ["skills", "tools", "workflows"].includes(q);
+      const r = await call("search", { query: resource ? "catalog " + q : q, kind: resource ? q : "standards" });
+      assert.equal(r.omitted, 4);
+      if (q === "RFC 2616") assert.equal(r.hits[0].url, "https://www.rfc-editor.org/info/rfc2616/");
+      assert.equal(r.hits[0].blob_sha, resource ? "b".repeat(40) : undefined);
+      assert.equal(r.hits[0].asset_url, undefined);
+    }
     const nist = await call("search", { query: "7782-39-0 triple equilibrium", kind: "nist" });
     assert.equal(nist.omitted, 2);
     assert.equal(nist.hits[0].matching_rows, 6);

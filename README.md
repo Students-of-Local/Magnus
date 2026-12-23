@@ -68,6 +68,27 @@ LSS checks up to 250 links and 100 media items, with labels from media and the f
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Check standards and review agent resources
+
+Use one publisher catalog at a time. A compact agent can call `search` with `{"kind":"standards","query":"NASA 5001"}`. The other kinds are `skills`, `tools` and `workflows`.
+
+```sh
+lss search --sources builtin:standards "MMPDS-01"
+lss search --sources builtin:standards "NASA fracture control"
+lss search --sources builtin:standards "RFC 2616"
+lss search --sources builtin:skills "gh fix ci"
+lss search --sources builtin:tools "filesystem"
+lss search --sources builtin:workflows "rust"
+```
+
+- MMPDS, MMPDS-01 and MIL-HDBK-5 lead to [publisher announcements](https://www.mmpds.org/news/), newest first. The original 2003 handbook is historical. Check the edition and amendments required for your project.
+- Start with NASA and add words or a document number. Results come from [NASA's technical standards table](https://standards.nasa.gov/all-standards), sorted by document date. Look for changes and revalidation separately. Check the linked record before relying on a revision.
+- Use an RFC number to check [RFC Editor](https://www.rfc-editor.org/) status. Follow each replacement by number until you reach the relevant specifications. Updates can amend a document without replacing it.
+
+Agent catalogs match names and paths in [OpenAI curated skills](https://github.com/openai/skills), [MCP reference servers](https://github.com/modelcontextprotocol/servers) and [GitHub starter workflows](https://github.com/actions/starter-workflows). Links pin the reviewed file to the commit found. Compare `meta.blob_sha` with the Git blob ID before reuse. Inspect code, permissions, dependencies and transitive references separately. A listing carries no security approval. Search never installs or runs the files.
+
+Catalog lookups contact the publisher or GitHub through the configured transport. Names and topics are matched locally. The RFC number is sent to the RFC Editor. Your agent host can see the query. Check failed sources before treating an empty response as a miss.
+
 ## Find files on this machine
 
 ```sh
