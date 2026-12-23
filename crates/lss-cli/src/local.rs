@@ -17,6 +17,8 @@ pub enum Tool {
     Math,
     /// Offline GPS. Use index/find/stream for places, roads/route for trips or trails/trail for GPX.
     Places,
+    /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
+    Traces,
 }
 
 pub fn error() -> i32 {
@@ -52,6 +54,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
+        Tool::Traces => include_str!("local/traces.py"),
         Tool::Places => include_str!("local/places.py"),
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
@@ -74,7 +77,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     ])
     .args(args)
     .env_remove("FFREPORT")
-    .stdin(if matches!(tool, Tool::Places) {
+    .stdin(if matches!(tool, Tool::Places | Tool::Traces) {
         Stdio::inherit()
     } else {
         Stdio::null()
