@@ -89,7 +89,7 @@ lss search --sources builtin:courses --json -- "18.06"
 
 Use public terms only. The grant, scholarship and NYC catalogs receive the query. For courses and Ashby, the CLI fetches the MIT index or the named board and matches locally. A remote agent or daemon still sees your query. Each search reads one response up to 2 MB. Funding covers the first results page and NYC covers up to 50 recent matches. Large boards may exceed the limit. Check diagnostics if a source fails.
 
-Inspect `meta.deadline`, `meta.amount` and `meta.qualifications` where available. Compact agents get these fields directly. Magnus skips dates before today in UTC. An unknown deadline gives no assurance that applications are open. Verify the time zone, terms and availability on the linked listing before applying.
+Inspect `meta.deadline`, `meta.amount` and `meta.qualifications` where available. Compact agents get these fields directly. Results exclude deadlines before the current UTC date. An unknown deadline gives no assurance that applications are open. Verify the time zone, terms and availability on the linked listing before applying.
 
 ## Check standards and review agent resources
 

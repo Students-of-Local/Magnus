@@ -239,8 +239,8 @@ fn awards(source: &str, body: &str) -> Option<Vec<(SearchHit, String)>> {
         let cards = selector("article.mgpb-listing-item--scholarship");
         (
             doc.select(&cards).filter_map(scholarship).collect(),
-            "p",
-            "There are no results with the filters you applied.",
+            ".mgpb-listing__no-results-copy h2",
+            "No Search Results",
         )
     };
     (!hits.is_empty() || doc.select(&selector(empty)).any(|n| text(n) == marker)).then_some(hits)
@@ -460,6 +460,9 @@ mod tests {
     }
     #[test]
     fn scholarship_checks_dates_and_links() {
+        let empty = "<div class='mgpb-listing__no-results-copy'><h2>No Search Results</h2><p>Try again.</p></div>";
+        assert!(lookup(SCHOLARSHIPS, "art", empty).unwrap().is_empty());
+        assert!(lookup(SCHOLARSHIPS, "art", "<h2>No Search Results</h2>").is_none());
         let card = r#"<article class="mgpb-listing-item--scholarship"><div class="chip"><strong>Deadline</strong><span>January 31, 2027</span></div>
         <a class="mgpb-listing-item__heading" href="https://scholarshipamerica.org/scholarship/art/">Art</a>
         <dl><dt>Award Amount</dt><dd>$500</dd><dt>Education Level</dt><dd>College</dd></dl></article>"#;
