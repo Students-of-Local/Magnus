@@ -21,13 +21,13 @@ const batch = z.array(center).min(2).max(8)
   .refine(rows => rows.reduce((sum, row) => sum + (row.limit ?? 5), 0) <= 40, "Too many place results");
 export const localFields = {
   resource: id.describe("An ID from your operator's local library"),
-  operation: z.enum(["events", "book", "csv", "stl", "python", "places", "route", ...math.options], {
+  operation: z.enum(["events", "book", "csv", "stl", "python", "places", "route", "trail", ...math.options], {
     // MCP reports schema errors before the local handler can redact them.
     errorMap: () => ({ message: "Unknown local operation" }),
   }),
   query: text.optional().describe("Scene or sound, picture ID, column, expression or optional place words."),
   near: z.union([center, batch]).optional().describe(
-    "Places only. Supply one center or 2 to 8 centers in decimal degrees. Up to 40 total hits, default 5 per center."),
+    "One center for trail. For places use one or 2 to 8 centers in decimal degrees. Up to 40 total hits, default 5 per center."),
   trip: z.object({
     stops: z.array(z.object({
       latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
@@ -42,7 +42,7 @@ export type LocalRequest = z.infer<typeof request>;
 const request = z.object(localFields).strict();
 const library = z.record(id, z.union([
   z.object({ kind: z.literal("math") }).strict(),
-  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places", "roads"]), path: z.string() }).strict(),
+  z.object({ kind: z.enum(["events", "book", "picture", "csv", "stl", "python", "places", "roads", "trails"]), path: z.string() }).strict(),
 ]));
 
 export function localLibrary(env: NodeJS.ProcessEnv) {
@@ -55,7 +55,7 @@ export function localLibrary(env: NodeJS.ProcessEnv) {
 
 function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
   const { operation, resource, query, near } = input;
-  if ((operation === "places") !== (near !== undefined)) throw Error();
+  if ((operation === "places" || operation === "trail") !== (near !== undefined)) throw Error();
   if ((operation === "route") !== (input.trip !== undefined)) throw Error();
   const file = (name: string, kind: string) => {
     const row = Object.hasOwn(records, name) && records[name];
@@ -68,6 +68,9 @@ function argsFor(records: z.infer<typeof library>, input: LocalRequest) {
       if (query !== undefined) throw Error();
       return ["places", "route", file(resource, "roads")];
     case "places": return ["places", Array.isArray(near) ? "stream" : "find", file(resource, operation)];
+    case "trail":
+      if (Array.isArray(near)) throw Error();
+      return ["places", "trail", file(resource, "trails")];
     case "book": return ["book", "--db", file(resource, "book"), "find", file(id.parse(query), "picture")];
     case "events": return ["events", "find", file(resource, operation), text.parse(query).trim()];
     case "csv": return ["inspect", operation, file(resource, operation), text.parse(query)];
