@@ -663,12 +663,12 @@ Run this in a private directory with a local copy of `report.pdf` and Poppler's 
   set -eC
   umask 077
   pdftotext -enc UTF-8 report.pdf - > report-pages.txt
-  scripts/lss-evidence --db records.db import report --format pages < report-pages.txt
-  scripts/lss-evidence --db records.db search --local --source pages --batch report --phrase "lunar surface"
+  python3 -I scripts/lss-evidence --db records.db import report --format pages < report-pages.txt
+  python3 -I scripts/lss-evidence --db records.db search --local --source pages --batch report --phrase "lunar surface"
 )
 ```
 
-Pass a hit's `page_ref` to `scripts/lss-evidence --db records.db show-page "$page_ref"` to read the full cleaned page. An agent can also send `{"page_ref":"<reference from the hit>"}` on the same `search-stream` pipe. A valid reference to a changed or missing page returns `record: null`. Search again after a refresh. The reference checks the local row, batch, page number and cleaned text. It cannot authenticate a PDF. Verify quotes on the original physical page, especially with columns, OCR errors or hyphenated words. A privacy filter can also remove ordinary text such as a heading that starts with “Authorization:” in a hearing record.
+Pass a hit's `page_ref` to `python3 -I scripts/lss-evidence --db records.db show-page "$page_ref"` to read the full cleaned page. An agent can also send `{"page_ref":"<reference from the hit>"}` on the same `search-stream` pipe. A valid reference to a changed or missing page returns `record: null`. Search again after a refresh. The reference checks the local row, batch, page number and cleaned text. It cannot authenticate a PDF. Verify quotes on the original physical page, especially with columns, OCR errors or hyphenated words. A privacy filter can also remove ordinary text such as a heading that starts with “Authorization:” in a hearing record.
 
 The import reports `pages` and `indexed`. Empty pages count toward the physical page number and the 20,000-page limit but have no searchable text. A final form feed closes the last page. Keep page breaks when extracting text. Use OCR first for image-only scans. The same 8 MiB input and 12 KiB encoded record limits apply. An oversized page rejects the whole import.
 

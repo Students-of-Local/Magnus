@@ -192,6 +192,27 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.load("pages", bad, ok=False)
         self.assertEqual(self.cli("show-page", ref)["record"], full.decode())
 
+    def test_wrapped_authorization_values_never_reach_citations(self):
+        for gap, page in [(b"\n", 1), (b"\r\n", 1), (b"\f", 2), (b"\n\f\f\n", 3)]:
+            data = b"Authorization: Bearer" + gap + b"secretvalue\nlandmark"
+            self.load("pages", data)
+            self.assertNotIn(b"secretvalue", self.db.read_bytes())
+            self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
+            hit, = self.cli("search", "--local", "landmark")["hits"]
+            self.assertEqual(hit["locator"], f"page {page}")
+            self.assertNotIn("secretvalue", hit["excerpt"])
+            self.assertNotIn("secretvalue", self.cli("show-page", hit["page_ref"])["record"])
+            self.load("pages", data.replace(b"secretvalue", b"alternate"))
+            self.assertIsNotNone(self.cli("show-page", hit["page_ref"])["record"])
+
+    def test_query_string_mask_handles_repeated_question_marks(self):
+        self.load("pages", b"landmark ??keep ?outer?inner=secretvalue] tail")
+        self.load("pages", b"?" * (1024 * 1024), ok=False)
+        hit, = self.cli("search", "--local", "landmark")["hits"]
+        page = self.cli("show-page", hit["page_ref"])
+        self.assertEqual(page["record"], "landmark ??keep [link]] tail")
+        self.assertNotIn(b"secretvalue", self.db.read_bytes())
+
     def test_page_stream_and_indexed_reopening(self):
         import runpy
         self.load("pages", b"ordinary\f" * 10000 + b"needle\nhere\fneedle\nthere")

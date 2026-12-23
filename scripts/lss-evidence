@@ -35,8 +35,10 @@ def redact_fields(text, *, pages=False):
             return "[redacted]" + re.sub(r"[^\n\f]+", "", match[0])
         return "[redacted]" + "\n" * match[0].count("\n")
 
+    # An authorization scheme may end a line or page before its value.
     return re.sub(
-        r"""(?im)\b(?:bearer\s+|(?:authorization|cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
+        r"""(?im)\b(?:bearer\s+|authorization\b["']?\s*[:=]\s*(?:["']?(?:bearer|basic|token|digest)\s+)?"""
+        r"""|(?:cookie|password|secret|[\w-]{0,32}(?:token|api[_-]?key))\b["']?\s*[:=]\s*)[^\r\n]*""",
         mask,
         text,
     )
@@ -51,7 +53,8 @@ def printable(text):
 def clean(text):
     text = printable(text)
     text = re.sub(r"(?i)(?:[a-z]{1,12}:)?//\S+|\bwww\.\S+", "[link]", text)
-    text = re.sub(r"""\?[^\s<>"')\]]*=[^\s<>"')\]]*""", "[link]", text)
+    # Consume each candidate once, including runs of '?' without '='.
+    text = re.sub(r"""\?[^\s<>"')\]]*""", lambda m: "[link]" if "=" in m[0] else m[0], text)
     text = redact_fields(text)
     text = re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[a-z0-9._-]{12,}", "[redacted]", text)
     return " ".join(text.split())
