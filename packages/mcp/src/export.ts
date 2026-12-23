@@ -28,7 +28,9 @@ export const exportRequest = z.object(exportFields).strict();
 export type ExportRequest = z.infer<typeof exportRequest>;
 
 export function exportConfig(binary: string, env: NodeJS.ProcessEnv) {
-  const dir = env.LSS_EXPORT_DIR, raw = env.LSS_EXPORT_LIBRARY;
+  // lstat follows a trailing slash. join collapses ".." before resolving symlink ancestors.
+  const dir = env.LSS_EXPORT_DIR?.replace(/\/+$/, ""), raw = env.LSS_EXPORT_LIBRARY;
+  if (dir?.split("/").some(part => part === "." || part === "..")) return;
   if (!process.getuid || !dir || !isAbsolute(dir) || !raw || raw.length > 65536) return;
   try {
     const root = lstatSync(dir);

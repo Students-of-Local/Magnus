@@ -38,11 +38,12 @@ def test_reading_copy(root):
     path = root / "layout.tsv"
     rows = [(1, 1, 1, "low-"), (1, 1, 2, "income"), (1, 1, 2, "scholar\u00ad"),
             (1, 1, 3, "ships"), (1, 1, 4, "available"), (1, 2, 1, "Second-"),
-            (2, 2, 2, "column"), (2, 2, 2, "=test")]
+            (2, 2, 2, "column"), (2, 2, 2, "=test"), (2, 2, 2, "well-"), (2, 2, 2, "known"),
+            (2, 2, 2, "same\u00ad"), (2, 2, 2, "line")]
     path.write_text("".join(f"5\t1\t{b}\t{p}\t{n}\t1\t0\t0\t1\t1\t90\t{w}\n"
                             for b, p, n, w in rows), encoding="utf8")
     assert runpy.run_path(str(SCRIPT))["write_words"](path) == (
-        "low-income scholarships available\n\nSecond-\n\ncolumn =test")
+        "low-income scholarships available\n\nSecond-\n\ncolumn =test well- known same\u00ad line")
 
 
 def test_quoted_word(root):

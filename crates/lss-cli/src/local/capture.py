@@ -100,7 +100,7 @@ def spreadsheet(text):
 
 def write_words(path):
     # Keep the raw OCR alongside a reading copy. Paragraph IDs restart at block boundaries.
-    reading, paragraph, line = [], None, None
+    reading, paragraph, previous_line = [], None, None
     lines = path.read_text(encoding="utf8").splitlines()
     with path.open("w", newline="", encoding="utf8") as f:
         writer = csv.writer(f, delimiter="\t")
@@ -116,13 +116,13 @@ def write_words(path):
             if reading:
                 if group != paragraph:
                     reading.append("\n\n")
-                elif number != line and reading[-1].endswith(("-", "\u00ad")):
+                elif number != previous_line and reading[-1].endswith(("-", "\u00ad")):
                     # Only a discretionary hyphen can safely disappear.
                     reading[-1] = reading[-1].removesuffix("\u00ad")
                 else:
                     reading.append(" ")
             reading.append(word)
-            paragraph, line = group, number
+            paragraph, previous_line = group, number
     return "".join(reading)
 
 

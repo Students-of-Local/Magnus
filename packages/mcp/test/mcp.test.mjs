@@ -1786,6 +1786,13 @@ if (action === "capture") {
   chmodSync(dir, 0o755);
   assert.equal(sdk.exportEnabled, false);
   chmodSync(dir, 0o700);
+  const link = path.join(dir, "current");
+  mkdirSync(path.join(dir, "releases", "v1"), { recursive: true, mode: 0o700 });
+  symlinkSync(path.join(dir, "releases", "v1"), link);
+  for (const root of [dir, path.join(dir, "releases")]) mkdirSync(path.join(root, "out"), { mode: 0o700 });
+  for (const suffix of ["", "/", "/.", "/../out"]) {
+    assert.equal(make({ LSS_EXPORT_DIR:link + suffix }).exportEnabled, false, suffix);
+  }
   symlinkSync(input, path.join(dir,"link"));
   assert.equal(make({ LSS_EXPORT_LIBRARY: JSON.stringify({ doc: { kind:"scan", path:path.join(dir,"link") } }) }).exportEnabled, false);
   for (const bad of [{ resource:"constructor" }, { resource:"../file" }, { path:input }, { pages:7 },
@@ -1825,4 +1832,44 @@ if (action === "capture") {
   for (let n = 5; n < 32; n++) mkdirSync(path.join(dir, "export-" + n));
   await assert.rejects(sdk.localExport(image), /Local export failed/);
   assert.equal(folders().length, 32);
+});
+
+// Optional local fixtures: one scan plus indexed audio and video with at least one second each.
+test("real MCP scan and media exports match their receipts", { skip: !process.env.LSS_TEST_EXPORT_LIBRARY }, async t => {
+  const { execFileSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+  const dir = mkdtempSync(path.join(tmpdir(), "media-export-"));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const library = JSON.parse(process.env.LSS_TEST_EXPORT_LIBRARY);
+  const client = new Client({ name:"media-export", version:"1" });
+  await client.connect(new StdioClientTransport({ command:process.execPath, args:[cliEntry, "--compact"],
+    env:{ PATH:process.env.PATH, LSS_BIN:resolveLssBinary(), LSS_EXPORT_DIR:dir,
+      LSS_EXPORT_LIBRARY:JSON.stringify(library), LSS_MEDIA_PYTHON:process.env.LSS_MEDIA_PYTHON ?? "python3",
+      LSS_LOCAL_PYTHON:process.env.LSS_LOCAL_PYTHON ?? "python3" } }));
+  try {
+    for (const [resource, codec] of [["scan",null],["sound","pcm_s16le"],["video","h264"]]) {
+      const args = codec ? { format:"clip", start_ms:0, end_ms:1000 } : { format:"ocr" };
+      const reply = await client.callTool({ name:"local_export", arguments:{ resource, ...args } }, undefined, { timeout:95000 });
+      assert(!reply.isError);
+      const text = reply.content[0].text;
+      const receipt = JSON.parse(text.slice(text.indexOf("\n")+1, text.lastIndexOf("\n")));
+      assert.equal(receipt.source_sha256, sha(library[resource].path));
+      for (const file of receipt.files) {
+        const output = path.join(dir,file.filename);
+        assert.equal(sha(output),file.sha256);
+        assert.equal(readFileSync(output).length,file.bytes);
+      }
+      const file = path.join(dir,receipt.filename);
+      if (codec) {
+        assert.deepEqual([receipt.start_ms,receipt.end_ms,receipt.sound],[0,1000,resource==="sound"]);
+        const probe = JSON.parse(execFileSync("ffprobe", ["-v","error","-show_entries","stream=codec_name,duration","-of","json",file]));
+        assert.deepEqual(probe.streams.map(s=>s.codec_name),[codec]);
+        assert(Math.abs(Number(probe.streams[0].duration)-1)<0.1);
+      } else {
+        assert.equal(receipt.pages,1);
+        assert(execFileSync("pdftotext",[file,"-"],{encoding:"utf8"}).trim());
+      }
+    }
+  } finally { await client.close(); }
 });

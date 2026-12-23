@@ -19,3 +19,5 @@ Tables yield `cells.csv` and `cells.json` with one record per detected ruled cel
 Limits are 128 MiB input, 24 pages, 24 million pixels per page before cropping, 144 million per export, 150 cells and 512 MiB of artifacts. PDFs render at 3000 pixels on the long edge. Tools have 60 seconds each within a 300-second budget. Stdout contains a JSON summary of at most 512 bytes or a short JSON error with a nonzero exit. The file count excludes the manifest.
 
 Run `python3 -I scripts/test_capture.py` with the dependencies above, Pillow 10.1 or newer, English language data and `pdftotext`.
+
+For a real MCP integration check, set `LSS_TEST_EXPORT_LIBRARY` to a test library using IDs `scan` (a legible scan), `sound` and `video` (each indexed and at least a second long). With the CLI built and `ffprobe` and `pdftotext` available, run `npm test` from `packages/mcp`. The test hashes every returned file, reads the PDF text and checks stream types and durations.
