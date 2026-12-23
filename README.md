@@ -592,7 +592,7 @@ with subprocess.Popen(
         print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
 ```
 
-Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. Only the string `query` is required. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv` or `gedcom`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
+Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom` or `pages`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
 
 Choose `"phrase": true` for consecutive words in order or `"near": 3` for SQLite FTS5 proximity within a single indexed field. For two terms this allows up to three intervening words in either order. With three or more terms the distance counts words between the first and last matches, including intervening search terms. Use 2 to 24 terms and a distance from 0 to 50. A CSV row is indexed as one body, so matches can span cells. The same options are available as `--phrase` and `--near 3` on `search` and `search-many`. Without either option all terms must occur in the record.
 
@@ -641,7 +641,7 @@ scripts/lss-evidence --db records.db search --local --batch census "Oak Street" 
 scripts/lss-evidence --db records.db show family '@I1@' --follow
 ```
 
-A hit includes its batch and a line number, physical CSV line range or GEDCOM ID. Use `--source notes`, `csv` or `gedcom` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
+A hit includes its batch and a line number, physical CSV line range, GEDCOM ID or page number. Use `--source notes`, `csv`, `gedcom` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
 
 To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). It leaves the names of spouses and children for you to look up separately.
 
@@ -651,6 +651,26 @@ Links follow file order at each depth, with direct links first. The first pointe
 - GEDCOM text must start with `0 HEAD` and end with `0 TRLR`. The importer indexes tagged INDI, FAM, SOUR, NOTE and SNOTE records. Other record types are skipped. Use unique top-level IDs with 1 to 64 ASCII letters, digits, dots, underscores or hyphens between the `@` signs. It does not validate the full standard, open attachments or infer kinship.
 - Limits per import are 8 MiB of UTF-8 and 20,000 indexed records. Cleaned JSON body strings including the final newline can take 12 KiB each and 16 MiB combined. Excerpts normalize whitespace and strip common links and credential fields. Retain the originals.
 - Storage is **unencrypted**. Use an owner-only directory and protect backups. Replacement does not securely erase old bytes. Local and public indexes reject each other's commands. The script makes no network calls. An agent or shell may retain queries and results. Keep sensitive material out of hosted sessions and public queries. Redaction can miss secrets.
+
+### Find and reopen a passage in a long report
+
+Use `pages` for UTF-8 text with a form feed between pages. A phrase can span lines on the same page. Use `notes` when each line is a separate record.
+
+Run this in a private directory with a local copy of `report.pdf` and Poppler's `pdftotext`. Keep the original and give each document its own batch name. The example saves the extracted text in a new file and waits for extraction to succeed before importing it.
+
+```sh
+(
+  set -eC
+  umask 077
+  pdftotext -enc UTF-8 report.pdf - > report-pages.txt
+  python3 -I scripts/lss-evidence --db records.db import report --format pages < report-pages.txt
+  python3 -I scripts/lss-evidence --db records.db search --local --source pages --batch report --phrase "lunar surface"
+)
+```
+
+Pass a hit's `page_ref` to `python3 -I scripts/lss-evidence --db records.db show-page "$page_ref"` to read the full cleaned page. An agent can also send `{"page_ref":"<reference from the hit>"}` on the same `search-stream` pipe. A valid reference to a changed or missing page returns `record: null`. Search again after a refresh. The reference checks the local row, batch, page number and cleaned text. It cannot authenticate a PDF. Verify quotes on the original physical page, especially with columns, OCR errors or hyphenated words. A privacy filter can also remove ordinary text such as a heading that starts with “Authorization:” in a hearing record.
+
+The import reports `pages` and `indexed`. Empty pages count toward the physical page number and the 20,000-page limit but have no searchable text. A final form feed closes the last page. Keep page breaks when extracting text. Use OCR first for image-only scans. The same 8 MiB input and 12 KiB encoded record limits apply. An oversized page rejects the whole import.
 
 ## Checks and CI
 
