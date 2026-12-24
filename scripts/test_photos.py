@@ -245,6 +245,7 @@ class Photos(unittest.TestCase):
                             for i in range(1, 10001)))
             db.executemany("INSERT INTO words(rowid,body,day) VALUES(?,?,?)",
                            ((i, "JPEG café" + (" sparse" if i % 100 == 0 else "")
+                             + (" recent" if i > 1300 or i % 20 == 0 else "")
                              + (" rare" if i < 9 else "") + (" old" if i < 9900 else ""),
                              "2024-09-04" if i % 3 else "2024-04-09") for i in range(1, 10001)))
         db.execute("BEGIN")
@@ -252,15 +253,30 @@ class Photos(unittest.TestCase):
 
     def test_common_queries_bound_index_work(self):
         db = self.index()
-        for text in ("JPEG", "2024-09-04"):
+        for text in ("JPEG", "2024-09-04", "recent", "cafe"):
             with self.subTest(text=text):
+                if text == "cafe":
+                    db.execute("UPDATE photos SET utc=(seq*827)%10000")
+                    newest = [i for i, in db.execute("SELECT seq FROM photos ORDER BY utc DESC,id LIMIT 40")]
+                    self.assertGreater(max(newest) - min(newest), 4096)
+                expected = db.execute("SELECT info FROM photos WHERE seq IN "
+                                      "(SELECT rowid FROM words WHERE words MATCH ?) "
+                                      "ORDER BY utc DESC,id LIMIT 10", (f'"{text}"',)).fetchall()
                 steps = []
                 db.set_progress_handler(lambda: steps.append(1), 100)
                 hits = query(db, text)
                 db.set_progress_handler(None, 0)
-                self.assertEqual(len(hits), 10)
+                self.assertEqual(hits, [json.loads(v) for v, in expected])
                 # The full posting list and sort take over 100,000 VM instructions.
                 self.assertLess(len(steps), 200)
+
+    def test_last_match_at_probe_boundary_is_newest(self):
+        db = self.index()
+        for count in (64, 65, 66):
+            with self.subTest(count=count):
+                db.execute("UPDATE words SET body=body || ? WHERE rowid < ? OR rowid=9999",
+                           (f" cutoff{count}", count))
+                self.assertEqual(query(db, f"cutoff{count}", 1), [{"id": "p9999"}])
 
     def test_latest_matches_are_exact_after_replacements(self):
         db = self.index()

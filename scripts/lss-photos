@@ -284,8 +284,6 @@ def newest_matches(db, pattern, limit):
         "SELECT rowid FROM words WHERE words MATCH ? ORDER BY rowid LIMIT 65", (pattern,))]
     if len(sample) < 65:
         return sample
-    if sample[-1] - sample[0] > 1024:
-        return None  # Widely spaced matches seldom fill a small recent window.
 
     recent = [i for i, in db.execute(
         "SELECT seq FROM photos ORDER BY utc DESC,id LIMIT ?", (4 * limit,))]
