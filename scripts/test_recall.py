@@ -1,4 +1,5 @@
 """Deterministic, offline retrieval checks."""
+import argparse
 import json
 from pathlib import Path
 import runpy
@@ -42,6 +43,32 @@ class Recall(unittest.TestCase):
         self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LSS_CONFIG"})
         self.assertIn("--no-cache", run.call_args.args[0])
 
+    def test_invalid_live_output_is_a_miss_and_stays_private(self):
+        for raw in (b'{"hits": [], "hits": ["private"]}', b'{"error":"private"}', b'private'):
+            run = subprocess.CompletedProcess([], 0, stdout=raw, stderr=b"private")
+            with patch("subprocess.run", return_value=run):
+                row = api["live"](CASE, "lss", "arxiv", "/scratch")
+            self.assertEqual(row["status"], "invalid")
+            self.assertNotIn("private", json.dumps(row))
+
+    def test_reject_bad_baseline_before_live_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            args = argparse.Namespace(cases=p / "cases", sources="arxiv", baseline=p / "baseline",
+                                      binary=p / "lss", replay=None, max_p95_ms=None)
+            args.cases.write_text(json.dumps([CASE]))
+            old = api["score"](CASE, dict(EMPTY, hits=[HIT]))
+            base = dict(cases=[CASE], sources="arxiv", results=[old])
+            for bad in (dict(base, sources="web,arxiv"), dict(base, results=[]),
+                        dict(base, results=[dict(old, rank=None)]),
+                        dict(base, results=[dict(old, status="empty")]),
+                        dict(base, results=[dict(old, failed_sources=False)])):
+                args.baseline.write_text(json.dumps(bad))
+                with patch("subprocess.run", side_effect=OSError) as run:
+                    with self.assertRaises(ValueError):
+                        api["evaluate"](args)
+                    run.assert_not_called()
+
     def test_replay_and_gate(self):
         with tempfile.TemporaryDirectory() as home:
             root = Path(home)
@@ -57,6 +84,9 @@ class Recall(unittest.TestCase):
             match = dict(EMPTY, hits=[dict(HIT, url=URL + "9"), HIT])
             records = [match, dict(EMPTY, query="alias", elapsed_ms=21)]
             data = dict(sources="arxiv", results=records)
+            for bad in ('"sources":"web,arxiv"', '"junk":NaN'):
+                (root / "data").write_text("{" + bad + "," + json.dumps(data)[1:])
+                run(2)
             write("data", data)
             base = run(0)
             self.assertEqual((base["mrr_at_5"], base["recall_at_5"], base["passage_at_5"]), (.25, .5, .5))

@@ -12,16 +12,17 @@ python3 -I scripts/eval-recall.py --live --baseline before.json --max-p95-ms 500
 ```
 
 The default uses `target/debug/lss search --sources web,arxiv --include-domains arxiv.org --limit 5`.
+The evaluator checks the baseline cases, source setting and per-query scores before sending a live query.
 Select a build with `--binary PATH` or a different route with `--sources builtin:frontier` or `--sources arxiv`.
 Record the build revision alongside each report. For a holdout, select papers independently
-before tuning. Pass `--cases cases.json` with a nonempty array of unique queries, modern arXiv IDs
+before tuning. Pass `--cases cases.json` with a nonempty array of unique, printable queries, modern arXiv IDs
 and required phrases. For example, use `[["original GAN paper","1406.2661",["discriminative model","data distribution"]]]`.
 
 For offline replay, wrap saved public CLI JSON responses in case order with the original
 source setting. Use whole milliseconds of wall time for `elapsed_ms`, excluding rests.
 Keep each response's query, hits (url, snippet and optional meta.highlights) and diagnostics
 (boolean ok per source). Replace failed responses with only query, elapsed_ms and failure
-(`timeout`, `process` or `invalid`). Treat recordings as untrusted external data. A minimal `run.json` follows.
+(`timeout`, `process` or `invalid`). Treat recordings as untrusted external data. Duplicate JSON keys are rejected. A minimal `run.json` follows.
 
 ```json
 {"sources":"arxiv","results":[{"query":"original GAN paper","elapsed_ms":85,"hits":[],"diagnostics":[{"ok":true}]}]}

@@ -26,12 +26,24 @@ SOURCES = ("web,arxiv", "builtin:frontier", "arxiv")
 ID = r"[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
 PAPER = re.compile(rf"(?ai:https?://arxiv\.org)/(abs|pdf|html)/({ID})(?:v[1-9][0-9]*)?(\.pdf)?/?(?:[?#]\S*)?")
 FAILURES = ("timeout", "process", "invalid")
-BAD_DATA = (TypeError, ValueError, KeyError, AttributeError)
+BAD_DATA = (TypeError, ValueError, KeyError, AttributeError, RecursionError)
 
 
 def require(condition):
     if not condition:
         raise ValueError
+
+
+def decode(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs))
+        return obj
+
+    def invalid_number(_):
+        raise ValueError
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_number)
 
 
 def words(text):
@@ -44,7 +56,7 @@ def validate(cases):
     for case in cases:
         require(isinstance(case, list))
         query, paper, terms = case
-        require(query.strip() and "\0" not in query and query not in seen and re.fullmatch(ID, paper))
+        require(query.strip() and query.isprintable() and "\0" not in query and query not in seen and re.fullmatch(ID, paper))
         require(isinstance(terms, list) and terms and all(words(t) for t in terms))
         seen.add(query)
 
@@ -88,7 +100,7 @@ def live(case, binary, sources, home):
     start = time.monotonic()
     try:
         run = subprocess.run(cmd, env=env, cwd=home, capture_output=True, timeout=15, check=True)
-        data = json.loads(run.stdout)
+        data = decode(run.stdout)
         require("failure" not in data)
         data["elapsed_ms"] = round((time.monotonic() - start) * 1000)
         return score(case, data)
@@ -101,17 +113,40 @@ def live(case, binary, sources, home):
     return score(case, dict(query=case[0], elapsed_ms=round((time.monotonic() - start) * 1000), failure=failure))
 
 
+def baseline(path, cases, sources):
+    # Validate the entire comparison before a live query can leave this machine.
+    base = decode(path.read_bytes())
+    require(base["cases"] == cases and base["sources"] == sources)
+    rows = base["results"]
+    require(isinstance(rows, list))
+    for case, row in zip(cases, rows, strict=True):
+        require(row["query"] == case[0] and type(row["ms"]) is int and 0 <= row["ms"] < 2**64)
+        require(type(row["failed_sources"]) is int and row["failed_sources"] >= 0)
+        rank, passage = row["rank"], row["passage_rank"]
+        for value in (rank, passage):
+            require(value is None or type(value) is int and 1 <= value <= 5)
+        require((rank or 6) <= (passage or 6))
+        if rank:
+            require(row["status"] == ("complete" if passage else "incomplete"))
+        else:
+            require(row["status"] in ("wrong", "empty", *FAILURES))
+    return rows
+
+
 def evaluate(args):
-    cases = json.loads(args.cases.read_bytes()) if args.cases else CASES
+    cases = decode(args.cases.read_bytes()) if args.cases else CASES
     validate(cases)
     require(args.max_p95_ms is None or args.max_p95_ms >= 0)
     if args.replay:
-        data = json.loads(args.replay.read_bytes())
+        data = decode(args.replay.read_bytes())
         sources, records = data["sources"], data["results"]
         require(sources in SOURCES and args.sources in (None, sources) and isinstance(records, list))
-        rows = [score(c, r) for c, r in zip(cases, records, strict=True)]
     else:
         sources = args.sources or SOURCES[0]
+    previous = baseline(args.baseline, cases, sources) if args.baseline else None
+    if args.replay:
+        rows = [score(c, r) for c, r in zip(cases, records, strict=True)]
+    else:
         rows = []
         with tempfile.TemporaryDirectory() as home:
             for case in cases:
@@ -123,15 +158,8 @@ def evaluate(args):
     ranks = [r["rank"] for r in rows]
     p95 = times[math.ceil(n * .95) - 1]
     failures = [r["query"] for r in rows if r["status"] in FAILURES]
-    if args.baseline:
-        base = json.loads(args.baseline.read_bytes())
-        require(base["cases"] == cases and base["sources"] == sources)
-        for row, old in zip(rows, base["results"], strict=True):
-            require(old["query"] == row["query"])
-            require(type(old["failed_sources"]) is int and old["failed_sources"] >= 0)
-            for rank in (old["rank"], old["passage_rank"]):
-                require(rank is None or type(rank) is int and 1 <= rank <= 5)
-            require((old["rank"] or 6) <= (old["passage_rank"] or 6))
+    if previous is not None:
+        for row, old in zip(rows, previous, strict=True):
             if (any((row[k] or 6) > (old[k] or 6) for k in ("rank", "passage_rank"))
                     or row["failed_sources"] > old["failed_sources"]):
                 failures.append(row["query"])
