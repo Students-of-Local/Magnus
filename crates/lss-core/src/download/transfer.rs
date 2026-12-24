@@ -1,4 +1,4 @@
-//! HTTP file transfers. The only commit point is the final no-clobber rename.
+//! HTTP file transfers. The only commit point is the final no-clobber publication.
 use super::{Config, LssError, Path, PathBuf, Result, ScanReport, ThreatSeverity, save, scanner};
 use crate::security::{is_private_or_reserved_ip, validate_url_syntax};
 use reqwest::{Client, header};
@@ -125,7 +125,7 @@ fn enforce(scan: &ScanReport, length: u64) -> Result<()> {
 
 fn write_error() -> LssError {
     LssError::Config(
-        "Use a writable directory and a new filename. Existing files are never replaced.".into(),
+        "Use a writable directory without links or .. and a new filename. Existing files are never replaced.".into(),
     )
 }
 
@@ -137,20 +137,125 @@ fn directory(dir: &Path) -> Result<()> {
     }
 }
 
-async fn stage(dir: &Path, data: Vec<u8>) -> Result<tempfile::TempPath> {
-    tokio::task::spawn_blocking({
-        let dir = dir.to_owned();
-        move || {
-            use std::io::Write;
-            std::fs::create_dir_all(&dir).map_err(|_| write_error())?;
-            directory(&dir)?;
-            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| write_error())?;
-            file.write_all(&data).map_err(|_| write_error())?;
-            Ok(file.into_temp_path())
+#[cfg(unix)]
+mod output {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
+    use rustix::io::Errno;
+    use std::{
+        fs::File,
+        io::{self, Write},
+        os::unix::fs::MetadataExt,
+        path::Path,
+    };
+
+    // Never resolve a multi-component name in a write operation.
+    fn parent(dir: &Path, create: bool) -> io::Result<File> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let start = if dir.is_absolute() { "/" } else { "." };
+        let mut fd = openat(CWD, start, flags, Mode::empty())?;
+        for part in dir.iter().skip(usize::from(dir.is_absolute())) {
+            fd = match openat(&fd, part, flags, Mode::empty()) {
+                Err(Errno::NOENT) if create => {
+                    match mkdirat(&fd, part, Mode::RWXU) {
+                        Ok(()) | Err(Errno::EXIST) => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                    openat(&fd, part, flags, Mode::empty())?
+                }
+                result => result?,
+            };
         }
-    })
-    .await
-    .map_err(|_| write_error())?
+        Ok(fd.into())
+    }
+
+    pub(super) struct Staged(File, String);
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            let _ = unlinkat(&self.0, self.1.as_str(), AtFlags::empty());
+        }
+    }
+
+    pub(super) fn stage(dir: &Path, data: &[u8]) -> io::Result<Staged> {
+        let fd = parent(dir, true)?;
+        let mut random = [0; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("randomness unavailable"))?;
+        let temp = format!(".part-{:032x}", u128::from_ne_bytes(random));
+        let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC;
+        let mut file = File::from(openat(&fd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
+        let staged = Staged(fd, temp);
+        file.write_all(data)?;
+        Ok(staged)
+    }
+
+    impl Staged {
+        pub(super) fn publish(self, dir: &Path, name: &str) -> io::Result<()> {
+            let a = parent(dir, false)?.metadata()?;
+            let b = self.0.metadata()?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            linkat(&self.0, self.1.as_str(), &self.0, name, AtFlags::empty())?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod output {
+    use std::{
+        fs::{self, File},
+        io::{self, Write},
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        path::Path,
+    };
+    pub(super) struct Staged(tempfile::TempPath, Vec<File>);
+
+    pub(super) fn stage(dir: &Path, data: &[u8]) -> io::Result<Staged> {
+        let mut locks = Vec::new();
+        let ancestors = dir
+            .ancestors()
+            .filter(|p| p.file_name().is_some())
+            .collect::<Vec<_>>();
+        for path in ancestors.into_iter().rev() {
+            match fs::create_dir(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+            // Open the reparse point itself. Deny delete sharing until cleanup.
+            let lock = File::options()
+                .access_mode(0x80)
+                .share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(path)?;
+            let meta = lock.metadata()?;
+            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            locks.push(lock);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(data)?;
+        Ok(Staged(file.into_temp_path(), locks))
+    }
+
+    impl Staged {
+        pub(super) fn publish(self, dir: &Path, name: &str) -> io::Result<()> {
+            let Self(temp, _locks) = self;
+            temp.persist_noclobber(dir.join(name)).map_err(|e| e.error)
+        }
+    }
+}
+
+async fn stage(dir: &Path, data: Vec<u8>) -> Result<output::Staged> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || output::stage(&dir, &data))
+        .await
+        .map_err(|_| write_error())?
+        .map_err(|_| write_error())
 }
 
 pub(super) async fn stream_http_to_disk(
@@ -175,7 +280,21 @@ pub(super) async fn stream_http_to_disk(
         });
     }
     let dir = dir.components().collect::<PathBuf>();
-    directory(&dir)?;
+    // macOS has fixed system aliases for temporary folders.
+    #[cfg(target_os = "macos")]
+    let dir = if dir.starts_with("/var") || dir.starts_with("/tmp") {
+        Path::new("/private").join(dir.strip_prefix("/").unwrap())
+    } else {
+        dir
+    };
+    if dir.as_os_str().is_empty() || dir.iter().any(|part| part == "..") {
+        return Err(write_error());
+    }
+    let mut prefix = PathBuf::new();
+    for part in &dir {
+        prefix.push(part);
+        directory(&prefix)?;
+    }
     let dest = dir.join(name);
     if dest.symlink_metadata().is_ok() {
         return Err(write_error());
@@ -210,7 +329,7 @@ pub(super) async fn stream_http_to_disk(
     .map_err(|_| fail())?;
     enforce(&report, size)?;
     // A cancelled blocking task may finish writing its private temporary file.
-    // It cannot publish it. Dropping the returned TempPath discards only that file.
+    // It cannot publish it. Dropping the staged result discards only that file.
     let staged = stage(&dir, bytes).await?;
     #[cfg(test)]
     if let Ok(sender) = BEFORE_PUBLISH.try_with(Clone::clone) {
@@ -218,8 +337,7 @@ pub(super) async fn stream_http_to_disk(
         sender.send(release).unwrap();
         wait.await.unwrap();
     }
-    directory(&dir)?;
-    staged.persist_noclobber(&dest).map_err(|_| write_error())?;
+    staged.publish(&dir, name).map_err(|_| write_error())?;
     Ok((dest, size, report, source))
 }
 
@@ -280,7 +398,7 @@ mod tests {
         let target = tmp.path().join("target");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, tmp.path().join("link")).unwrap();
-        for path in ["link", "link/", "link/."] {
+        for path in ["link", "link/", "link/.", "link/missing"] {
             let raw = reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await;
             let dir = tmp.path().join(path);
             assert!(
@@ -290,6 +408,38 @@ mod tests {
             );
             assert_eq!(target.read_dir().unwrap().count(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_ancestor_cannot_redirect_creation_or_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("exists")).unwrap();
+        std::os::unix::fs::symlink(other.path(), root.join("link")).unwrap();
+        for child in ["missing", "exists"] {
+            let dir = root.join("link").join(child);
+            assert!(output::stage(&dir, b"abc").is_err());
+            assert!(!other.path().join("missing").exists());
+            assert_eq!(other.path().join("exists").read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swapped_ancestor_cannot_redirect_commit_or_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("a/b");
+        let moved = root.join("original");
+        let staged = stage(&dir, b"abc".to_vec()).await.unwrap();
+        std::fs::rename(root.join("a"), &moved).unwrap();
+        std::fs::create_dir_all(root.join("other/b")).unwrap();
+        std::os::unix::fs::symlink("other", root.join("a")).unwrap();
+        assert!(staged.publish(&dir, "item").is_err());
+        assert_eq!(moved.join("b").read_dir().unwrap().count(), 0);
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
     }
 
     #[tokio::test]
