@@ -1,7 +1,7 @@
 use super::{DateTime, SearchHit, Utc, Value, hit};
 use crate::security::is_private_or_reserved_ip;
 use chrono::{Duration, NaiveDateTime};
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 fn point(q: &str) -> Option<(f64, f64)> {
     let number = |s: &str, max: f64| {
@@ -47,6 +47,19 @@ fn stamp(v: &Value) -> Option<DateTime<Utc>> {
     Some(DateTime::parse_from_rfc3339(v.as_str()?).ok()?.to_utc())
 }
 
+fn alert_url(id: &str) -> Option<String> {
+    let oid = id.strip_prefix("urn:oid:")?;
+    if id.len() > 512
+        || oid.is_empty()
+        || !oid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return None;
+    }
+    Some(format!("https://api.weather.gov/alerts/{id}"))
+}
+
 pub(super) fn parse(
     source: &str,
     q: &str,
@@ -68,6 +81,8 @@ pub(super) fn parse(
         let (lat, lon) = point(q)?;
         if !fresh(time, 60)
             || d["utc_offset_seconds"] != 0
+            || u["interval"] != "seconds"
+            || c["interval"].as_u64()? == 0
             || u["temperature_2m"] != "°C"
             || u["precipitation"] != "mm"
             || u["wind_speed_10m"] != "km/h"
@@ -95,6 +110,7 @@ pub(super) fn parse(
         return None;
     }
     let mut hits = vec![];
+    let mut cancelled = HashSet::new();
     for row in d["features"].as_array()? {
         let p = &row["properties"];
         let status = p["status"].as_str()?;
@@ -106,6 +122,24 @@ pub(super) fn parse(
         }
         let effective = stamp(&p["effective"])?;
         let expires = stamp(&p["expires"])?;
+        if expires <= effective {
+            return None;
+        }
+        if status == "Actual" && kind == "Cancel" {
+            let refs = p["references"].as_array()?;
+            if refs.is_empty() {
+                return None;
+            }
+            for prior in refs {
+                let url = alert_url(prior["identifier"].as_str()?)?;
+                if prior.get("@id").is_some_and(|link| link != &url) {
+                    return None;
+                }
+                if effective <= now {
+                    cancelled.insert(url);
+                }
+            }
+        }
         if status != "Actual"
             || !matches!(kind, "Alert" | "Update")
             || effective > now
@@ -114,15 +148,7 @@ pub(super) fn parse(
         {
             continue;
         }
-        let id = p["id"].as_str()?;
-        if !id.starts_with("urn:oid:")
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b":.-".contains(&b))
-        {
-            return None;
-        }
-        let url = format!("https://api.weather.gov/alerts/{id}");
+        let url = alert_url(p["id"].as_str()?)?;
         if row["id"] != url {
             return None;
         }
@@ -147,6 +173,8 @@ pub(super) fn parse(
             .insert("expires_at".into(), expires.to_rfc3339().into());
         hits.push(warning);
     }
+    // A cancellation can precede or follow its original bulletin.
+    hits.retain(|hit| !cancelled.contains(&hit.url));
     Some(hits)
 }
 
@@ -217,6 +245,43 @@ mod tests {
     }
 
     #[test]
+    fn cancellations_suppress_prior_warnings_in_either_order() {
+        let now = "2026-12-21T12:00:00Z".parse().unwrap();
+        let message = |id, kind| {
+            json!({"id":format!("https://api.weather.gov/alerts/urn:oid:{id}"),
+            "properties":{"id":format!("urn:oid:{id}"),"messageType":kind,"status":"Actual","event":"Wind","description":"Example",
+            "severity":"Severe","effective":"2026-12-21T11:00:00Z","expires":"2026-12-21T12:01:00Z"}})
+        };
+        let alerts = |rows: Value| {
+            parse(
+                "alerts",
+                "1,2",
+                &json!({"type":"FeatureCollection",
+            "updated":"2026-12-21T11:59:00Z","features":rows}),
+                now,
+            )
+        };
+        let mut cancel = message(2, "Cancel");
+        let old = message(1, "Alert");
+        let active = message(3, "Alert");
+        cancel["properties"]["references"] = json!([{"identifier":"urn:oid:1"}]);
+        for rows in [json!([cancel, old, active]), json!([old, active, cancel])] {
+            let hits = alerts(rows).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].url, active["id"]);
+        }
+        for bad in [
+            json!([]),
+            json!([{}]),
+            json!([{"identifier":"bad"}]),
+            Value::Null,
+        ] {
+            cancel["properties"]["references"] = bad;
+            assert!(alerts(json!([old, cancel])).is_none());
+        }
+    }
+
+    #[test]
     fn reject_bad_coordinates_and_old_or_future_data() {
         for q in [
             "91,0",
@@ -230,12 +295,20 @@ mod tests {
             assert!(request("weather", q).is_none() && request("alerts", q).is_none());
         }
         let now = "2026-12-21T12:00:00Z".parse().unwrap();
-        let mut w = json!({"latitude":1,"longitude":2,"utc_offset_seconds":0,"current_units":{"temperature_2m":"°C","wind_speed_10m":"km/h","precipitation":"mm"},"current":{"time":"2026-12-21T11:00","temperature_2m":3,"wind_speed_10m":4,"precipitation":5,"interval":900}});
+        let mut w = json!({"latitude":1,"longitude":2,"utc_offset_seconds":0,"current_units":{"interval":"seconds","temperature_2m":"°C","wind_speed_10m":"km/h","precipitation":"mm"},"current":{"time":"2026-12-21T11:00","temperature_2m":3,"wind_speed_10m":4,"precipitation":5,"interval":900}});
         assert!(
             parse("weather", "1,2", &w, now).unwrap()[0]
                 .snippet
                 .contains("3 °C")
         );
+        for unit in [json!("minutes"), Value::Null] {
+            let mut bad = w.clone();
+            bad["current_units"]["interval"] = unit;
+            assert!(parse("weather", "1,2", &bad, now).is_none());
+        }
+        let mut zero = w.clone();
+        zero["current"]["interval"] = json!(0);
+        assert!(parse("weather", "1,2", &zero, now).is_none());
         for t in ["2026-12-21T10:59", "2026-12-21T12:06", "bad"] {
             w["current"]["time"] = json!(t);
             assert!(parse("weather", "1,2", &w, now).is_none());
@@ -248,8 +321,11 @@ mod tests {
             bad["features"][0]["properties"][field] = json!("unknown");
             assert!(alerts(&bad).is_none());
         }
-        a["features"][0]["properties"]["messageType"] = json!("Cancel");
-        assert!(alerts(&a).unwrap().is_empty());
+        let mut future = a.clone();
+        future["features"][0]["properties"]["effective"] = json!("2026-12-21T12:00:30Z");
+        assert!(alerts(&future).unwrap().is_empty());
+        future["features"][0]["properties"]["expires"] = json!("2026-12-21T11:00:00Z");
+        assert!(alerts(&future).is_none());
         a["features"][0]["properties"]["messageType"] = json!("Update");
         a["features"][0]["properties"]["expires"] = json!("2026-12-21T12:00:00Z");
         assert!(alerts(&a).unwrap().is_empty());

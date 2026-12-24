@@ -62,6 +62,13 @@ pub fn parse(source: &str, q: &str, body: &[u8], now: DateTime<Utc>) -> Option<R
 }
 
 fn json_hits(source: &str, q: &str, data: &Value, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
+    if !data["error"].is_null()
+        || !data["errors"].is_null()
+        || data.get("message").is_some()
+        || data["success"] == false
+    {
+        return None;
+    }
     if let Some(kind) = source.strip_prefix("hf_") {
         return hub::parse(source, kind, q, data);
     }
@@ -247,6 +254,8 @@ mod tests {
                 .is_empty()
         );
         assert!(parse("github", "x", br#"{"message":"rate limited"}"#, Utc::now()).is_none());
+        let blocked = br#"{"error":"blocked","hits":[],"nbHits":0}"#;
+        assert!(parse("forum", "x", blocked, Utc::now()).is_none());
         assert!(request("hf_other", "bert", 1).is_none());
     }
 }
