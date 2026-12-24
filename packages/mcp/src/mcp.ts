@@ -114,7 +114,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "answer",
-    "Search the web and fetch pages for a brief with numbered citations. Check quotations against their sources.",
+    "Search the web for numbered citations. Check origin and evidence_check. Snippets are unverified leads. Compare flagged passages in the originals and look for independent primary evidence. An empty comparison list does not establish agreement.",
     {
       query: z.string().min(1).describe("Question or research query"),
       sources: z.array(z.string()).optional().describe("Source preset or engines (default: ['gems'])"),
