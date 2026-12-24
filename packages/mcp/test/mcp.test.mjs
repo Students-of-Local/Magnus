@@ -172,7 +172,7 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
 
     const searchTool = listed.tools.find((t) => t.name === "search");
     const sourcesDesc = searchTool?.inputSchema?.properties?.sources?.description ?? "";
-    for (const token of ["builtin:frontier", "builtin:docs", "UN News", "builtin:recent", "builtin:hf:datasets", "builtin:wiki:en:ja", "hf_models", "assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
+    for (const token of ["builtin:us_help", "builtin:frontier", "builtin:docs", "UN News", "builtin:recent", "builtin:hf:datasets", "builtin:wiki:en:ja", "hf_models", "assets", "broll", "images", "sfx", "wikimedia", "openverse", "archive_video", "archive_audio"]) {
       assert.ok(sourcesDesc.includes(token), `expected search.sources description to advertise ${token}`);
     }
 
@@ -418,6 +418,18 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           source: "builtin:jobs", url, title: "City", snippet: "Inspect roads",
           meta: { amount: "$25 Hourly", qualifications: "College", preferred_skills: "Surveying" },
         })) }));
+        return;
+      }
+      if (body.query === "abogado gratis") {
+        assert.deepEqual(body.sources, ["builtin:us_help"]);
+        const row = { source: "builtin:us_help", title: "Ayuda", snippet: "Guía", meta: { deadline: "unknown", amount: "$90" } };
+        const urls = ["legal-aid?key", "legal-aid/", "es/../legal-aid", "legal--aid", "legal-aid#bad",
+          "legal%2Daid", "legal-aid/path", "es/asistencia-legal-gratis", "legal-aid"];
+        res.end(JSON.stringify({ diagnostics: [], hits: [
+          { ...row, url: "https://www.usa.gov.example/other" },
+          { ...row, source: "web", url: "https://www.usa.gov/legal-aid" },
+          ...urls.map(path => ({ ...row, url: "https://www.usa.gov/" + path })),
+        ] }));
         return;
       }
       if (body.query.startsWith("opportunity ")) {
@@ -719,6 +731,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(r.hits[0].preferred_skills, "Surveying");
       assert.equal(r.hits[0].amount, "$25 Hourly");
     }
+    const serviceGuides = await call("search", { query: "abogado gratis", kind: "us_help" });
+    assert.deepEqual(serviceGuides.hits.map(h => h.url), ["https://www.usa.gov/es/asistencia-legal-gratis", "https://www.usa.gov/legal-aid"]);
+    assert.equal(serviceGuides.hits[0].amount, undefined);
+    assert.equal(serviceGuides.hits[0].deadline, undefined);
     for (const kind of ["grants", "scholarships", "jobs", "courses"]) {
       const r = await call("search", { query: "opportunity " + kind, kind });
       assert.equal(r.hits.length, 1);

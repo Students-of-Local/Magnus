@@ -2,6 +2,9 @@
 use super::*;
 use scraper::{Element, ElementRef, Html, Selector};
 
+mod services;
+
+pub(in crate::search) const US_HELP: &str = "builtin:us_help";
 const GRANTS: &str = "builtin:grants";
 const SCHOLARSHIPS: &str = "builtin:scholarships";
 const JOBS: &str = "builtin:jobs";
@@ -9,7 +12,7 @@ const COURSES: &str = "builtin:courses";
 const MIT: &str = "https://ocw.mit.edu/courses/";
 
 pub(in crate::search) fn selected(source: &str) -> bool {
-    matches!(source, GRANTS | SCHOLARSHIPS | JOBS | COURSES)
+    matches!(source, GRANTS | SCHOLARSHIPS | JOBS | COURSES | US_HELP)
 }
 
 fn slug(s: &str) -> bool {
@@ -46,6 +49,7 @@ pub(super) fn request(source: &str, query: &str) -> Option<String> {
             "https://scholarshipamerica.org/students/browse-scholarships/?_scholarship_status=open",
             "_search_box",
         ),
+        US_HELP => return Some("https://www.usa.gov/sitemap.xml".into()),
         COURSES => return Some("https://ocw.mit.edu/sitemap.xml".into()),
         JOBS if query.contains('|') => {
             return Some(format!(
@@ -429,6 +433,7 @@ pub(super) fn parse(
 ) -> Option<Vec<SearchHit>> {
     let body = std::str::from_utf8(body).ok()?;
     let rows = match source {
+        US_HELP => return services::search(query, body),
         COURSES => return courses(query, body),
         GRANTS | SCHOLARSHIPS => awards(source, body)?,
         JOBS => jobs(query, body)?,
