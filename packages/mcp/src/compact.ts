@@ -41,6 +41,7 @@ function standardMatches(query: string, url: string) {
 }
 
 const opportunities = {
+  us_help: /^https:\/\/www\.usa\.gov\/(?:es\/)?(?=[a-z0-9-]{1,200}$)[a-z0-9]+(?:-[a-z0-9]+)*$/,
   grants: /^https:\/\/simpler\.grants\.gov\/opportunity\/[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}$/,
   scholarships: /^https:\/\/scholarshipamerica\.org\/scholarship\/[a-zA-Z0-9][a-zA-Z0-9-]{0,199}\/$/,
   jobs: /^https:\/\/cityjobs\.nyc\.gov\/job\/\d{1,10}$/,
@@ -52,6 +53,7 @@ function jobBoard(query: string, url: string) {
 }
 
 const sources = {
+  us_help: ["builtin:us_help"],
   grants: ["builtin:grants"], scholarships: ["builtin:scholarships"], jobs: ["builtin:jobs"], courses: ["builtin:courses"],
   standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
   music: ["builtin:music"], radio: ["builtin:radio"],
@@ -159,13 +161,13 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Public leads. Pick at most one of kind, editions, siteLanguage. Verify sources.",
+  server.tool("search", "Public leads. Choose kind, editions or siteLanguage. Verify sources.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata website by language, e.g. ja"),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site language (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA topic, RFC number. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics, e.g. en:ja") },
+        .describe("us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics (en:ja)") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
@@ -223,7 +225,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = opportunity ? {
+          const details = kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -278,7 +280,7 @@ export function compactTools(server: McpServer, client: LssClient) {
     { url: readUrl, cursor: z.string().max(60).optional(),
       links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
       find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
-      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
+      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language (en)") },
     async ({ url, cursor, links, find, manual: topic, captions: language }) => {
       if (topic) return cursor !== undefined || links || find || language ? failure("Use manual alone with the URL.") : manual(client, url, topic);
       if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");

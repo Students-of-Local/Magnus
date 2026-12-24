@@ -68,6 +68,19 @@ LSS checks up to 250 links and 100 media items, with labels from media and the f
 
 For shell agents, use `target/release/lss search --sources builtin:frontier --limit 5 --json -- "Rust programming language"`. Run `target/release/lss doctor` to check optional dependencies.
 
+## Find public services in English or Spanish
+
+Use everyday words to find a [USA.gov](https://www.usa.gov/) guide to a US public service. Try job training, unpaid wages, tenant rights, legal aid, student funding, unclaimed money or tax help.
+
+~~~sh
+lss search --sources builtin:us_help --json -- "my employer owes me wages"
+lss search --sources builtin:us_help --json -- "ayuda para pagar la renta"
+~~~
+
+In compact MCP, call `search` with `{"kind":"us_help","query":"abogado gratis"}`. In the full profile use `{"sources":["builtin:us_help"],"query":"free job training"}`.
+
+The CLI fetches one fixed public index without sending search terms to USA.gov. A model, shell history or remote daemon can still see your query. Leave highlights off. Matching uses page names and common phrases for selected services. If a question misses, try two specific words. Check the linked agency for current requirements. These are guides, not individual job listings, awards, eligibility decisions or personal advice.
+
 ## Find funding, jobs and free courses
 
 A compact agent can call `search` with `{"kind":"scholarships","query":"engineering"}`. Use one catalog per search. No account or key is required.

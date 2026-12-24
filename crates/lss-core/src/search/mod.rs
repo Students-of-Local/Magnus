@@ -373,6 +373,12 @@ pub async fn meta_search(
     } else {
         expand_sources(&opts.sources, cfg)
     };
+    if opts.with_highlights && discovery && sources[0] == discovery::opportunities::US_HELP {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "highlights".into(),
+            message: "USA.gov search only reads the index. Turn off highlights.".into(),
+        });
+    }
     let restricted_video =
         opts.private_mode || opts.use_proxy || opts.use_tor || cfg.network.private_mode;
     if restricted_video && sources.iter().any(|s| youtube::route(s, true)) {
