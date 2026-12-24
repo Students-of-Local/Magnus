@@ -16,32 +16,32 @@ pub struct DetectedBrowserTier {
 }
 
 /// Public rendering never discovers a personal browser session or the retired extension.
-fn automatic_lsc(
+fn automatic_lsu(
     cfg: &BrowserConfig,
     private: bool,
-    lookup: impl FnOnce(&str) -> Option<String>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
     if private || !cfg.auto_detect_local || cfg.chrome_bin.as_deref().is_some_and(|s| !s.is_empty())
     {
         return None;
     }
-    lookup("lsc")
+    lookup("lsu").or_else(|| lookup("lsc"))
 }
 
-fn is_lsc(bin: &str) -> bool {
+fn is_lsu(bin: &str) -> bool {
     let name = std::path::Path::new(bin)
         .file_stem()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    name.eq_ignore_ascii_case("lsc") || name.eq_ignore_ascii_case("local-studio-computer-cli")
+    name.eq_ignore_ascii_case("lsu")
+        || name.eq_ignore_ascii_case("local-studio-use")
+        || name.eq_ignore_ascii_case("lsc")
+        || name.eq_ignore_ascii_case("local-studio-computer-cli")
 }
 
 fn cli_kind(bin: &str) -> &'static str {
-    if is_lsc(bin) {
-        "local_studio_computer"
-    } else {
-        "local_studio_use"
-    }
+    let _ = bin;
+    "local_studio_use"
 }
 
 /// Report the first non-private renderer in the same order used by the crawler.
@@ -62,8 +62,8 @@ pub fn detect_available_browser(cfg: &BrowserConfig) -> Option<DetectedBrowserTi
     {
         return tier(cli_kind(bin), bin);
     }
-    if let Some(bin) = automatic_lsc(cfg, false, find_in_path) {
-        return tier("local_studio_computer", &bin);
+    if let Some(bin) = automatic_lsu(cfg, false, find_in_path) {
+        return tier("local_studio_use", &bin);
     }
     if let Some(chrome) = chromium(cfg) {
         return tier("headless_chromium", &chrome);
@@ -213,11 +213,11 @@ pub async fn fetch_via_browser_escalation_with_transport(
         return Ok(Some((text, cli_kind(bin).to_string())));
     }
 
-    if let Some(bin) = automatic_lsc(browser_cfg, !direct, find_in_path)
+    if let Some(bin) = automatic_lsu(browser_cfg, !direct, find_in_path)
         && let Ok(html) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
         && !html.trim().is_empty()
     {
-        return Ok(Some((html, "local_studio_computer".into())));
+        return Ok(Some((html, "local_studio_use".into())));
     }
 
     if let Some(chrome) = chromium(browser_cfg)
@@ -437,7 +437,7 @@ async fn fetch_via_local_studio_use(
         .unwrap_or(bin)
         .to_ascii_lowercase();
     let mut command = Command::new(bin);
-    if is_lsc(bin) {
+    if is_lsu(bin) {
         // The extractor expects the rendered DOM, including links, structure and metadata.
         // Keep the URL out of the script even when it contains quotes or newlines.
         let budget = timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
@@ -463,7 +463,7 @@ async fn fetch_via_local_studio_use(
         .spawn()
         .map_err(|e| LssError::ToolMissing {
             tool: bin.to_string(),
-            hint: format!("could not launch Local Studio Computer CLI ({e}); install Students-of-Local/local-studio-use"),
+            hint: format!("could not launch Local Studio Use CLI ({e}); install Students-of-Local/local-studio-use"),
         })?;
 
     let output = tokio::time::timeout(
@@ -472,18 +472,18 @@ async fn fetch_via_local_studio_use(
     )
     .await
     .map_err(|_| LssError::Upstream {
-        provider: "local-studio-computer".to_string(),
+        provider: "local-studio-use".to_string(),
         message: format!("timed out waiting for {base} read"),
     })?
     .map_err(|e| LssError::Upstream {
-        provider: "local-studio-computer".to_string(),
+        provider: "local-studio-use".to_string(),
         message: e.to_string(),
     })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(LssError::Upstream {
-            provider: "local-studio-computer".to_string(),
+            provider: "local-studio-use".to_string(),
             message: format!("{base} exited {}: {}", output.status, stderr.trim()),
         });
     }
@@ -515,7 +515,7 @@ mod tests {
             assert_eq!(
                 kind,
                 if mode == "auto" {
-                    "local_studio_computer"
+                    "local_studio_use"
                 } else {
                     "headless_chromium"
                 }
@@ -529,10 +529,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, script) in [
             (
-                "lsc",
+                "lsu",
                 r#"echo called > "$PATH/called"
 [ "$LSS_TEST_RENDER_CASE" != fallback ] || exit 1
-echo '<main>LSC</main>'"#,
+echo '<main>LSU</main>'"#,
             ),
             ("chromium", r#"printf '%0250d %s' 0 "$*""#),
         ] {
@@ -565,33 +565,40 @@ echo '<main>LSC</main>'"#,
     }
 
     #[test]
-    fn public_auto_rendering_uses_only_lsc_and_preserves_explicit_chrome() {
+    fn public_auto_rendering_prefers_lsu_falls_back_to_lsc_and_preserves_explicit_chrome() {
         let mut cfg = BrowserConfig::default();
         assert_eq!(
-            automatic_lsc(&cfg, false, |name| Some(name.into())).as_deref(),
+            automatic_lsu(&cfg, false, |name| Some(name.into())).as_deref(),
+            Some("lsu")
+        );
+        assert_eq!(
+            automatic_lsu(&cfg, false, |name| (name == "lsc").then(|| name.into())).as_deref(),
             Some("lsc")
         );
-        assert!(automatic_lsc(&cfg, true, |_| panic!("private lookup")).is_none());
+        assert!(automatic_lsu(&cfg, true, |_| panic!("private lookup")).is_none());
         cfg.chrome_bin = Some("pinned".into());
-        assert!(automatic_lsc(&cfg, false, |_| panic!("unexpected lookup")).is_none());
+        assert!(automatic_lsu(&cfg, false, |_| panic!("unexpected lookup")).is_none());
         assert_eq!(detect_available_browser(&cfg).unwrap().target, "pinned");
         cfg.auto_detect_local = false;
         cfg.chrome_bin = None;
-        assert!(automatic_lsc(&cfg, false, |_| panic!("disabled lookup")).is_none());
-        cfg.local_studio_browser_bin = Some("LSC.CMD".into());
+        assert!(automatic_lsu(&cfg, false, |_| panic!("disabled lookup")).is_none());
+        cfg.local_studio_browser_bin = Some("LSU.CMD".into());
         assert_eq!(
             detect_available_browser(&cfg).unwrap().kind,
-            "local_studio_computer"
+            "local_studio_use"
         );
-        assert!(!is_lsc("local-studio-computer"));
+        assert!(is_lsu("lsu"));
+        assert!(is_lsu("local-studio-use"));
+        assert!(is_lsu("LSC.CMD"));
+        assert!(!is_lsu("local-studio-computer"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn lsc_returns_rendered_markup_and_keeps_the_url_out_of_code() {
+    async fn lsu_returns_rendered_markup_and_keeps_the_url_out_of_code() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
-        let bin = d.path().join("lsc");
+        let bin = d.path().join("lsu");
         std::fs::write(
             &bin,
             r#"#!/bin/sh

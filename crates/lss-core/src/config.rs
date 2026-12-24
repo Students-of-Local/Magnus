@@ -127,8 +127,8 @@ pub struct BrowserConfig {
     pub browserless_url: Option<String>,
     #[serde(default)]
     pub browserless_token: Option<String>,
-    /// Optional lsc CLI path for rendered pages
-    #[serde(default)]
+    /// Optional Local Studio Use (`lsu`) CLI path for rendered pages
+    #[serde(default, alias = "local_studio_use_bin")]
     pub local_studio_browser_bin: Option<String>,
     /// Optional headless Chromium-based browser path (auto-detected if unset & auto_detect_local=true)
     #[serde(default)]
@@ -136,7 +136,7 @@ pub struct BrowserConfig {
     /// Optional generic HTTP HTML renderer URL (e.g. Lightpanda / Splash accepting `?url=...`)
     #[serde(default)]
     pub renderer_url: Option<String>,
-    /// Automatically detect lsc, then headless Chromium for JS rendering
+    /// Automatically detect Local Studio Use (`lsu`), then headless Chromium for JS rendering
     #[serde(default = "default_true")]
     pub auto_detect_local: bool,
 }
@@ -592,7 +592,9 @@ impl Config {
         {
             self.browser.chrome_bin = Some(v);
         }
-        if let Ok(v) = std::env::var("LSS_LOCAL_STUDIO_BROWSER_BIN")
+        if let Ok(v) = std::env::var("LSS_LSU_BIN")
+            .or_else(|_| std::env::var("LSS_LOCAL_STUDIO_USE_BIN"))
+            .or_else(|_| std::env::var("LSS_LOCAL_STUDIO_BROWSER_BIN"))
             && !v.is_empty()
         {
             self.browser.local_studio_browser_bin = Some(v);
@@ -779,7 +781,7 @@ model = "LiquidAI/d1-Omni-2B-GGUF:Q8_0"
 # browserless_url = "http://127.0.0.1:3000"
 # browserless_token = ""
 # Optional Local Studio Use CLI binary
-# local_studio_browser_bin = "lsc"
+# local_studio_use_bin = "lsu"
 
 [proxy]
 enable_free_proxies = false
