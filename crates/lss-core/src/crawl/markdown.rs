@@ -262,7 +262,7 @@ impl PageUrls {
 
     fn resolve(&self, raw: &str) -> Option<Url> {
         let raw = raw.trim();
-        if raw.is_empty() || raw.starts_with('#') {
+        if raw.is_empty() {
             return None;
         }
         let url = Url::options()
@@ -300,13 +300,14 @@ fn sources(el: ElementRef<'_>) -> impl Iterator<Item = &str> {
     }
     .into_iter()
     .flatten()
+    .filter(|raw| !raw.trim_start().starts_with('#'))
 }
 
 fn extract_links(doc: &Html, urls: &PageUrls) -> Vec<String> {
     let sel = Selector::parse("a[href]").unwrap();
     let mut seen = HashSet::new();
     doc.select(&sel)
-        .filter(|el| exposed(*el))
+        .filter(|el| !el.attr("href").unwrap().trim_start().starts_with('#') && exposed(*el))
         .filter_map(|el| urls.link(el))
         .filter(|url| seen.insert(url.clone()))
         .take(250)
@@ -1425,7 +1426,7 @@ mod tests {
         <pre>let ad = 1;<span class="adsbygoogle">Buy</span></pre>
         <div aria-label="Advertisement"><a href="bad">Buy</a></div>
         <div class="ad-container"><div class="ad"><img src="buy.jpg"></div></div>
-        <a href="reference">Advertisement policy</a></main>"#,
+        <a href="reference">Advertisement policy</a><a href='#notes'>Notes</a></main>"#,
             "Buy ".repeat(300)
         );
         let page = extract_html(&html, "https://example.org/", 10000);
@@ -1444,6 +1445,10 @@ mod tests {
                 page.markdown
             );
         }
+        assert!(
+            page.markdown
+                .contains("[Notes](https://example.org/#notes)")
+        );
         assert_eq!(page.links, ["https://example.org/reference"]);
         assert_eq!(page.media.len(), 1);
         assert_eq!(page.media[0].alt.as_deref(), Some("Cover"));
