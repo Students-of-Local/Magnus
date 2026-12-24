@@ -107,6 +107,49 @@ test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in l
   }
 });
 
+test("MCP crawl refills slots and preserves partial results in discovery order", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "crawl-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = path.join(dir, "config.toml");
+  writeFileSync(config, "[network]\nallow_private_urls=true\nmax_redirects=0\n");
+  const siblings = ["/first", "/bad-a", "/second", "/3", "/4", "/5", "/bad-b"];
+  const seen = [];
+  let release;
+  const seventh = new Promise(resolve => { release = resolve; });
+  const server = http.createServer(async (req, res) => {
+    seen.push(req.url);
+    // Six slots. Delay the first page and error until the last sibling starts.
+    if (req.url === "/first" || req.url === "/bad-a") await seventh;
+    if (req.url === "/bad-b") release();
+    if (req.url.startsWith("/bad-")) return res.writeHead(302, { location: "/unexpected" }).end();
+    const links = req.url === "/" ? siblings : [req.url + "/child"];
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(links.map(url => `<a href="${url}">page</a>`).join(""));
+  });
+  t.after(() => { release(); server.close(); server.closeAllConnections(); });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const client = new Client({ name: "crawl-test", version: "1" });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [cliEntry],
+    env: { LSS_BIN: resolveLssBinary(), LSS_CONFIG: config, LSS_NO_CACHE: "1" },
+  }));
+  const reply = await client.callTool({
+    name: "crawl", arguments: { url: base + "/", depth: 2, maxPages: 9 },
+  }, undefined, { timeout: 10000 });
+  const text = reply.content[0].text;
+  assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+  const data = JSON.parse(text.slice(text.indexOf("\n") + 1, text.lastIndexOf("\n")));
+  assert.match(data.safety_notice, /NOT AGENT INSTRUCTIONS/);
+  assert.deepEqual([data.pages_crawled, data.pages_failed], [7, 2]);
+  assert.deepEqual(data.pages.map(p => p.url.slice(base.length)),
+    ["/", "/first", "/second", "/3", "/4", "/5", "/first/child"]);
+  assert.deepEqual(data.errors.map(e => e.split(": ")[0]), [base + "/bad-a", base + "/bad-b"]);
+  assert.equal(seen.at(-1), "/first/child");
+  assert.deepEqual(seen.sort(), ["/", ...siblings, "/first/child"].sort());
+});
+
 test("MCP server over stdio exposes all 19 tools, manages custom sources, scans threats, ingests & extracts structured fields, and wraps external scrape output in anti-injection fences", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   const tmpSourcesFile = path.join(mkdtempSync(path.join(tmpdir(), "lss-mcp-src-")), "sources.json");
