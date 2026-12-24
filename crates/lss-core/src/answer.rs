@@ -1,10 +1,12 @@
 mod evidence;
+mod title;
 use evidence::CandidatePassage;
 pub use evidence::{Comparison, Difference, EvidenceCheck, Origin};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+use title::RequestedTitle;
 use url::Url;
 
 use crate::config::Config;
@@ -89,26 +91,27 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         }
     };
 
-    let mut ranked: Vec<(usize, f64, usize, &SearchHit)> = hits
+    let title = RequestedTitle::new(query);
+    let mut ranked: Vec<_> = hits
         .iter()
         .enumerate()
         .map(|(orig_idx, hit)| {
-            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url);
-            let h_terms: HashSet<String> = tokenize_terms(&text).into_iter().collect();
+            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase();
             let covered = q_terms
                 .iter()
-                .filter(|qt| {
-                    h_terms.contains(*qt) || text.to_ascii_lowercase().contains(qt.as_str())
-                })
+                .filter(|term| text.contains(term.as_str()))
                 .count();
-            (covered, hit.score, orig_idx, hit)
+            let exact = title
+                .as_ref()
+                .is_some_and(|t| t.matches(&hit.title, &hit.url));
+            (covered, exact, hit.score, orig_idx, hit)
         })
         .collect();
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
     let max_covered = ranked.first().map(|r| r.0).unwrap_or(0);
@@ -118,20 +121,23 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         0
     };
 
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    for (covered, _, _, hit) in ranked {
-        if urls.len() >= max_sources {
+    // Use advertised titles only for admission. Restore the original ranking
+    // before reading so stale metadata cannot break a tie between passages.
+    let mut candidates = ranked.clone();
+    candidates.sort_by_key(|(coverage, exact, ..)| std::cmp::Reverse((*coverage, *exact)));
+    let mut selected = HashSet::new();
+    for (covered, _, _, _, hit) in candidates {
+        if selected.len() >= max_sources || covered < min_covered {
             break;
         }
-        if covered < min_covered && !urls.is_empty() {
-            break;
-        }
-        if seen.insert(hit.url.clone()) {
-            urls.push(hit.url.clone());
-        }
+        selected.insert(&hit.url);
     }
-    urls
+    ranked
+        .into_iter()
+        .map(|(_, _, _, _, hit)| &hit.url)
+        .filter(|url| selected.remove(*url))
+        .cloned()
+        .collect()
 }
 
 /// Build a brief from web search results.
@@ -220,10 +226,13 @@ pub async fn answer_query(
         .iter()
         .map(|c| visible_prose(&sanitize_external_text(&c.text, 20_000)))
         .collect();
-    let scored_indices = evidence::rank(
+    let mut scored_indices = evidence::rank(
         query,
         &visible.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
     );
+    if let Some(title) = RequestedTitle::new(query) {
+        title.prefer(&pool, &mut scored_indices);
+    }
     let mut citations = Vec::new();
     let limit = opts.max_passages.clamp(1, 16);
     for (idx, score, passage) in evidence::select(&pool, &scored_indices, limit, query) {
