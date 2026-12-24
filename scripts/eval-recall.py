@@ -24,8 +24,9 @@ CASES = [
 ]
 SOURCES = ("web,arxiv", "builtin:frontier", "arxiv")
 ID = r"[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
-PAPER = re.compile(rf"(?ai:https?://arxiv\.org)/(abs|pdf|html)/({ID})(?:v[1-9][0-9]*)?(\.pdf)?/?(?:[?#]\S*)?")
+PAPER = re.compile(rf"(?ai:https?://arxiv\.org)/(abs|pdf|html)/({ID})(?:v[1-9][0-9]*)?(?:(\.pdf)|/)?(?:[?#]\S*)?")
 FAILURES = ("timeout", "process", "invalid")
+ERROR_STATES = (*FAILURES, "unavailable")
 BAD_DATA = (TypeError, ValueError, KeyError, AttributeError, RecursionError)
 
 
@@ -57,6 +58,7 @@ def validate(cases):
         require(isinstance(case, list))
         query, paper, terms = case
         require(query.strip() and query.isprintable() and "\0" not in query and query not in seen and re.fullmatch(ID, paper))
+        require(not any(t.lower().startswith(("site:", "-site:")) for t in query.split()))
         require(isinstance(terms, list) and terms and all(words(t) for t in terms))
         seen.add(query)
 
@@ -73,6 +75,8 @@ def score(case, record):
     require(isinstance(hits, list) and isinstance(diagnostics, list))
     require(all(type(d["ok"]) is bool for d in diagnostics))
     row["failed_sources"] = sum(not d["ok"] for d in diagnostics)
+    if not hits and diagnostics and row["failed_sources"] == len(diagnostics):
+        return dict(row, status="unavailable")
     status = "wrong" if hits else "empty"
     for rank, hit in enumerate(hits, 1):
         match = PAPER.fullmatch(hit["url"])
@@ -129,7 +133,8 @@ def baseline(path, cases, sources):
         if rank:
             require(row["status"] == ("complete" if passage else "incomplete"))
         else:
-            require(row["status"] in ("wrong", "empty", *FAILURES))
+            require(row["status"] in ("wrong", "empty", *ERROR_STATES))
+            require(row["status"] != "unavailable" or row["failed_sources"] > 0)
     return rows
 
 
@@ -139,6 +144,7 @@ def evaluate(args):
     require(args.max_p95_ms is None or args.max_p95_ms >= 0)
     if args.replay:
         data = decode(args.replay.read_bytes())
+        require(set(data) == {"sources", "results"})
         sources, records = data["sources"], data["results"]
         require(sources in SOURCES and args.sources in (None, sources) and isinstance(records, list))
     else:
@@ -157,7 +163,7 @@ def evaluate(args):
     times = sorted(r["ms"] for r in rows)
     ranks = [r["rank"] for r in rows]
     p95 = times[math.ceil(n * .95) - 1]
-    failures = [r["query"] for r in rows if r["status"] in FAILURES]
+    failures = [r["query"] for r in rows if r["status"] in ERROR_STATES]
     if previous is not None:
         for row, old in zip(rows, previous, strict=True):
             if (any((row[k] or 6) > (old[k] or 6) for k in ("rank", "passage_rank"))

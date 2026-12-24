@@ -24,7 +24,7 @@ class Recall(unittest.TestCase):
             return api["score"](CASE, dict(EMPTY, hits=[dict(HIT, url=url)]))["status"]
         for path in ("abs/1706.03762", "pdf/1706.03762v7.pdf", "html/1706.03762v1#sec"):
             self.assertEqual(score("http://arxiv.org/" + path), "complete")
-        for url in (URL + "0", URL + ".pdf", URL + "/other", URL.replace(".org", ".org.evil"),
+        for url in (URL.replace("/abs/", "/pdf/") + ".pdf/", URL + "0", URL + ".pdf", URL + "/other", URL.replace(".org", ".org.evil"),
                     URL.replace("arxiv", "arxıv"), URL.replace("1706", "1707") + "?id=1706.03762", URL.replace("//", "//user@")):
             self.assertEqual(score(url), "wrong")
 
@@ -46,12 +46,32 @@ class Recall(unittest.TestCase):
                 self.assertEqual(err.exception.code, 2)
                 run.assert_not_called()
 
+    def test_domain_operators_block_the_entire_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases"
+            argv = [str(SCRIPT), "--live", "--cases", str(path)]
+            for query in ("SiTe:example.org topic", "topic site:example.org/p", "topic -SITE:arxiv.org"):
+                path.write_text(json.dumps([CASE, [query, *CASE[1:]]]))
+                with patch("sys.argv", argv), patch("sys.stderr", io.StringIO()), \
+                        patch("subprocess.run", side_effect=AssertionError("unexpected search")) as run:
+                    with self.assertRaises(SystemExit) as err:
+                        api["main"]()
+                    self.assertEqual(err.exception.code, 2)
+                    run.assert_not_called()
+            api["validate"]([["website: data", *CASE[1:]]])
+
     def test_timeout(self):
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired([], 15)) as run:
             result = api["live"](CASE, "lss", "arxiv", "/scratch")
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LSS_CONFIG"})
         self.assertIn("--no-cache", run.call_args.args[0])
+
+    def test_outage_and_empty_are_distinct(self):
+        for ok, status in [(True, "empty"), (False, "unavailable")]:
+            raw = json.dumps(dict(EMPTY, diagnostics=[dict(ok=ok)])).encode()
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=raw)):
+                self.assertEqual(api["live"](CASE, "lss", "arxiv", "/scratch")["status"], status)
 
     def test_invalid_live_output_is_a_miss_and_stays_private(self):
         for raw in (b'{"hits": [], "hits": ["private"]}', b'{"error":"private"}', b'private'):
@@ -101,6 +121,12 @@ class Recall(unittest.TestCase):
             base = run(0)
             self.assertEqual((base["mrr_at_5"], base["recall_at_5"], base["passage_at_5"]), (.25, .5, .5))
             self.assertEqual((base["median_ms"], base["p95_ms"], base["counts"]["empty"]), (16, 21, 1))
+            outage = dict(EMPTY, diagnostics=[dict(ok=False)])
+            write("data", dict(data, results=[outage, records[1]]))
+            failed = run(1)
+            self.assertEqual(failed["counts"], {"unavailable": 1, "empty": 1})
+            self.assertEqual(failed["results"][0]["failed_sources"], 1)
+            write("data", data)
             write("base", base)
             gate = ("--baseline", "base")
             self.assertEqual(run(0, *gate), base)
@@ -110,7 +136,7 @@ class Recall(unittest.TestCase):
                 write("cases", [changed, second])
                 run(2, *gate)
             write("cases", [CASE, second])
-            for altered in (dict(data, sources="web,arxiv"), dict(data, results=[match]),
+            for altered in (dict(data, sources="web,arxiv"), dict(data, extra=[]), dict(data, results=[match]),
                             dict(data, results=records[::-1]), dict(data, results=[match, match])):
                 write("data", altered)
                 run(2, *gate)

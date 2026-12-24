@@ -16,10 +16,11 @@ The evaluator checks the baseline cases, source setting and per-query scores bef
 Select a build with `--binary PATH` or a different route with `--sources builtin:frontier` or `--sources arxiv`.
 Record the build revision alongside each report. For a holdout, select papers independently
 before tuning. Pass `--cases cases.json` with a nonempty array of unique, printable queries, modern arXiv IDs
-and required phrases. For example, use `[["original GAN paper","1406.2661",["discriminative model","data distribution"]]]`.
+and required phrases. Omit `site:` and `-site:` filters. These change the domain list and invalidate the batch.
+For example, use `[["original GAN paper","1406.2661",["discriminative model","data distribution"]]]`.
 
 For offline replay, wrap saved public CLI JSON responses in case order with the original
-source setting. Use whole milliseconds of wall time for `elapsed_ms`, excluding rests.
+source setting. Use only `sources` and `results` at the top level. Use whole milliseconds of wall time for `elapsed_ms`, excluding rests.
 Keep each response's query, hits (url, snippet and optional meta.highlights) and diagnostics
 (boolean ok per source). Replace failed responses with only query, elapsed_ms and failure
 (`timeout`, `process` or `invalid`). Treat recordings as untrusted external data. Duplicate JSON keys are rejected. A minimal `run.json` follows.
@@ -38,7 +39,8 @@ or highlight on that work, ignoring case and punctuation. Live mode scores snipp
 extra page fetches. This lexical test can miss paraphrases or credit a denial.
 Median and nearest-rank p95 include failures. Live timings and upstream results vary.
 
-Exit 1 signals an execution failure, a p95 ceiling breach or a regression against a trusted
+If a query has no hits and every reported source failed, its status is `unavailable`.
+Exit 1 signals an outage, an execution failure, a p95 ceiling breach or a regression against a trusted
 report with identical cases and sources. Any worse work rank, worse passage rank or increase
 in failed sources for one query fails the comparison. Invalid inputs exit 2. Without a baseline,
 empty, wrong and incomplete results are measurements and can exit 0.
