@@ -1555,3 +1555,38 @@ async fn evidence_reads_measurements_after_labels_and_skips_navigation() {
         );
     }
 }
+
+#[tokio::test]
+async fn answer_finds_a_measurement_in_the_last_section_of_a_manual() {
+    use lss_core::answer::{AnswerOptions, Origin, answer_query};
+    let pages = start_test_server(Router::new().route("/manual",get(|| async {
+        let mut html = String::from("<article>");
+        for n in 0..300 {
+            html.push_str(&format!("<p>Maintenance operation {n}. Turn off the power supply and carefully clean the actuator contacts before servicing the unit.</p>"));
+        }
+        html.push_str("<p>The silver fir actuator clearance should measure 42 microns with the locking pin fully seated.</p></article>");
+        Html(html)
+    }))).await;
+    let source = start_test_server(Router::new().route("/search",get(move || async move {
+        Json(json!({"results":[{"title":"Workshop manual","url":format!("http://{pages}/manual"),"content":"Repair tips."}]}))
+    }))).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        max_sources: 1,
+        max_passages: 1,
+        exclude_domains: vec![format!("{}.invalid", pages.port())],
+        ..Default::default()
+    };
+    let result = answer_query("silver fir actuator clearance", &cfg, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.citations.len(), 1);
+    let row = &result.citations[0];
+    assert_eq!(row.origin, Origin::Page);
+    assert!(row.passage.contains("42 microns"), "{}", row.passage);
+    assert!(row.url.ends_with("/manual"));
+}

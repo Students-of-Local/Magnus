@@ -1,5 +1,6 @@
 mod evidence;
 mod title;
+mod window;
 use evidence::CandidatePassage;
 pub use evidence::{Comparison, Difference, EvidenceCheck, Origin};
 use serde::{Deserialize, Serialize};
@@ -176,13 +177,14 @@ pub async fn answer_query(
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
         fallback_archive: true,
-        max_markdown_chars: 20_000,
+        max_markdown_chars: window::PAGE_CHARS + 1,
         ..Default::default()
     };
     let fetched = crate::http::read_results(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
 
     let mut pool = Vec::new();
     let mut pages_fetched = 0usize;
+    let mut capped_pages = 0;
 
     for (idx, res) in fetched.into_iter().enumerate() {
         let Some(orig_url) = urls.get(idx) else {
@@ -197,7 +199,9 @@ pub async fn answer_query(
             && (200..300).contains(&page.status)
         {
             pages_fetched += 1;
-            let paragraphs = split_evidence_passages(&page.markdown);
+            let (markdown, capped) = window::bounded(&page.markdown);
+            capped_pages += usize::from(capped);
+            let paragraphs = window::select(query, markdown);
             for p in paragraphs {
                 pool.push(CandidatePassage {
                     origin: Origin::from_read(&page),
@@ -263,11 +267,12 @@ pub async fn answer_query(
             injection_warnings: warnings,
         });
     }
-    let check = evidence::check(
+    let mut check = evidence::check(
         &citations,
         search.diagnostics.iter().filter(|d| !d.ok).count(),
         urls.len() - pages_fetched,
     );
+    check.capped_pages = capped_pages;
     let md = evidence::render(query, &citations, &check);
 
     Ok(AnswerBrief {
@@ -642,6 +647,10 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
     if out.is_empty() { readings } else { out }
 }
 
+fn unspaced(q: &str) -> bool {
+    q.chars().any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+}
+
 fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     if docs.is_empty() {
         return Vec::new();
@@ -662,9 +671,7 @@ fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     // These scripts need not have spaces between words. Compare the original
     // passage so a combining mark does not split the match.
     for q in &query_terms {
-        if q.chars()
-            .any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
-        {
+        if unspaced(q) {
             for (terms, doc) in tokenized.iter_mut().zip(docs) {
                 if !terms.contains(q) && doc.contains(q) {
                     terms.push(q.clone());
