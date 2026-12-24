@@ -113,7 +113,6 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.3.cmp(&b.3))
     });
@@ -125,9 +124,13 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         0
     };
 
+    // Use advertised titles only for admission. Restore the original ranking
+    // before reading so stale metadata cannot break a tie between passages.
+    let mut candidates: Vec<_> = ranked.into_iter().enumerate().collect();
+    candidates.sort_by_key(|(_, (coverage, exact, ..))| std::cmp::Reverse((*coverage, *exact)));
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
-    for (covered, _, _, _, hit) in ranked {
+    for (rank, (covered, _, _, _, hit)) in candidates {
         if urls.len() >= max_sources {
             break;
         }
@@ -135,10 +138,11 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
             break;
         }
         if seen.insert(hit.url.clone()) {
-            urls.push(hit.url.clone());
+            urls.push((rank, hit.url.clone()));
         }
     }
-    urls
+    urls.sort_unstable_by_key(|(rank, _)| *rank);
+    urls.into_iter().map(|(_, url)| url).collect()
 }
 
 /// Build a brief from web search results.

@@ -8,6 +8,12 @@ pub(super) struct RequestedTitle {
     quoted: bool,
 }
 
+fn unquote(text: &str) -> Option<&str> {
+    [('"', '"'), ('“', '”')]
+        .into_iter()
+        .find_map(|(open, close)| Some(text.strip_prefix(open)?.strip_suffix(close)?.trim()))
+}
+
 fn normalize(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -17,7 +23,7 @@ fn normalize(text: &str) -> String {
 
 fn abstract_id(url: &str) -> Option<&str> {
     static RECORD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}|[a-zA-Z][a-zA-Z.-]*/[0-9]{7})(?:v[1-9][0-9]{0,8})?$").unwrap()
+        Regex::new(r"^(?:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}|[a-zA-Z][a-zA-Z.-]{0,48}/[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{3})(?:v[1-9][0-9]{0,8})?$").unwrap()
     });
     let id = url.strip_prefix("https://arxiv.org/abs/")?;
     RECORD.is_match(id).then_some(id)
@@ -26,9 +32,7 @@ fn abstract_id(url: &str) -> Option<&str> {
 impl RequestedTitle {
     pub(super) fn new(query: &str) -> Option<Self> {
         let query = query.trim();
-        let quoted = [('"', '"'), ('“', '”')]
-            .into_iter()
-            .find_map(|(open, close)| query.strip_prefix(open)?.strip_suffix(close));
+        let quoted = unquote(query);
         let text = quoted.unwrap_or(query);
         let words = text
             .split_whitespace()
@@ -45,7 +49,8 @@ impl RequestedTitle {
             return false;
         }
         let title = normalize(title);
-        if title == self.words {
+        let same = |s: &str| unquote(s).unwrap_or(s) == self.words;
+        if same(&title) {
             return true;
         }
         // Search indexes sometimes include a publisher suffix. Only strip a record
@@ -56,7 +61,7 @@ impl RequestedTitle {
         let Some(rest) = title.strip_prefix(&format!("[{}] ", id.to_ascii_lowercase())) else {
             return false;
         };
-        rest == self.words || rest.strip_suffix(" - arxiv.org") == Some(&self.words)
+        same(rest) || rest.strip_suffix(" - arxiv.org").is_some_and(same)
     }
 
     pub(super) fn prefer(&self, pool: &[CandidatePassage], ranked: &mut [(usize, f64)]) {
@@ -81,6 +86,12 @@ mod tests {
         let q = RequestedTitle::new("ATTENTION  is all you need").unwrap();
         assert!(q.matches("[1706.03762] Attention Is All You Need - arXiv.org", URL));
         assert!(q.matches(TITLE, URL));
+        assert!(q.matches("[1706.03762] “Attention Is All You Need” - arXiv.org", URL));
+        assert!(q.matches(
+            "[math.GT/0309136] Attention Is All You Need",
+            "https://arxiv.org/abs/math.GT/0309136"
+        ));
+        assert!(!q.matches(TITLE, "https://arxiv.org/abs/abc/9913999"));
         assert!(!q.matches("[1706.03762v2] Attention Is All You Need", URL));
         assert!(!q.matches("[2501.06425] Attention Is All You Need", URL));
         assert!(!q.matches("Tensor Product Attention Is All You Need", URL));
@@ -99,6 +110,8 @@ mod tests {
         let q = RequestedTitle::new("“C++  для начинающих 2”").unwrap();
         let url = "https://publisher.example/book";
         assert!(q.matches("C++ для Начинающих 2", url));
+        assert!(q.matches("\"C++ для начинающих 2\"", url));
+        assert!(!q.matches("“C++ для начинающих 2", url));
         assert!(!q.matches("C для начинающих 2", url));
         assert!(!q.matches("C++ для начинающих 3", url));
         assert!(RequestedTitle::new("\"Two words\"").is_none());

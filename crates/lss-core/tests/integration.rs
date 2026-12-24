@@ -1228,13 +1228,13 @@ async fn answer_prefers_a_quoted_work_only_when_the_fetched_title_and_body_match
     const QUERY: &str = r#""Attention Is All You Need""#;
     let pages = start_test_server(Router::new()
         .route("/related", get(|| async { Html("<title>Tensor Product Attention Is All You Need</title><p>Attention models need attention. Attention is all you need for an attention model.</p>") }))
-        .route("/original", get(|| async { Html("<title>Attention Is All You Need</title><p>The transformer relies on attention mechanisms to dispense with recurrence and convolutions in translation.</p>") }))
-        .route("/changed", get(|| async { Html("<title>A different paper</title><p>Attention is all you need when making a list of research topics.</p>") }))
+        .route("/original", get(|| async { Html("<title>“Attention Is All You Need”</title><p>The transformer relies on attention mechanisms to dispense with recurrence and convolutions in translation.</p>") }))
+        .route("/changed", get(|| async { Html("<title>A different paper</title><p>Attention models need attention. Attention is all you need for an attention algorithm.</p>") }))
         .route("/empty", get(|| async { Html("<title>Attention Is All You Need</title><p>Schedules for local buses and trains are posted beside the information booth.</p>") }))).await;
     let source = start_test_server(Router::new().route("/search", get(move || async move {
         Json(json!({"results":[
             {"title":"Tensor Product Attention Is All You Need","url":format!("http://{pages}/related"), "content":"Attention is all you need."},
-            {"title":"Attention Is All You Need","url":format!("http://{pages}/original"), "content":"Study."},
+            {"title":"“Attention Is All You Need”","url":format!("http://{pages}/original"), "content":"Study."},
             {"title":"Attention Is All You Need","url":format!("http://{pages}/changed"), "content":"Study."},
             {"title":"Attention Is All You Need","url":format!("http://{pages}/empty"), "content":"Study."}
         ]}))
@@ -1253,6 +1253,8 @@ async fn answer_prefers_a_quoted_work_only_when_the_fetched_title_and_body_match
     let rows = &result.citations;
     assert!(rows[0].url.ends_with("/original"), "{rows:?}");
     assert!(rows[0].bm25_score < rows[1].bm25_score);
+    assert_eq!(rows[1].bm25_score, rows[2].bm25_score);
+    assert!(rows[1].url.ends_with("/related"), "{rows:?}");
     assert!(rows.iter().all(|c| !c.url.ends_with("/empty")));
     opts.max_sources = 1;
     opts.max_passages = 1;
