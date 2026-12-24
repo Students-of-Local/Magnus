@@ -9,9 +9,16 @@ pub(super) struct RequestedTitle {
 }
 
 fn unquote(text: &str) -> Option<&str> {
-    [('"', '"'), ('“', '”')]
-        .into_iter()
-        .find_map(|(open, close)| Some(text.strip_prefix(open)?.strip_suffix(close)?.trim()))
+    [
+        ('"', '"'),
+        ('“', '”'),
+        ('\'', '\''),
+        ('‘', '’'),
+        ('«', '»'),
+        ('「', '」'),
+    ]
+    .into_iter()
+    .find_map(|(open, close)| Some(text.strip_prefix(open)?.strip_suffix(close)?.trim()))
 }
 
 fn normalize(text: &str) -> String {
@@ -49,8 +56,8 @@ impl RequestedTitle {
             return false;
         }
         let title = normalize(title);
-        let same = |s: &str| unquote(s).unwrap_or(s) == self.words;
-        if same(&title) {
+        let title = unquote(&title).unwrap_or(&title);
+        if title == self.words {
             return true;
         }
         // Search indexes sometimes include a publisher suffix. Only strip a record
@@ -61,6 +68,7 @@ impl RequestedTitle {
         let Some(rest) = title.strip_prefix(&format!("[{}] ", id.to_ascii_lowercase())) else {
             return false;
         };
+        let same = |s: &str| unquote(s).unwrap_or(s) == self.words;
         same(rest) || rest.strip_suffix(" - arxiv.org").is_some_and(same)
     }
 
@@ -103,6 +111,75 @@ mod tests {
         ] {
             assert!(!q.matches(TITLE, url));
         }
+    }
+
+    #[test]
+    fn paired_quotes_surround_the_work_or_the_record() {
+        let page = "https://publisher.example/book";
+        for query in ["'Reader’s Guide to Maps'", "‘Reader’s Guide to Maps’"] {
+            let q = RequestedTitle::new(query).unwrap();
+            assert!(q.matches("Reader’s Guide to Maps", page));
+            assert!(q.matches(query, page));
+            assert!(!q.matches("Readers Guide to Maps", page));
+            assert!(!q.matches("'Reader’s Guide to Maps", page));
+        }
+        assert!(
+            !RequestedTitle::new("‘History of Maps")
+                .unwrap()
+                .matches("History of Maps", page)
+        );
+        let q = RequestedTitle::new(TITLE).unwrap();
+        assert!(q.matches(
+            "“ [1706.03762] Attention Is All You Need - arXiv.org ”",
+            URL
+        ));
+        assert!(q.matches("[1706.03762] ‘Attention Is All You Need’ - arXiv.org", URL));
+    }
+
+    #[test]
+    fn prefer_cyrillic_title_regardless_of_capitalization() {
+        let hits = [
+            hit("b", "основы машинного обучения сегодня", 0.9),
+            hit("a", "ОСНОВЫ МАШИННОГО ОБУЧЕНИЯ", 0.5),
+        ];
+        let q = "\"Основы машинного обучения\"";
+        assert_eq!(
+            super::super::select_answer_urls(q, &hits, 1),
+            ["https://a.example"]
+        );
+        assert_eq!(
+            super::super::select_answer_urls(q, &hits, 2),
+            ["https://b.example", "https://a.example"]
+        );
+    }
+
+    fn hit(site: &str, title: &str, score: f64) -> crate::types::SearchHit {
+        crate::types::SearchHit {
+            title: title.into(),
+            url: format!("https://{site}.example"),
+            snippet: String::new(),
+            source: "index".into(),
+            category: "web".into(),
+            author: None,
+            published_at: None,
+            score,
+            decisions: Default::default(),
+            meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn duplicate_labels_cannot_change_read_order_for_tied_passages() {
+        let hits = [
+            hit("a", "Notes on Attention Is All You Need", 0.9),
+            hit("b", "Tensor Product Attention Is All You Need", 0.8),
+            hit("a", TITLE, 0.7),
+        ];
+        let q = format!("\"{TITLE}\"");
+        assert_eq!(
+            super::super::select_answer_urls(&q, &hits, 2),
+            ["https://a.example", "https://b.example"]
+        );
     }
 
     #[test]

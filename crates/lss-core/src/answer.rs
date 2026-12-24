@@ -96,13 +96,10 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         .iter()
         .enumerate()
         .map(|(orig_idx, hit)| {
-            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url);
-            let h_terms: HashSet<String> = tokenize_terms(&text).into_iter().collect();
+            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase();
             let covered = q_terms
                 .iter()
-                .filter(|qt| {
-                    h_terms.contains(*qt) || text.to_ascii_lowercase().contains(qt.as_str())
-                })
+                .filter(|term| text.contains(term.as_str()))
                 .count();
             let exact = title
                 .as_ref()
@@ -126,23 +123,21 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
 
     // Use advertised titles only for admission. Restore the original ranking
     // before reading so stale metadata cannot break a tie between passages.
-    let mut candidates: Vec<_> = ranked.into_iter().enumerate().collect();
-    candidates.sort_by_key(|(_, (coverage, exact, ..))| std::cmp::Reverse((*coverage, *exact)));
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    for (rank, (covered, _, _, _, hit)) in candidates {
-        if urls.len() >= max_sources {
+    let mut candidates = ranked.clone();
+    candidates.sort_by_key(|(coverage, exact, ..)| std::cmp::Reverse((*coverage, *exact)));
+    let mut selected = HashSet::new();
+    for (covered, _, _, _, hit) in candidates {
+        if selected.len() >= max_sources || covered < min_covered {
             break;
         }
-        if covered < min_covered && !urls.is_empty() {
-            break;
-        }
-        if seen.insert(hit.url.clone()) {
-            urls.push((rank, hit.url.clone()));
-        }
+        selected.insert(&hit.url);
     }
-    urls.sort_unstable_by_key(|(rank, _)| *rank);
-    urls.into_iter().map(|(_, url)| url).collect()
+    ranked
+        .into_iter()
+        .map(|(_, _, _, _, hit)| &hit.url)
+        .filter(|url| selected.remove(*url))
+        .cloned()
+        .collect()
 }
 
 /// Build a brief from web search results.
