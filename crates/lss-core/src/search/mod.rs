@@ -895,8 +895,7 @@ pub async fn meta_search(
         }
     });
 
-    let (mut fused, diagnostics) =
-        collect_planned(futures.collect(), &sources, &parsed_q, opts).await;
+    let (mut fused, diagnostics) = collect_planned(futures, &sources, &parsed_q, opts).await;
 
     let reranked_with_liquid = finish_hits(
         &mut fused,
@@ -1021,19 +1020,11 @@ fn screen_hits(hits: &mut [SearchHit]) {
     }
 }
 
-async fn collect_planned(
-    pending: FuturesUnordered<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
-    sources: &[String],
-    parsed_q: &operators::ParsedQuery,
-    opts: &SearchOptions,
-) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
-    let started = Instant::now();
-    let (hits, mut diagnostics) = collect_sources(pending, parsed_q, opts).await;
+fn report_cutoffs(sources: &[String], diagnostics: &mut Vec<SourceDiagnostic>, elapsed_ms: u64) {
     // Only the streaming grace cutoff can leave futures unreported. Attribute
     // those to the expanded plan, never to hit labels or completion positions.
     let completed = diagnostics.len();
     if completed < sources.len() {
-        let elapsed_ms = started.elapsed().as_millis() as u64;
         for (i, name) in sources.iter().enumerate() {
             if diagnostics[..completed].iter().any(|d| &d.source == name) {
                 continue;
@@ -1056,38 +1047,64 @@ async fn collect_planned(
             });
         }
     }
-    (hits, diagnostics)
 }
 
+#[cfg(test)]
 async fn collect_sources(
-    mut pending: FuturesUnordered<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
+    pending: Vec<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
     parsed_q: &operators::ParsedQuery,
     opts: &SearchOptions,
 ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
-    let wide = frontier::selected(&opts.sources);
-    let mut lead = None;
-    let total_sources = pending.len();
-    let filters = parsed_q.has_filters().then_some(parsed_q);
-    let mut by_key = HashMap::new();
-    let mut diagnostics = Vec::new();
-    let mut grace_deadline: Option<tokio::time::Instant> = None;
-    // The provider timeout still bounds arXiv. Run the grace clock concurrently
-    // so a late paper or timeout does not buy other sources a second grace.
-    let mut await_arxiv = opts.sources.iter().any(|s| {
+    collect_planned(pending.into_iter(), &[], parsed_q, opts).await
+}
+
+async fn collect_planned(
+    futures: impl Iterator<Item = impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
+    sources: &[String],
+    parsed_q: &operators::ParsedQuery,
+    opts: &SearchOptions,
+) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+    // Split before polling so expiry drops ordinary work, including its
+    // breaker updates, while the requested arXiv deadline keeps running.
+    let requested = opts.sources.iter().any(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "arxiv" | "papers" | "academic"
         )
     });
+    let mut pending = FuturesUnordered::new();
+    let mut paper = FuturesUnordered::new();
+    for (i, future) in futures.enumerate() {
+        if requested && sources.get(i).is_some_and(|s| s == "arxiv") {
+            paper.push(future);
+        } else {
+            pending.push(future);
+        }
+    }
+    let started = Instant::now();
+    let mut cutoff_ms = None;
+    let wide = frontier::selected(&opts.sources);
+    let mut lead = None;
+    let total_sources = pending.len() + paper.len();
+    let filters = parsed_q.has_filters().then_some(parsed_q);
+    let mut by_key = HashMap::new();
+    let mut diagnostics = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
 
     loop {
-        let next_item = if let Some(deadline) = grace_deadline.filter(|_| !await_arxiv) {
-            match tokio::time::timeout_at(deadline, pending.next()).await {
-                Ok(item) => item,
-                Err(_) => break,
+        let mut ready = futures::stream::select(&mut paper, &mut pending);
+        let next_item = if let Some(deadline) = grace_deadline {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    cutoff_ms = Some(started.elapsed().as_millis() as u64);
+                    pending.clear();
+                    paper.next().await
+                }
+                item = ready.next() => item,
             }
         } else {
-            pending.next().await
+            ready.next().await
         };
 
         let Some((hits, diag)) = next_item else {
@@ -1114,8 +1131,10 @@ async fn collect_sources(
         } else {
             add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
         }
-        await_arxiv &= diag.source != "arxiv";
         diagnostics.push(diag);
+        if cutoff_ms.is_some() {
+            break;
+        }
 
         if grace_deadline.is_none()
             && !wide
@@ -1128,6 +1147,9 @@ async fn collect_sources(
         }
     }
 
+    if let Some(elapsed_ms) = cutoff_ms {
+        report_cutoffs(sources, &mut diagnostics, elapsed_ms);
+    }
     let mut hits = rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems);
     if wide {
         if let Some(ref primary) = lead {
@@ -1586,8 +1608,7 @@ mod tests {
                     error: None,
                 };
                 (hits, diag)
-            })
-            .collect();
+            });
         let parsed = operators::ParsedQuery::parse(query, &[], &[], None);
         let opts = SearchOptions {
             limit: 2,
@@ -1726,7 +1747,20 @@ mod tests {
         assert!(!complete_search(&seeded, &names));
         seeded.diagnostics.push(seeded.diagnostics[0].clone());
         assert!(!complete_search(&seeded, &names));
+        assert!(!complete_search(&seeded, &names[..1]));
+        let other = &mut seeded.diagnostics[1];
+        other.source = "other".into();
+        other.hit_count = 0;
+        assert!(complete_search(&seeded, &names));
+        seeded.diagnostics[1].ok = false;
+        assert!(!complete_search(&seeded, &names));
+        seeded.diagnostics[1].ok = true;
+        seeded.diagnostics[1].error = Some("upstream".into());
+        assert!(!complete_search(&seeded, &names));
         seeded.diagnostics.pop();
+        let hits = std::mem::take(&mut seeded.hits);
+        assert!(!complete_search(&seeded, &names[..1]));
+        seeded.hits = hits;
         cache::put_cached(&new, &seeded, 60);
         assert!(meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         opts.source_timeout_ms = 12_000;
@@ -1836,42 +1870,41 @@ mod tests {
             let parsed = operators::ParsedQuery::parse("private query", &[], &[], None);
             let plan =
                 ["slow", "openalex", "arxiv", "bad?id=private", "pmc", "doab"].map(String::from);
-            let released = &tokio::sync::Notify::new();
+            let late_polled = &std::cell::Cell::new(false);
             let requested = preset != "all";
-            let pending = plan
-                .iter()
-                .map(|name| async move {
-                    if name == "arxiv" && requested {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        released.notify_one();
-                    } else if name == "slow" {
-                        released.notified().await;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                    } else if name == "arxiv" || name.starts_with("bad?") {
-                        std::future::pending::<()>().await;
-                    }
-                    let success = name != "arxiv" || ok;
-                    let url = format!("https://example.org/{name}");
-                    let hits: Vec<_> = success
-                        .then(|| mk_hit("paper", &url, "alias", "web"))
-                        .into_iter()
-                        .collect();
-                    let diag = SourceDiagnostic {
-                        source: name.clone(),
-                        ok: success,
-                        elapsed_ms: 0,
-                        hit_count: hits.len(),
-                        error: (!success).then(|| "provider timeout".into()),
-                    };
-                    (hits, diag)
-                })
-                .collect();
+            let pending = plan.iter().map(|name| async move {
+                if name == "arxiv" && requested {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                } else if name == "slow" {
+                    // This provider would finish after grace but before arXiv.
+                    tokio::time::sleep(Duration::from_millis(460)).await;
+                    late_polled.set(true);
+                } else if name == "arxiv" || name.starts_with("bad?") {
+                    std::future::pending::<()>().await;
+                }
+                let success = name != "arxiv" || ok;
+                let url = format!("https://example.org/{name}");
+                let hits: Vec<_> = success
+                    .then(|| mk_hit("paper", &url, "alias", "web"))
+                    .into_iter()
+                    .collect();
+                let diag = SourceDiagnostic {
+                    source: name.clone(),
+                    ok: success,
+                    elapsed_ms: 0,
+                    hit_count: hits.len(),
+                    error: (!success).then(|| "provider timeout".into()),
+                };
+                (hits, diag)
+            });
             let (hits, diagnostics) = tokio::time::timeout(
                 Duration::from_secs(5),
                 collect_planned(pending, &plan, &parsed, &opts),
             )
             .await
             .unwrap();
+            assert!(!late_polled.get(), "an unrelated provider ran past grace");
+            assert!(!hits.iter().any(|h| h.url.ends_with("/slow")));
             assert_eq!(diagnostics.len(), plan.len());
             assert_eq!(
                 hits.iter().any(|h| h.url.ends_with("/arxiv")),
