@@ -46,6 +46,8 @@ pub struct Comparison {
 pub struct EvidenceCheck {
     pub failed_searches: usize,
     pub failed_reads: usize,
+    #[serde(default)]
+    pub capped_pages: usize,
     pub cited_page_hosts: usize,
     pub snippet_only: bool,
     pub comparisons: Vec<Comparison>,
@@ -250,6 +252,7 @@ pub(super) fn check(
     let mut check = EvidenceCheck {
         failed_searches,
         failed_reads,
+        capped_pages: 0,
         cited_page_hosts: pages
             .filter_map(|c| host(&c.url))
             .collect::<HashSet<_>>()
@@ -291,6 +294,13 @@ pub(super) fn render(query: &str, rows: &[CitedPassage], review: &EvidenceCheck)
     }
     if review.failed_reads > 0 {
         let _ = writeln!(md, "Unavailable pages ({})", review.failed_reads);
+    }
+    if review.capped_pages > 0 {
+        let _ = writeln!(
+            md,
+            "Pages over the answer extraction limit ({})",
+            review.capped_pages
+        );
     }
     if rows.is_empty() {
         md.push_str("No verifiable evidence passages were extracted for this query.\n");
