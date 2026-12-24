@@ -1564,7 +1564,7 @@ async fn answer_finds_a_measurement_in_the_last_section_of_a_manual() {
         for n in 0..300 {
             html.push_str(&format!("<p>Maintenance operation {n}. Turn off the power supply and carefully clean the actuator contacts before servicing the unit.</p>"));
         }
-        html.push_str("<p>The silver fir actuator clearance should measure 42 microns with the locking pin fully seated.</p></article>");
+        html.push_str(&format!("<p>{}. Silver fir clearance is 42 microns.</p></article>", "prose ".repeat(95)));
         Html(html)
     }))).await;
     let source = start_test_server(Router::new().route("/search",get(move || async move {
@@ -1589,4 +1589,35 @@ async fn answer_finds_a_measurement_in_the_last_section_of_a_manual() {
     assert_eq!(row.origin, Origin::Page);
     assert!(row.passage.contains("42 microns"), "{}", row.passage);
     assert!(row.url.ends_with("/manual"));
+}
+
+#[tokio::test]
+async fn answer_reports_the_text_cap_only_when_the_sentinel_was_read() {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    for extra in [false, true] {
+        let pages = start_test_server(Router::new().route(
+            "/large",
+            get(move || async move { "海".repeat(1 << 20) + if extra { "水" } else { "" } }),
+        ))
+        .await;
+        let source = start_test_server(Router::new().route("/search",get(move || async move {
+            Json(json!({"results":[{"title":"Report","url":format!("http://{pages}/large"),"content":"Sample records."}]}))
+        }))).await;
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        cfg.search.searxng_urls = vec![format!("http://{source}")];
+        let opts = AnswerOptions {
+            sources: vec!["searxng".into()],
+            exclude_domains: vec![format!("{}.invalid", pages.port())],
+            ..Default::default()
+        };
+        let result = answer_query("水", &cfg, None, &opts).await.unwrap();
+        assert_eq!(result.pages_fetched, 1);
+        assert!(result.citations.is_empty());
+        assert_eq!(
+            result.evidence_check.unwrap().capped_pages,
+            usize::from(extra)
+        );
+        assert_eq!(result.summary_markdown.contains("extraction limit"), extra);
+    }
 }

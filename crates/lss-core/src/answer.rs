@@ -621,9 +621,14 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
         } else {
             // Slice long paragraphs cleanly on sentence boundaries.
             let mut cur = String::new();
+            let mut remaining = cleaned.len();
             for sentence in cleaned.split_inclusive(['.', '!', '?']) {
+                // Leave a short last sentence attached to its preceding context.
+                let tail = remaining;
+                remaining -= sentence.len();
                 // Only split on a real gap. A period may be part of a decimal or identifier.
                 if sentence.starts_with(char::is_whitespace)
+                    && tail >= 45
                     && cur.len() + sentence.len() > 500
                     && cur.len() >= 80
                 {

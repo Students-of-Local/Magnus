@@ -26,24 +26,38 @@ fn windows(text: &str, mut emit: impl FnMut(&str)) {
         return;
     }
     let plain = inline_links(text, 0);
-    let mut rest = plain.as_ref();
-    while let Some((end, _)) = rest.char_indices().nth(700) {
+    let mut rest = plain.trim();
+    let mut prefix = "";
+    let gap = |c: char| {
+        c.is_whitespace() || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
+    };
+    while let Some((end, _)) = rest.char_indices().nth(698) {
         let head = &rest[..end];
         let overlap = head.char_indices().rev().nth(127).unwrap().0;
-        let cut = head
-            .rfind(char::is_whitespace)
-            .filter(|&i| i > overlap)
-            .unwrap_or(end);
-        emit(head[..cut].trim());
-        // Keep the overlap on character boundaries, including unspaced scripts.
-        let start = head[..overlap]
-            .rfind(char::is_whitespace)
-            .filter(|&i| i >= overlap / 2)
-            .unwrap_or(overlap);
+        // Do not turn a token suffix into a whole word, or end with a
+        // measurement just before its unit. Ellipses suppress comparisons.
+        let cut = head.char_indices().rev().find_map(|(i, c)| {
+            (i > 0 && gap(c) && !head[..i].ends_with(char::is_numeric)).then_some(i)
+        });
+        let start = if let Some(cut) = cut {
+            emit(&format!("{prefix}{}…", head[..cut].trim_end()));
+            head[..cut]
+                .char_indices()
+                .rev()
+                .find_map(|(i, c)| (i <= overlap && i >= overlap / 2 && gap(c)).then_some(i))
+                .unwrap_or(cut)
+        } else {
+            // An opaque token too large for a citation cannot safely be split.
+            let Some(next) = rest[end..].find(gap) else {
+                return;
+            };
+            end + next
+        };
         rest = rest[start..].trim_start();
+        prefix = "…";
     }
     if !rest.is_empty() {
-        emit(rest);
+        emit(&format!("{prefix}{rest}"));
     }
 }
 
@@ -134,18 +148,35 @@ mod tests {
     }
 
     #[test]
-    fn unicode_boundary_and_disclosure() {
-        let mut s = "本".repeat(PAGE_CHARS);
-        assert_eq!(bounded(&s), (s.as_str(), false));
-        s.push('端');
-        let (kept, capped) = bounded(&s);
-        assert!(capped);
-        assert_eq!(kept.chars().count(), PAGE_CHARS);
-        assert!(!kept.contains('端'));
-        let mut check = super::super::evidence::check(&[], 0, 0);
-        assert!(!super::super::evidence::render("x", &[], &check).contains("extraction limit"));
-        check.capped_pages = 1;
-        assert!(super::super::evidence::render("x", &[], &check).contains("extraction limit"));
+    fn clipped_tokens_do_not_create_matches() {
+        let input = format!(
+            "{}silver {}{}",
+            "x".repeat(572),
+            "y".repeat(115),
+            "silverfish".repeat(30)
+        );
+        let pieces = select("silver", &input);
+        assert!(
+            pieces
+                .iter()
+                .all(|s| !tokenize_terms(s).contains(&"silver".into()))
+        );
+    }
+
+    #[test]
+    fn clipping_marks_incomplete_claims_and_keeps_the_unit() {
+        let input = format!(
+            "silver fir actuator clearance {}42 microns with the locking pin fully seated",
+            "x ".repeat(333)
+        );
+        let pieces = select("silver fir actuator clearance", &input);
+        assert!(pieces[0].ends_with('…'));
+        assert!(
+            pieces
+                .iter()
+                .all(|s| !s.contains("42") || s.contains("42 microns"))
+        );
+        assert!(pieces.iter().any(|s| s.contains("42 microns")));
     }
 
     #[test]
