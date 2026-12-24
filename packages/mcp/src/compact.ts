@@ -176,6 +176,13 @@ export function compactTools(server: McpServer, client: LssClient) {
       try {
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
+        if (repo !== undefined) {
+          const terms = query.slice(repo.length + 1).trim();
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[\w.-]{1,100}$/.test(repo) || /-\/|\/\.{1,2}$/.test(repo)
+              || Buffer.byteLength(terms) > 200 || /[\uFEFF]/.test(query)
+              || (terms && !terms.split(/\s+/).every(s => /^[\p{L}\p{N}_.-]+$/u.test(s) && /[\p{L}\p{N}]/u.test(s)
+                  && !/^(?:-|(?:AND|OR|NOT)$)/i.test(s)))) return failure("Use owner/repo with optional plain words.");
+        }
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
@@ -213,8 +220,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           const blob = h.meta?.blob_sha;
           if (repo) {
             const prefix = "https://github.com/" + repo + "/";
-            if (!/^[a-zA-Z0-9-]{1,39}\/[\w.-]{1,100}$/.test(repo) || /\/\.{1,2}$/.test(repo)
-                || h.source !== selected[0] || !h.url.startsWith(prefix)) continue;
+            if (h.source !== selected[0] || !h.url.startsWith(prefix)) continue;
             const suffix = h.url.slice(prefix.length);
             if (kind === "tests") {
               if (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob) || !/^blob\/[a-f0-9]{40}\/[^?#\\\s]+$/.test(suffix)

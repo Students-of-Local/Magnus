@@ -740,6 +740,11 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(quick.hits[0].duration_secs, 3601);
     assert.equal(quick.hits[0].author, "Teacher");
     assert.equal(quick.hits[0].channel_id, "UC1234567890123456789012");
+    const beforeRepository = requests;
+    for (const kind of ["prs", "tests"])
+      for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67)])
+        await call("search", { kind, query }, true);
+    assert.equal(requests, beforeRepository);
     for (const kind of ["prs", "tests"]) {
       const repo = await call("search", { kind, query: "serde-rs/json number" });
       assert.equal(repo.hits.length, 1);

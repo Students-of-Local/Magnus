@@ -362,6 +362,9 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
             "sha=main&"
         };
         let head = data(&format!("{api}/commits?{branch}per_page=1")).await?;
+        if repo_query.is_some() && !head.as_array().is_some_and(|a| a.len() == 1) {
+            return Err(invalid());
+        }
         let commit = sha(&head[0]["sha"]).ok_or_else(invalid)?;
         let id = sha(&head[0]["commit"]["tree"]["sha"]).ok_or_else(invalid)?;
         let tree = data(&format!("{api}/git/trees/{id}?recursive=1")).await?;

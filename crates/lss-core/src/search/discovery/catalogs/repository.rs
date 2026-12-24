@@ -141,16 +141,28 @@ pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Opti
         return None;
     }
     let mut found = vec![];
-    let mut seen = HashSet::new();
+    let rows = data["tree"].as_array()?;
+    let paths: std::collections::BTreeSet<_> =
+        rows.iter().filter_map(|r| r["path"].as_str()).collect();
+    if paths.len() != rows.len() {
+        return None;
+    }
     let q = terms.to_lowercase();
-    for item in data["tree"].as_array()? {
+    for item in rows {
         let path = item["path"].as_str()?;
         let blob = sha(&item["sha"])?;
-        if path.is_empty()
-            || !seen.insert(path)
-            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-        {
+        if path.is_empty() || path.split('/').any(|s| matches!(s, "" | "." | "..")) {
             return None;
+        }
+        if item["type"] != "tree" {
+            let prefix = format!("{path}/");
+            if paths
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&prefix))
+            {
+                return None;
+            }
         }
         match (item["mode"].as_str()?, item["type"].as_str()?) {
             ("100644" | "100755", "blob") => (),
@@ -218,6 +230,10 @@ mod tests {
             Url::parse(&url).unwrap().query_pairs().next().unwrap().1,
             "repo:a/b is:pr 東京"
         );
+        assert_eq!(
+            url,
+            "https://api.github.com/search/issues?q=repo%3Aa%2Fb+is%3Apr+%E6%9D%B1%E4%BA%AC&sort=updated&order=desc&per_page=3"
+        );
         let mut r = json!({"number":1,"title":"Fix test","state":"closed","repository_url":"https://api.github.com/repos/a/b",
             "html_url":"https://github.com/a/b/pull/1","pull_request":{"url":"https://api.github.com/repos/a/b/pulls/1","html_url":"https://github.com/a/b/pull/1","merged_at":"2025-01-02T00:00:00Z"}});
         let data =
@@ -232,11 +248,32 @@ mod tests {
         .unwrap();
         assert_eq!(hits[0].meta["state"], "merged");
         assert!(pulls("a/c", &doc, 1).is_none());
+        doc["total_count"] = json!(10);
+        assert!(pulls("a/b", &doc, 1).is_some());
+        assert!(pulls("a/b", &doc, 2).is_none());
+        doc["total_count"] = json!(0);
+        assert!(pulls("a/b", &doc, 1).is_none());
+        doc["total_count"] = json!(1);
         doc["incomplete_results"] = json!(true);
         assert!(pulls("a/b", &doc, 1).is_none());
         assert!(pulls("a/b", &data(vec![r.clone(), r.clone()]), 3).is_none());
         r["pull_request"] = Value::Null;
         assert!(pulls("a/b", &data(vec![r]), 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn reject_ambiguous_head_before_fetching_tree() {
+        let h = json!({"sha":"a".repeat(40),"commit":{"tree":{"sha":"b".repeat(40)}}});
+        for head in [json!([]), json!([h, h])] {
+            assert!(
+                search(TESTS, "a/b", 1, |url| {
+                    assert!(url.ends_with("/commits?per_page=1"));
+                    std::future::ready(body(url, head.to_string()))
+                })
+                .await
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -275,6 +312,22 @@ mod tests {
         );
         assert!(tests("a/b", &sha, &tree, "absent").unwrap().is_empty());
         assert_eq!(tests("a/b", &sha, &tree, "").unwrap().len(), 1);
+        let mut named = item("tests/paper_link.rs", "100644");
+        named["sha"] = json!(id);
+        let ordered = json!({"sha":id,"truncated":false,"tree":[item("paper/tests/link.rs","100644"),item("tests/paper.rs","100644"),named]});
+        let hits = tests("a/b", &sha, &ordered, "paper link").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].meta["blob_sha"], id);
+        assert_eq!(hits[1].title, "paper/tests/link.rs");
+        assert_eq!(fetch(ordered).await.unwrap().len(), 1);
+        for parent in [
+            item("tests", "120000"),
+            item("tests/paper_link.rs", "100644"),
+        ] {
+            for rows in [[parent.clone(), named.clone()], [named.clone(), parent]] {
+                assert!(tests("a/b", &sha, &json!({"tree":rows,"truncated":false}), "").is_none());
+            }
+        }
         tree["truncated"] = json!(true);
         assert!(fetch(tree.clone()).await.is_err());
         tree["truncated"] = json!(false);
