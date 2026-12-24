@@ -18,6 +18,8 @@ lss local provenance <<'JSON'
 JSON
 ~~~
 
+Compare the page and publisher separately. The flag `unexpected_host` concerns the page, while `unexpected_publisher_host` concerns the declared publisher URL. Both use the independent host. The flag `external_publisher_host` compares the page with the publisher.
+
 Look at the one-based record numbers in comparisons. A repeated name or a [publisher claim](https://schema.org/publisher) is a lead anyone can copy. A parent name or a link to an outside host may reflect syndication. Check inconsistencies against independent records before attributing ownership. Different tenants of one service can be unrelated.
 
 Platform hints use only the address suffixes of GitHub Pages, Cloudflare Pages, Netlify, Vercel, WordPress.com and Read the Docs. Custom domains can hide this signal. A null hint means unknown. This tool never visits a site or locates its underlying server.

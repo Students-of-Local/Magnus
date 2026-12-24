@@ -1742,11 +1742,29 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
   }
 });
 
-test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async () => {
+test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const audit = path.join(dir, "audit");
+  writeFileSync(audit, `#!/bin/sh
+exec "$AUDIT_PYTHON" -I -c '
+import os, sys
+def reject(event, args):
+    if event.startswith(("socket.", "subprocess.", "os.system")):
+        os._exit(67)
+sys.addaudithook(reject)
+assert sys.argv[1:3] == ["-I", "-c"]
+start = sys.argv[3]
+del sys.argv[1:4]
+exec(start)
+' "$@"
+`, { mode: 0o700 });
+  const env = { ...process.env, AUDIT_PYTHON: process.env.LSS_LOCAL_PYTHON || "python3", LSS_LOCAL_PYTHON: audit };
+  assert.equal(spawnSync(audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
   const run = (obj, ok = true) => {
     const input = typeof obj === "string" ? obj : JSON.stringify(obj);
-    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, encoding: "utf8", timeout: 5000 });
+    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
     assert.equal(p.signal, null);
     assert.equal(p.status, ok ? 0 : 2);
     assert.equal(p.stderr, "");
@@ -1773,7 +1791,17 @@ test("offline provenance separates platform hints, publisher claims and package 
   assert.deepEqual(result.comparisons[1], { records: [1, 3], evidence: ["conflicting_claimed_publisher"] });
   assert.deepEqual(run({ sites: [{ ...a, schema: { publisher: { name: "News", url: b.url } } }, b] }).comparisons[0].evidence,
     ["same_claimed_publisher", "publisher_link_first_to_second"]);
+  const sample = { url: "https://alpha.pages.dev", schema: { publisher: { name: "Example News",
+    parentOrganization: { name: "Example Group" }, url: "https://news.example", sameAs: [b.url] } } };
+  const reasons = expected_host => run({ sites: [{ ...sample, expected_host }] }).sites[0].review;
+  assert.deepEqual(reasons("NEWS.example."), ["unexpected_host", "external_publisher_host"]);
+  assert.deepEqual(reasons("other.example"), ["unexpected_host", "external_publisher_host", "unexpected_publisher_host"]);
+  assert.deepEqual(reasons("alpha.pages.dev"), ["external_publisher_host", "unexpected_publisher_host"]);
+  const cafe = { url: b.url, schema: org("Café") };
+  assert.deepEqual(run({ sites: [cafe, { ...cafe, schema: org("Cafe\u0301") }] }).comparisons, []);
+  assert.ok(run({ sites: [cafe, { url: a.url, schema: org("Cafe\u0301") }] }).comparisons[0].evidence.includes("same_claimed_publisher"));
   const row = { url: b.url };
+  for (const extra of [{ ["\ud800"]: 1 }, { note: "\ud800" }]) run({ sites: [{ ...row, schema: extra }] }, false);
   assert.deepEqual(run({ sites: [row, { url: c.url }] }).comparisons, []);
   assert.deepEqual(run({ sites: [row, { ...row, url: "https://B.pages.dev." }] }).comparisons, []);
   const valid = JSON.stringify({ sites: [row] });

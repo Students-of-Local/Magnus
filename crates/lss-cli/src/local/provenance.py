@@ -22,6 +22,8 @@ def require(ok):
 
 
 def unique(pairs):
+    for key, _ in pairs:
+        key.encode("utf-8")
     result = dict(pairs)
     require(len(result) == len(pairs))
     return result
@@ -74,7 +76,8 @@ def record(row):
     name = site(row["url"])
     platform = next((v for k, v in PLATFORMS.items() if name.endswith("." + k) or name == k), None)
     report = {"host": name, "platform_hint": platform, "review": []}
-    if "expected_host" in row and host(row["expected_host"]) != name:
+    expected = host(row["expected_host"]) if "expected_host" in row else None
+    if expected and expected != name:
         report["review"].append("unexpected_host")
     if "package_json" in row:
         report["declared_dependencies"] = packages(row["package_json"])
@@ -90,6 +93,8 @@ def record(row):
         report["publisher_host"] = site(publisher["url"])
         if report["publisher_host"] != name:
             report["review"].append("external_publisher_host")
+        if expected and expected != report["publisher_host"]:
+            report["review"].append("unexpected_publisher_host")
     if "parentOrganization" in publisher:
         report["claimed_parent"] = label(publisher["parentOrganization"]["name"])
     links = publisher.get("sameAs", [])
@@ -100,13 +105,17 @@ def record(row):
     return report
 
 
+def comparison_key(value):
+    return unicodedata.normalize("NFC", value.casefold())
+
+
 def compare(records):
     for (i, a), (j, b) in itertools.combinations(enumerate(records), 2):
         evidence = []
         same = a["host"] == b["host"]
         for key in ("claimed_publisher", "claimed_parent"):
             if key in a and key in b:
-                equal = a[key].casefold() == b[key].casefold()
+                equal = comparison_key(a[key]) == comparison_key(b[key])
                 if equal and not same:
                     evidence.append("same_" + key)
                 if not equal and same:
