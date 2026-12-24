@@ -124,7 +124,13 @@ pub(super) async fn grids(
     skip: u32,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    let scale = "format=rgb24,scale=16:16:flags=area,format=rgb24";
+    let scale = if source.is_some() {
+        // Downsample before expanding HD frames to packed RGB. The reference
+        // matcher below keeps its original color conversion for stills.
+        "scale=16:16:flags=area,format=rgb24"
+    } else {
+        "format=rgb24,scale=16:16:flags=area,format=rgb24"
+    };
     // trim keeps the original PTS, including gaps in variable-rate recordings.
     let filter = if skip == 0 {
         scale.into()
