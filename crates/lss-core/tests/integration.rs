@@ -1213,9 +1213,71 @@ async fn answer_excludes_unrelated_passages_and_keeps_source_ids() {
     assert_eq!(sources, [(1, "invalid-east"), (2, "invalid-west")]);
     assert!(answer.citations[0].bm25_score > answer.citations[1].bm25_score);
     assert!(!answer.summary_markdown.contains("bus schedule"));
+    let check = answer.evidence_check.unwrap();
+    assert!(check.snippet_only);
+    assert_eq!((check.failed_reads, check.cited_page_hosts), (4, 0));
+    assert!(answer.summary_markdown.contains("Only search snippets"));
     let none = answer_query("glacier", &cfg, None, &opts).await.unwrap();
     assert!(none.citations.is_empty());
     assert!(none.summary_markdown.contains("No verifiable evidence"));
+}
+
+#[tokio::test]
+async fn answer_compares_readable_sources_before_unverified_leads() {
+    use lss_core::answer::{AnswerOptions, Difference, Origin, answer_query};
+    let pages = start_test_server(Router::new()
+        .route("/a", get(|| async { "The reservoir level rose by 3.2 cm in April according to the report.\n\nThe reservoir bridge is open for traffic after repairs." }))
+        .route("/b", get(|| async { "The reservoir level rose by 32 cm in April according to the report.\n\nThe reservoir bridge is not open for traffic after repairs." }))
+        .route("/bad", get(|| async { (StatusCode::BAD_REQUEST, "The reservoir is empty according to this fabricated error page.") }))).await;
+    let source = start_test_server(Router::new().route("/search", get(move || async move {
+        Json(json!({"results":[
+            {"title":"Survey A", "url":format!("http://{pages}/a"), "content":"Reservoir A"},
+            {"title":"Survey B", "url":format!("http://{pages}/b"), "content":"Reservoir B"},
+            {"title":"Reservoir", "url":format!("http://{pages}/bad"), "content":"Reservoir reservoir reservoir is full."}
+        ]}))
+    }))).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        exclude_domains: vec![format!("{}.invalid", pages.port())],
+        ..Default::default()
+    };
+    let answer = answer_query("reservoir", &cfg, None, &opts).await.unwrap();
+    let check = answer.evidence_check.unwrap();
+    assert_eq!(
+        (
+            answer.pages_fetched,
+            check.failed_reads,
+            check.cited_page_hosts
+        ),
+        (2, 1, 1)
+    );
+    assert!(!check.snippet_only);
+    assert_eq!(answer.citations.len(), 5);
+    assert!(
+        answer.citations[..4]
+            .iter()
+            .all(|c| c.origin == Origin::Page)
+    );
+    assert_eq!(answer.citations[4].origin, Origin::SearchSnippet);
+    assert!(!answer.summary_markdown.contains("fabricated"));
+    let (_, refs) = answer.summary_markdown.split_once("## Sources").unwrap();
+    for (i, c) in answer.citations.iter().enumerate() {
+        assert_eq!(c.citation_id, i + 1);
+        assert!(refs.contains(&format!("[{}] {}", c.citation_id, c.url)));
+    }
+    assert_eq!(check.comparisons.len(), 2);
+    for pair in check.comparisons {
+        let [a, b] = pair.citations.map(|id| &answer.citations[id - 1].passage);
+        let (x, y) = match pair.difference {
+            Difference::Number => ("3.2 cm", "32 cm"),
+            Difference::Negation => ("is open", "is not open"),
+        };
+        assert!((a.contains(x) && b.contains(y)) || (a.contains(y) && b.contains(x)));
+    }
 }
 
 #[test]

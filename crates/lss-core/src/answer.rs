@@ -1,3 +1,6 @@
+mod evidence;
+use evidence::CandidatePassage;
+pub use evidence::{Comparison, Difference, EvidenceCheck, Origin};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -12,10 +15,12 @@ use crate::search::{SearchOptions, meta_search};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 use crate::types::SearchHit;
 
-/// A single citation-backed evidence passage extracted verbatim from a fetched source.
+/// A sanitized excerpt from a fetched page, recovered archive or search snippet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CitedPassage {
     pub citation_id: usize,
+    #[serde(default)]
+    pub origin: Origin,
     pub title: String,
     pub url: String,
     pub source: String,
@@ -32,6 +37,8 @@ pub struct AnswerBrief {
     pub query: String,
     pub summary_markdown: String,
     pub citations: Vec<CitedPassage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_check: Option<EvidenceCheck>,
     pub sources_searched: usize,
     pub pages_fetched: usize,
     pub private_mode: bool,
@@ -167,14 +174,6 @@ pub async fn answer_query(
     };
     let fetched = crate::http::read_results(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
 
-    struct CandidatePassage {
-        title: String,
-        url: String,
-        source: String,
-        text: String,
-        warnings: Vec<String>,
-    }
-
     let mut pool = Vec::new();
     let mut pages_fetched = 0usize;
 
@@ -187,11 +186,18 @@ pub async fn answer_query(
             .map(|h| h.source.clone())
             .unwrap_or_else(|| "web".to_string());
 
-        if let Ok(page) = res {
+        if let Ok(page) = res
+            && (200..300).contains(&page.status)
+        {
             pages_fetched += 1;
             let paragraphs = split_evidence_passages(&page.markdown);
             for p in paragraphs {
                 pool.push(CandidatePassage {
+                    origin: if page.used_archive_fallback {
+                        Origin::Archive
+                    } else {
+                        Origin::Page
+                    },
                     title: page.title.clone(),
                     url: page.final_url.clone(),
                     source: hit_source.clone(),
@@ -203,6 +209,7 @@ pub async fn answer_query(
             && !hit.snippet.trim().is_empty()
         {
             pool.push(CandidatePassage {
+                origin: Origin::SearchSnippet,
                 title: hit.title.clone(),
                 url: hit.url.clone(),
                 source: hit.source.clone(),
@@ -219,26 +226,10 @@ pub async fn answer_query(
     );
 
     let mut citations = Vec::new();
-    let mut per_url_count: HashMap<String, usize> = HashMap::new();
-    let mut seen_passages = HashSet::new();
-
-    for (idx, score) in scored_indices {
-        if citations.len() >= opts.max_passages.clamp(1, 16) {
-            break;
-        }
+    for (idx, score, passage) in
+        evidence::select(&pool, &scored_indices, opts.max_passages.clamp(1, 16))
+    {
         let cand = &pool[idx];
-        let count = per_url_count.entry(cand.url.clone()).or_insert(0);
-        if *count >= 2 {
-            continue;
-        }
-        // Compare what the reader can see. A shared introduction, a changed
-        // decimal point or a different script can carry a different finding.
-        let passage = sanitize_external_text(&cand.text, 700);
-        let key = passage.split_whitespace().collect::<Vec<_>>().join(" ");
-        if key.is_empty() || !seen_passages.insert(key) {
-            continue;
-        }
-
         // Fast SIMD prompt-injection check on every selected passage.
         let mut warnings = cand.warnings.clone();
         let scan = scan_bytes_with_options(cand.text.as_bytes(), "passage.txt", None, false);
@@ -248,10 +239,9 @@ pub async fn answer_query(
                 warnings.push(label);
             }
         }
-
-        *count += 1;
         citations.push(CitedPassage {
             citation_id: citations.len() + 1,
+            origin: cand.origin,
             title: sanitize_external_text(&cand.title, 200),
             url: cand.url.clone(),
             source: cand.source.clone(),
@@ -260,31 +250,18 @@ pub async fn answer_query(
             injection_warnings: warnings,
         });
     }
-
-    let mut md = format!("# Grounded Evidence Brief: {query}\n\n");
-    if citations.is_empty() {
-        md.push_str("No verifiable evidence passages were extracted for this query.\n");
-    } else {
-        md.push_str("## Key Cited Findings\n\n");
-        for c in &citations {
-            md.push_str(&format!(
-                "- **[{}]** ({}): {}\n",
-                c.citation_id, c.title, c.passage
-            ));
-        }
-        md.push_str("\n## Sources\n\n");
-        let mut printed_urls = HashSet::new();
-        for c in &citations {
-            if printed_urls.insert(c.url.as_str()) {
-                md.push_str(&format!("[{}] {}: {}\n", c.citation_id, c.title, c.url));
-            }
-        }
-    }
+    let check = evidence::check(
+        &citations,
+        search.diagnostics.iter().filter(|d| !d.ok).count(),
+        urls.len() - pages_fetched,
+    );
+    let md = evidence::render(query, &citations, &check);
 
     Ok(AnswerBrief {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         query: query.to_string(),
         summary_markdown: md,
+        evidence_check: Some(check),
         citations,
         sources_searched: search.diagnostics.len(),
         pages_fetched,
@@ -567,7 +544,11 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             // Slice long paragraphs cleanly on sentence boundaries.
             let mut cur = String::new();
             for sentence in cleaned.split_inclusive(['.', '!', '?']) {
-                if cur.len() + sentence.len() > 500 && cur.len() >= 80 {
+                // Only split on a real gap. A period may be part of a decimal or identifier.
+                if sentence.starts_with(char::is_whitespace)
+                    && cur.len() + sentence.len() > 500
+                    && cur.len() >= 80
+                {
                     let trimmed = cur.trim();
                     if !is_toc_or_boilerplate_passage(trimmed) {
                         out.push(trimmed.to_string());
@@ -575,7 +556,6 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                     cur.clear();
                 }
                 cur.push_str(sentence);
-                cur.push(' ');
             }
             let trimmed = cur.trim();
             if trimmed.len() >= 45 && !is_toc_or_boilerplate_passage(trimmed) {

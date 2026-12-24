@@ -349,7 +349,13 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss search` fans out concurrently across engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), a polite per-host rate limiter with `Retry-After` backoff (0 ms overhead on the first request to a host), an adaptive circuit breaker, bounded owner-only disk+memory TTL caching (`--no-cache`, `LSS_NO_CACHE=1`, or `lss cache clear`), Reciprocal Rank Fusion plus lexical query-token coverage scoring, query operators (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`), live BM25 passage `--highlights`, and `--hidden-gems`.
 
-`lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Check the source before relying on a quote. `lss similar` finds related pages outside the seed domain by default.
+`lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Use `lss similar` to find related pages outside the seed domain by default.
+
+**Check a claim.** Start with the original record. For example, try `lss answer "leap second announcement" --include-domains iers.org --json`. Then widen the search and check whether other reports cite the same announcement. Compare dates, definitions, units and corrections.
+
+- Check each citation’s `origin`. A `page` is a successful read, `archive` indicates archive recovery, and `search_snippet` is an unverified lead from the index. A successful read alone tells you nothing about accuracy.
+- Inspect `evidence_check` for failed sources, unavailable pages and snippet-only results. The first pass favors different hosts. Multiple sites can repeat one story. Identical excerpts with different spacing appear once.
+- Review `comparisons` against both linked sources. Up to eight pairs of displayed excerpts can be flagged when one number changes or one adds “not” after a common English auxiliary verb. Formatting changes can trigger a flag. Paraphrases and other differences can be missed. A missing flag does not establish agreement.
 
 `lss research` runs a multi-wave autonomous research loop: a wide sweep across web, community, and primary archives, followed by orthogonal Wave-2 pivot queries, optional Liquid `d1-Omni-2B` reranking, and parallel Markdown crawling of the top sources.
 

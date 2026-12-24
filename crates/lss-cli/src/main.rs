@@ -135,7 +135,7 @@ Use lss local events models to see the offline model files and their checksums."
         highlights: bool,
     },
 
-    /// Search the web and return relevant passages with numbered citations
+    /// Search the web and compare cited passages. Unverified snippets are labeled separately
     Answer {
         query: String,
         #[arg(long, short, default_value = "web")]
@@ -1232,7 +1232,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&brief).unwrap());
             } else {
                 println!(
-                    "Grounded brief ready in {}ms ({} citations from {} pages)\n\n{}",
+                    "Evidence brief ready in {}ms ({} excerpts, {} successful page reads)\n\n{}",
                     brief.elapsed_ms,
                     brief.citations.len(),
                     brief.pages_fetched,
