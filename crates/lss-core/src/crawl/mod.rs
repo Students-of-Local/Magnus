@@ -981,5 +981,12 @@ mod tests {
         task.abort();
         assert_eq!(result.pages_crawled, 1);
         assert_eq!(result.pages_failed, 2);
+        assert_eq!(result.errors.len(), 2);
+        for (index, error) in result.errors.iter().enumerate() {
+            assert!(
+                error.starts_with(&format!("{root}bad/{index}: ")),
+                "{error}"
+            );
+        }
     }
 }
