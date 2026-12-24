@@ -194,11 +194,7 @@ pub async fn answer_query(
             let paragraphs = split_evidence_passages(&page.markdown);
             for p in paragraphs {
                 pool.push(CandidatePassage {
-                    origin: if page.used_archive_fallback {
-                        Origin::Archive
-                    } else {
-                        Origin::Page
-                    },
+                    origin: Origin::from_read(&page),
                     title: page.title.clone(),
                     url: page.final_url.clone(),
                     source: hit_source.clone(),
@@ -220,13 +216,12 @@ pub async fn answer_query(
         }
     }
 
-    // Score every candidate passage against the query with Okapi BM25.
-    let visible: Vec<_> = pool.iter().map(|c| visible_prose(&c.text)).collect();
-    let scored_indices = rank_passages_bm25(
+    let displayed: Vec<_> = pool.iter().map(|c| evidence::excerpt(&c.text)).collect();
+    let visible: Vec<_> = displayed.iter().map(|p| visible_prose(p)).collect();
+    let scored_indices = evidence::rank(
         query,
         &visible.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
     );
-
     let mut citations = Vec::new();
     for (idx, score, passage) in
         evidence::select(&pool, &scored_indices, opts.max_passages.clamp(1, 16))
@@ -461,7 +456,18 @@ fn has_reading_unit(number_and_unit: &str) -> bool {
 }
 
 // Use link labels for matching. Preserve the original links in cited passages and scans.
-fn visible_prose(mut text: &str) -> Cow<'_, str> {
+fn visible_prose(text: &str) -> String {
+    static BOLD: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\*\*([^*]+)\*\*").unwrap());
+    let plain = inline_links(text, 0);
+    BOLD.replace_all(&plain, "$1")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// A destination costs extra characters. Preserve it only if the entire visible text still fits.
+fn inline_links(mut text: &str, mut spare: usize) -> Cow<'_, str> {
     if !text.contains("](") {
         return Cow::Borrowed(text);
     }
@@ -474,10 +480,7 @@ fn visible_prose(mut text: &str) -> Cow<'_, str> {
             continue;
         };
         out.push_str(prefix);
-        if out.ends_with(char::is_alphanumeric) && name.starts_with(char::is_alphanumeric) {
-            out.push(' ');
-        }
-        out.push_str(name);
+        let link = &text[prefix.len()..];
         // Balance parentheses in links and drop an unfinished destination at the excerpt limit.
         let mut depth = 1usize;
         text = "";
@@ -485,17 +488,21 @@ fn visible_prose(mut text: &str) -> Cow<'_, str> {
             match c {
                 '(' => depth += 1,
                 ')' if depth == 1 => {
+                    depth = 0;
                     text = &dest[i + 1..];
-                    if name.ends_with(char::is_alphanumeric)
-                        && text.starts_with(char::is_alphanumeric)
-                    {
-                        out.push(' ');
-                    }
                     break;
                 }
                 ')' => depth -= 1,
                 _ => {}
             }
+        }
+        let raw = &link[..link.len() - text.len()];
+        let cost = raw.chars().count() - name.chars().count();
+        if cost <= spare && depth == 0 {
+            out.push_str(raw);
+            spare -= cost;
+        } else {
+            out.push_str(name);
         }
     }
     out.push_str(text);
@@ -786,7 +793,11 @@ mod tests {
     #[test]
     fn link_targets_are_separate_from_the_claim() {
         assert_eq!(
-            visible_prose("A[river](https://a/(b))[level](/c)rose 3.2 cm."),
+            visible_prose("Re[ser](/a)voir rose 3[2](/b) [c](/c)m"),
+            "Reservoir rose 32 cm"
+        );
+        assert_eq!(
+            visible_prose("A [river](https://a/(b)) [level](/c) rose 3.2 cm."),
             "A river level rose 3.2 cm."
         );
         assert_eq!(

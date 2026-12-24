@@ -19,6 +19,16 @@ pub enum Origin {
     SearchSnippet,
 }
 
+impl Origin {
+    pub(super) fn from_read(page: &crate::types::ScrapeResult) -> Self {
+        if page.used_archive_fallback {
+            Self::Archive
+        } else {
+            Self::Page
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Difference {
@@ -51,6 +61,49 @@ pub(super) struct CandidatePassage {
     pub warnings: Vec<String>,
 }
 
+pub(super) fn rank(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
+    // Copies share corpus statistics. Keep each candidate available for host selection.
+    let mut unique = Vec::new();
+    let mut copies = HashMap::new();
+    for (i, &text) in docs.iter().enumerate() {
+        copies
+            .entry(text)
+            .or_insert_with(|| {
+                unique.push(text);
+                Vec::new()
+            })
+            .push(i);
+    }
+    let mut scores = vec![0.0; docs.len()];
+    for (group, score) in super::rank_passages_bm25(query, &unique) {
+        for &i in &copies[unique[group]] {
+            scores[i] = score;
+        }
+    }
+    let mut ranked: Vec<_> = scores
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| *s > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked
+}
+
+pub(super) fn excerpt(text: &str) -> String {
+    let clean = sanitize_external_text(text, 20_000);
+    if clean.chars().nth(700).is_none() {
+        return clean;
+    }
+    let plain = super::inline_links(&clean, 0);
+    let size = plain.chars().count();
+    if size <= 700 {
+        return super::inline_links(&clean, 700 - size).into_owned();
+    }
+    let end = plain.char_indices().nth(699).unwrap().0;
+    let boundary = plain[..end].rfind(char::is_whitespace).unwrap_or(end);
+    format!("{}…", &plain[..boundary])
+}
+
 // Preserve rank within each pass. A repeated excerpt cannot use up a host's first slot.
 pub(super) fn select(
     pool: &[CandidatePassage],
@@ -75,20 +128,8 @@ pub(super) fn select(
             if first && hosts.contains(&key) {
                 continue;
             }
-            let mut passage = sanitize_external_text(&c.text, 701);
-            let mut tail = passage.char_indices().skip(699);
-            if let Some((end, _)) = tail.next()
-                && tail.next().is_some()
-            {
-                // Avoid displaying a partial measurement at the excerpt boundary.
-                let boundary = passage[..end].rfind(char::is_whitespace).unwrap_or(end);
-                passage.truncate(boundary);
-                passage.push('…');
-            }
-            let text = visible_prose(&passage)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let passage = excerpt(&c.text);
+            let text = visible_prose(&passage);
             if text.is_empty() || !seen.insert(text) {
                 continue;
             }
@@ -141,6 +182,13 @@ fn difference(a: &[&str], b: &[&str]) -> Option<Difference> {
                 | "did"
                 | "can"
                 | "will"
+                | "shall"
+                | "could"
+                | "would"
+                | "should"
+                | "must"
+                | "might"
+                | "may"
                 | "has"
                 | "have"
                 | "had"
@@ -269,7 +317,7 @@ mod tests {
             ("unread", "rumor"),
             ("a", "first account"),
             ("www.a", "followup"),
-            ("b", "first   [account](https://b.example/copy/1)"),
+            ("b", "**first**   [account](https://b.example/copy/1)"),
             ("b", "another report"),
             ("b", "second report"),
             ("b", "third report"),
@@ -295,6 +343,51 @@ mod tests {
             select(&clipped, &ranked, 1)[0].2,
             format!("{}…", "x".repeat(696))
         );
+    }
+
+    #[test]
+    fn a_copy_cannot_change_the_first_result_or_its_score() {
+        let docs = ["Reservoir report", "Bridge report", "Reservoir report"];
+        let orig = rank("reservoir bridge", &docs[..2]);
+        let copies = rank("reservoir bridge", &docs);
+        assert_eq!(orig[0], copies[0]);
+        assert_eq!(orig[1], *copies.iter().find(|pair| pair.0 == 1).unwrap());
+    }
+
+    #[test]
+    fn one_slot_retains_the_reading_past_a_long_link() {
+        let pool = [CandidatePassage {
+            origin: Origin::Page,
+            title: String::new(),
+            source: String::new(),
+            warnings: vec![],
+            url: "https://a.example/".into(),
+            text: format!(
+                "The [reservoir](https://example.org/{}) rose 3.20 cm in [April](/reports).",
+                "x".repeat(720)
+            ),
+        }];
+        let chosen = select(&pool, &[(0, 1.0)], 1);
+        assert_eq!(
+            chosen[0].2,
+            "The reservoir rose 3.20 cm in [April](/reports)."
+        );
+    }
+
+    #[test]
+    fn modal_negations_are_symmetric() {
+        for verb in ["must", "should", "may", "could", "would", "might", "shall"] {
+            let a = format!("The gate {verb} remain closed.");
+            let b = format!("The gate {verb} not remain closed.");
+            assert_eq!(
+                difference(&tokens(&a), &tokens(&b)),
+                Some(Difference::Negation)
+            );
+            assert_eq!(
+                difference(&tokens(&b), &tokens(&a)),
+                Some(Difference::Negation)
+            );
+        }
     }
 
     #[test]
@@ -324,7 +417,16 @@ mod tests {
         assert!(legacy.evidence_check.is_none());
         let mut row = legacy.citations.pop().unwrap();
         assert_eq!(row.origin, Origin::Unknown);
-        row.origin = Origin::Archive;
+        let mut page: crate::types::ScrapeResult = serde_json::from_value(serde_json::json!({
+            "url":"https://a.example", "final_url":"https://b.example", "status":200, "title":"Survey",
+            "markdown":"Rise 1 cm", "content_type":"text/plain", "links":[], "media":[], "fetch_tier":"http",
+            "safety_notice":"untrusted","untrusted_source":true, "elapsed_ms":0, "js_heavy_detected":false,
+            "used_browser_fallback":false, "used_archive_fallback":false
+        })).unwrap();
+        assert_eq!(Origin::from_read(&page), Origin::Page);
+        page.used_archive_fallback = true;
+        row.origin = Origin::from_read(&page);
+        assert_eq!(serde_json::to_value(row.origin).unwrap(), "archive");
         row.injection_warnings.push("screened".into());
         let rows: Vec<_> = [
             "A 1", "A 2", "A 3", "A 4", "B 1", "B 2", "C 1", "C 2", "D 1", "D 2",
