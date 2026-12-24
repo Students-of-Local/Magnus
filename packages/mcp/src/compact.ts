@@ -60,6 +60,7 @@ const sources = {
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
   goodreads: ["builtin:goodreads"],
+  prs: ["builtin:prs"], tests: ["builtin:tests"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
@@ -166,7 +167,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site language (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("prs/tests: owner/repo words. us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics (en:ja)") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -174,11 +175,12 @@ export function compactTools(server: McpServer, client: LssClient) {
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast && !kind ? 1200 : catalog || kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -209,6 +211,18 @@ export function compactTools(server: McpServer, client: LssClient) {
                 /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
           }
           const blob = h.meta?.blob_sha;
+          if (repo) {
+            const prefix = "https://github.com/" + repo + "/";
+            if (!/^[a-zA-Z0-9-]{1,39}\/[\w.-]{1,100}$/.test(repo) || /\/\.{1,2}$/.test(repo)
+                || h.source !== selected[0] || !h.url.startsWith(prefix)) continue;
+            const suffix = h.url.slice(prefix.length);
+            if (kind === "tests") {
+              if (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob) || !/^blob\/[a-f0-9]{40}\/[^?#\\\s]+$/.test(suffix)
+                  || new URL(h.url).href !== h.url) continue;
+              try { if (decodeURIComponent(suffix.slice(46)) !== h.title) continue; } catch { continue; }
+            } else if (!/^pull\/[1-9]\d*$/.test(suffix) || suffix !== "pull/" + h.meta?.number ||
+              !Number.isSafeInteger(h.meta?.number) || !z.enum(["open", "merged", "closed"]).safeParse(h.meta?.state).success) continue;
+          }
           if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
             (kind === "standards" && !standardMatches(query, h.url)) ||
             (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
@@ -225,7 +239,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = kind === "us_help" ? {} : opportunity ? {
+          const details = kind === "tests" ? { blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -257,7 +271,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
-          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          const lead = { title: repo || catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
