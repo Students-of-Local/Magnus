@@ -1,6 +1,6 @@
 mod omni;
 mod podcast;
-pub use omni::rank;
+pub use omni::{VideoWindow, rank, video_window};
 mod sound;
 mod visual;
 pub use visual::{Start, similar, similar_from};

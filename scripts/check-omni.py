@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import runpy
 import socket
+import subprocess
 import tempfile
 from threading import Thread
 import wave
 
 fixtures = runpy.run_path("scripts/check-frames.py")
 search, ff = fixtures["search"], fixtures["ff"]
-calls, visits = [], []
+calls, visits, patches = [], [], []
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -54,6 +55,19 @@ class Fixture(BaseHTTPRequestHandler):
         else:
             assert kind == "data:image/jpeg;base64" and raw.startswith(b"\xff\xd8")
         calls.append(audio)
+        if self.mode == "patch":
+            # Score the received pixels independently of frame number or request order.
+            pixels = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-threads", "1", "-f", "mjpeg", "-i", "pipe:0",
+                 "-vf", "scale=16:16,format=gray", "-f", "rawvideo", "-"], input=raw)
+            assert len(pixels) == 256
+            bright = sum(p > 128 for p in pixels)
+            patches.append(bright)
+            if len(patches) % 8 == 2:
+                self.reply(dict(answers={}))
+            else:
+                self.reply(dict(answers=dict(match=dict(type="noul", noul=.98 if 0 < bright < 100 else .1))))
+            return
         if self.mode == "partial" and audio:
             self.send_error(503)
             return
@@ -110,6 +124,43 @@ def test_limits(photo, alias, video):
         assert f"{2*n-8} skipped samples" in result["warnings"][0]
 
 
+def test_window(d):
+    Fixture.mode = "patch"
+    video = d / "patch.mkv"
+    ff("-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=251", "-vf",
+       r"drawbox=c=white:t=fill:enable=eq(n\,1)+eq(n\,2509),"
+       r"drawbox=x=24:y=24:w=12:h=12:c=white:t=fill:enable=eq(n\,2331),setpts=PTS+5*gte(N\,2200)",
+       "-fps_mode", "passthrough", "-c:v", "ffv1", video)
+    video.with_name("patch.mkv.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:00.500\npatch")
+    visits.clear()
+    search("patch", [video, video], "d1", start_frame=0, reject="exactly one video")
+    search("patch", [video], "d1", start_frame=2147483648, reject="2147483647")
+    assert not visits
+    for offset, next_frame in [(0, 1800), (1, 1801), (709, 2509), (710, None), (1800, None)]:
+        patches.clear()
+        result = search("patch", [video], "d1", start_frame=offset)
+        window = result["video_window"]
+        chosen = window["selected_frames"]
+        assert window["start_frame"] == offset and window["next_frame"] == next_frame
+        assert window["inspected_frames"] == min(1800, 2510-offset)
+        assert len(patches) == 16 and len(set(chosen)) == 8 and 1 not in chosen
+        assert window["scored_frames"] == chosen[:1]+chosen[2:]
+        assert all(offset <= f < min(2510, offset+1800) for f in chosen)
+        assert any("could not be scored" in w for w in result["warnings"])
+        if offset <= 709:
+            assert max(patches) < 100, patches
+        if offset < 709:
+            assert result["items"] == [], result
+        else:
+            hit, = result["items"]
+            assert (hit["frame"], hit["pts_us"]) == (2331, 233600000), result
+    Fixture.mode = "wrong"
+    search("patch", [video], "d1", start_frame=0, reject="unavailable")
+    Fixture.mode = "normal"
+    search("patch", [video], "d1", start_frame=2510, reject="No eligible")
+    search("patch", [d / "short1.mkv"], "d1", start_frame=0, reject="No eligible")
+
+
 def check(d, server):
     photo, video, audio = [d / name for name in ["surf.jpg", "b.mkv", "c.wav"]]
     for src, path in [("color=red:s=64x64:d=0.04", photo), ("color=blue:s=80x80:r=5:d=3", video),
@@ -148,6 +199,7 @@ def check(d, server):
     test_models(photo, audio)
     test_short_video(d)
     test_partial(video, audio)
+    test_window(d)
     assert set(visits) == {"/v1/models", "/v1/systemone"}
     os.environ["LSS_LIQUID_URL"] += "/not-an-origin"
     visits.clear()

@@ -12,8 +12,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-const PIXELS: usize = 16 * 16 * 3;
-const FRAMES: usize = 1800;
+pub(super) const PIXELS: usize = 16 * 16 * 3;
+pub(super) const FRAMES: usize = 1800;
 
 /// Pass only an open, seekable local descriptor. No filename expansion, URL or playlist input.
 pub(super) async fn decode(
@@ -29,6 +29,27 @@ pub(super) async fn decode(
 pub(super) async fn decode_window(
     bin: &str,
     path: &Path,
+    args: &[&str],
+    bytes: usize,
+    deadline: Instant,
+    shifted: bool,
+) -> Option<(Vec<u8>, String)> {
+    decode_file(
+        bin,
+        path,
+        File::open(path).ok()?,
+        args,
+        bytes,
+        deadline,
+        shifted,
+    )
+    .await
+}
+
+pub(super) async fn decode_file(
+    bin: &str,
+    path: &Path,
+    file: File,
     args: &[&str],
     bytes: usize,
     deadline: Instant,
@@ -66,7 +87,7 @@ pub(super) async fn decode_window(
         .args(["-i", "fd:"])
         .args(args)
         .arg("pipe:1")
-        .stdin(File::open(path).ok()?)
+        .stdin(file)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -95,6 +116,17 @@ async fn frames(
     skip: u32,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
+    grids(bin, path, File::open(path).ok()?, count, skip, until).await
+}
+
+pub(super) async fn grids(
+    bin: &str,
+    path: &Path,
+    file: File,
+    count: usize,
+    skip: u32,
+    until: Instant,
+) -> Option<(Vec<u8>, Vec<i64>)> {
     let scale = "format=rgb24,scale=16:16:flags=area,format=rgb24";
     // trim keeps the original PTS, including gaps in variable-rate recordings.
     let filter = if skip == 0 {
@@ -102,9 +134,10 @@ async fn frames(
     } else {
         format!("trim=start_frame={skip},{scale}")
     };
-    let (data, log) = decode_window(
+    let (data, log) = decode_file(
         bin,
         path,
+        file,
         &[
             "-map",
             "0:V:0",
