@@ -3,7 +3,7 @@ pub mod markdown;
 
 use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::Instant;
 use url::Url;
 
@@ -532,42 +532,21 @@ pub async fn crawl_site(
     let max_pages = opts.max_pages.clamp(1, 200);
     let concurrency = opts.concurrency.clamp(1, 16);
 
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(normalize_crawl_url(&root));
-    queue.push_back((root.to_string(), 0usize));
-
+    // Reserve distinct targets before fetching, including those that fail.
+    let mut visited = HashSet::from([normalize_crawl_url(&root)]);
+    let mut level = vec![root.to_string()];
     let mut pages = Vec::new();
     let mut errors = Vec::new();
 
-    // Reserve one slot per distinct scheduled target, including failures.
-    // Thus visited and the pending queue never exceed max_pages.
-    while !queue.is_empty() {
-        let batch_size = queue.len().min(concurrency);
-        let mut batch = Vec::with_capacity(batch_size);
-        for _ in 0..batch_size {
-            if let Some(item) = queue.pop_front() {
-                batch.push(item);
-            }
+    // Refill slots across all siblings, then admit children in discovery
+    // order so response times never decide which links fit the page budget.
+    for depth in 0..=opts.max_depth {
+        if level.is_empty() {
+            break;
         }
-
-        let results = stream::iter(batch)
-            .map(|(u, depth)| {
-                let cfg_ref = cfg;
-                let scrape_opts = opts.scrape.clone();
-                async move {
-                    (
-                        u.clone(),
-                        depth,
-                        scrape_url(&u, cfg_ref, proxy_pool, &scrape_opts).await,
-                    )
-                }
-            })
-            .buffer_unordered(concurrency)
-            .collect::<Vec<_>>()
-            .await;
-
-        for (u, depth, res) in results {
+        let results = scrape_batch(&level, concurrency, cfg, proxy_pool, &opts.scrape).await;
+        level.clear();
+        for res in results {
             match res {
                 Ok(page) => {
                     if depth < opts.max_depth {
@@ -594,14 +573,14 @@ pub async fn crawl_site(
                                 }
                                 let norm = normalize_crawl_url(&parsed);
                                 if visited.insert(norm) {
-                                    queue.push_back((parsed.to_string(), depth + 1));
+                                    level.push(parsed.to_string());
                                 }
                             }
                         }
                     }
                     pages.push(page);
                 }
-                Err(e) => errors.push(format!("{u}: {e}")),
+                Err(e) => errors.push(e),
             }
         }
     }
@@ -850,6 +829,124 @@ mod tests {
             article.markdown.contains("Folio Seven") && !article.markdown.contains("discard me")
         );
         assert!(!article.js_heavy_detected);
+    }
+
+    #[tokio::test]
+    async fn crawl_refills_sibling_slots_before_advancing_depth() {
+        use axum::extract::Path;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://{addr}/");
+        let port = addr.port();
+        let slow_started = Arc::new(Notify::new());
+        let release_slow = Arc::new(Notify::new());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                get(move || async move {
+                    Html(format!(
+                        r#"<a href="/outside">outside</a>
+                        <a href="/docs/skip">excluded</a>
+                        <a href="http://localhost:{port}/docs/off">other host</a>
+                        <a href="/docs/slow">slow</a>
+                        <a href="/docs/fast">fast</a>
+                        <a href="/docs/fast#again">duplicate</a>
+                        <a href="/docs/third">third</a>"#
+                    ))
+                }),
+            )
+            .route(
+                "/docs/{name}",
+                get(move |Path(name): Path<String>| async move {
+                    let record = |event| log.lock().unwrap().push(event);
+                    Html(match name.as_str() {
+                        "slow" => {
+                            record("slow started");
+                            slow_started.notify_one();
+                            release_slow.notified().await;
+                            record("slow finished");
+                            r#"<a href="/docs/one">one</a>"#
+                        }
+                        "fast" => {
+                            record("fast started");
+                            slow_started.notified().await;
+                            record("fast finished");
+                            r#"<a href="/docs/two">two</a>"#
+                        }
+                        "third" => {
+                            record("third started");
+                            record("third finished");
+                            release_slow.notify_one();
+                            "third"
+                        }
+                        _ => {
+                            record("child");
+                            r#"<a href="/docs/too-deep">another level</a>"#
+                        }
+                    })
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        let mut opts = CrawlOptions {
+            concurrency: 2,
+            max_depth: 2,
+            include_prefix: Some("/docs/".into()),
+            exclude_prefix: Some("/docs/skip".into()),
+            ..Default::default()
+        };
+        opts.scrape.fallback_archive = false;
+
+        // One spare slot tests admission order. Extra room tests the depth bound.
+        for max_pages in [5, 10] {
+            opts.max_pages = max_pages;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                crawl_site(&root, &cfg, None, &opts),
+            )
+            .await
+            .expect("the third sibling must run while the first is waiting")
+            .unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let paths: Vec<_> = result
+                .pages
+                .iter()
+                .map(|page| page.url.strip_prefix(&root).unwrap())
+                .collect();
+            let expected = [
+                "",
+                "docs/slow",
+                "docs/fast",
+                "docs/third",
+                "docs/one",
+                "docs/two",
+            ];
+            assert_eq!(paths, &expected[..max_pages.min(expected.len())]);
+
+            let mut trace = std::mem::take(&mut *events.lock().unwrap());
+            // Either sibling can arrive first. Exactly two must overlap.
+            trace[..2].sort_unstable();
+            assert_eq!(
+                &trace[..6],
+                [
+                    "fast started",
+                    "slow started",
+                    "fast finished",
+                    "third started",
+                    "third finished",
+                    "slow finished",
+                ]
+            );
+            assert_eq!(&trace[6..], vec!["child"; paths.len() - 4]);
+        }
+        task.abort();
     }
 
     #[tokio::test]
