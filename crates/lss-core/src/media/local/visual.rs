@@ -34,22 +34,13 @@ pub(super) async fn decode_window(
     deadline: Instant,
     shifted: bool,
 ) -> Option<(Vec<u8>, String)> {
-    decode_file(
-        bin,
-        path,
-        File::open(path).ok()?,
-        args,
-        bytes,
-        deadline,
-        shifted,
-    )
-    .await
+    decode_file(bin, path, None, args, bytes, deadline, shifted).await
 }
 
 pub(super) async fn decode_file(
     bin: &str,
     path: &Path,
-    file: File,
+    source: Option<&File>,
     args: &[&str],
     bytes: usize,
     deadline: Instant,
@@ -61,6 +52,11 @@ pub(super) async fn decode_file(
         "video" => "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
         "audio" => "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2",
         _ => return None,
+    };
+    // Focused video windows keep the source timeline across both passes.
+    let file = match source {
+        Some(input) => input.try_clone().ok()?,
+        None => File::open(path).ok()?,
     };
     let mut child = Command::new(bin)
         .env_remove("FFREPORT")
@@ -79,7 +75,8 @@ pub(super) async fn decode_file(
             formats,
         ])
         // A format change must not reset trim's decoded frame or sample counter.
-        .args(if shifted {
+        .args(source.map(|_| "-copyts"))
+        .args(if shifted || source.is_some() {
             &["-reinit_filter", "0"][..]
         } else {
             &[]
@@ -116,13 +113,13 @@ async fn frames(
     skip: u32,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    grids(bin, path, File::open(path).ok()?, count, skip, until).await
+    grids(bin, path, None, count, skip, until).await
 }
 
 pub(super) async fn grids(
     bin: &str,
     path: &Path,
-    file: File,
+    source: Option<&File>,
     count: usize,
     skip: u32,
     until: Instant,
@@ -137,7 +134,7 @@ pub(super) async fn grids(
     let (data, log) = decode_file(
         bin,
         path,
-        file,
+        source,
         &[
             "-map",
             "0:V:0",

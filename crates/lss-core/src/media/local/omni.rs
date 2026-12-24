@@ -235,7 +235,7 @@ async fn pictures(
     until: Instant,
     filter: &str,
     count: &str,
-    file: Option<File>,
+    file: Option<&File>,
 ) -> Option<Vec<(Hit, Vec<u8>)>> {
     let mut out = Vec::new();
     let args = [
@@ -260,12 +260,8 @@ async fn pictures(
         "-f",
         "image2pipe",
     ];
-    let (data, log) = match file {
-        Some(input) => {
-            visual::decode_file(bin, path, input, &args, 2 * 1048576, until, true).await?
-        }
-        None => decode(bin, path, &args, 1048576, until).await?,
-    };
+    let cap = if file.is_some() { 2 * 1048576 } else { 1048576 };
+    let (data, log) = visual::decode_file(bin, path, file, &args, cap, until, false).await?;
     let mut bytes = &data[..];
     for line in log.lines() {
         let mut fields = line.split_whitespace();
@@ -327,21 +323,27 @@ pub struct VideoWindow {
     next_frame: Option<usize>,
 }
 
+fn contrast(a: &[u8; PIXELS], b: &[u8; PIXELS]) -> u32 {
+    let mut peak = 0;
+    let mut total = 0;
+    for (x, y) in a.iter().zip(b) {
+        let delta = u32::from(x.abs_diff(*y));
+        peak = peak.max(delta);
+        total += delta;
+    }
+    total + 96 * peak
+}
+
 // Reserve half the budget for changes, including a small moving region.
 // Fill the remaining slots by splitting the widest uncovered gaps.
 fn select(grids: &[[u8; PIXELS]], start: usize) -> Vec<usize> {
     let eligible = |&i: &usize| start + i != 1;
+    let radius = (grids.len() / 64).max(1);
     let mut changes = Vec::new();
     for (i, pair) in grids.windows(2).enumerate() {
-        let mut peak = 0;
-        let mut total = 0;
-        for (a, b) in pair[0].iter().zip(&pair[1]) {
-            let delta = u32::from(a.abs_diff(*b));
-            peak = peak.max(delta);
-            total += delta;
-        }
-        if peak > 0 && eligible(&(i + 1)) {
-            changes.push((std::cmp::Reverse(total + 96 * peak), i + 1));
+        let delta = contrast(&pair[0], &pair[1]);
+        if delta > 0 {
+            changes.push((std::cmp::Reverse(delta), i + 1));
         }
     }
     changes.sort_unstable();
@@ -354,8 +356,18 @@ fn select(grids: &[[u8; PIXELS]], start: usize) -> Vec<usize> {
             .unwrap_or(usize::MAX)
     };
     for (_, i) in changes {
-        if distance(i, &chosen) > (grids.len() / 64).max(1) {
-            chosen.push(i);
+        // The strongest edge may be the return to the background. Prefer
+        // the side that stands out from frames just outside this interval.
+        let left = &grids[(i - 1).saturating_sub(radius)];
+        let right = &grids[(i + radius).min(grids.len() - 1)];
+        let side = [i - 1, i]
+            .into_iter()
+            .filter(eligible)
+            .max_by_key(|&k| contrast(left, &grids[k]) + contrast(right, &grids[k]));
+        if let Some(frame) = side
+            && distance(frame, &chosen) > radius
+        {
+            chosen.push(frame);
             if chosen.len() == 4 {
                 break;
             }
@@ -395,22 +407,68 @@ fn aligned(images: &[(Hit, Vec<u8>)], selected: &[usize], start: usize, times: &
         })
 }
 
+struct VideoInput {
+    file: File,
+    before: std::fs::Metadata,
+}
+
+impl VideoInput {
+    fn open(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            File::from(open(path, flags, Mode::empty()).ok()?)
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            // Open the reparse point itself and deny write and delete sharing.
+            let f = File::options()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x00200000)
+                .open(path)
+                .ok()?;
+            if f.metadata().ok()?.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+            f
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = File::open(path).ok()?;
+        let before = file.metadata().ok()?;
+        before.is_file().then_some(Self { file, before })
+    }
+
+    fn unchanged(&self, path: &Path) -> Option<()> {
+        let now = path.symlink_metadata().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (now.dev(), now.ino()) != (self.before.dev(), self.before.ino()) {
+                return None;
+            }
+        }
+        (now.is_file()
+            && now.len() == self.before.len()
+            && now.modified().ok()? == self.before.modified().ok()?)
+        .then_some(())
+    }
+}
+
 async fn inspect_video(
     bin: &str,
     path: &Path,
+    mut input: VideoInput,
     start: usize,
     until: Instant,
 ) -> Option<(VideoWindow, Vec<(Hit, Vec<u8>)>)> {
-    // Both decodes use the same open file, even if the pathname is replaced.
-    let mut file = File::open(path).ok()?;
-    let before = file.metadata().ok()?;
-    if !before.is_file() {
-        return None;
-    }
+    input.unchanged(path)?;
     let (grids, times) = visual::grids(
         bin,
         path,
-        file.try_clone().ok()?,
+        Some(&input.file),
         FRAMES + 1,
         start as u32,
         until,
@@ -430,7 +488,7 @@ async fn inspect_video(
         .collect::<Vec<_>>()
         .join("+");
     let filter = format!("select='{terms}',scale=384:384:force_original_aspect_ratio=decrease");
-    file.rewind().ok()?;
+    input.file.rewind().ok()?;
     let images = pictures(
         bin,
         path,
@@ -438,14 +496,11 @@ async fn inspect_video(
         until,
         &filter,
         &selected.len().to_string(),
-        Some(file.try_clone().ok()?),
+        Some(&input.file),
     )
     .await?;
-    let after = file.metadata().ok()?;
-    if before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-        || !aligned(&images, &selected, start, &times)
-    {
+    input.unchanged(path)?;
+    if !aligned(&images, &selected, start, &times) {
         return None;
     }
     Some((
@@ -480,6 +535,8 @@ pub async fn video_window(
             "expected a local video, search terms up to 512 bytes, limit 1 to 25 and start frame through 2147483647",
         ));
     }
+    let input =
+        VideoInput::open(path).ok_or_else(|| invalid("Cannot open a regular local video"))?;
     let (client, url, _) = probe(&cfg.liquid.base_url)
         .await
         .filter(|(_, _, m)| m.as_array().is_some_and(|a| a.iter().any(|v| v == "image")))
@@ -487,11 +544,19 @@ pub async fn video_window(
             invalid("Local d1-Omni image decisions unavailable for this video window")
         })?;
     let until = Instant::now() + Duration::from_secs(15);
-    let (mut window, images) = inspect_video(&cfg.media.ffmpeg_bin, path, start as usize, until)
-        .await
-        .ok_or_else(|| {
-            invalid("No eligible video samples. Check the start frame, decoder, timeline and time budget")
-        })?;
+    let (mut window, images) = inspect_video(
+        &cfg.media.ffmpeg_bin,
+        path,
+        input,
+        start as usize,
+        until,
+    )
+    .await
+    .ok_or_else(|| {
+        invalid(
+            "No eligible video samples. Check the start frame, decoder, timeline and time budget",
+        )
+    })?;
     let mut hits = vec![];
     for (i, (mut hit, jpeg)) in images.into_iter().enumerate() {
         if jpeg.len() <= cfg.liquid.max_media_bytes
@@ -541,8 +606,36 @@ fn video_offsets_and_change_selection() {
     assert!(!aligned(&images, &[1801], 1800, &[0, 499_999]));
     assert!(!aligned(&images, &[1800], 1800, &[500_000]));
     assert!(!aligned(&[], &[1800], 1800, &[500_000]));
+    grids[1].fill(0);
+    grids[1648][218] = 200;
+    grids[1649][218] = 255;
+    let pulse = select(&grids, 0);
+    assert!(pulse.contains(&1648) || pulse.contains(&1649), "{pulse:?}");
+    assert_eq!(pulse.len(), 8);
+    assert!(!pulse.contains(&1));
     let max = i32::MAX as usize;
     assert_eq!(continuation(max - FRAMES, FRAMES + 1), Some(max));
     assert_eq!(continuation(max - FRAMES + 1, FRAMES + 1), None);
     assert_eq!(continuation(6, FRAMES), None);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn video_input_rejects_links_fifos_and_file_swaps() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("video.mkv");
+    let link = dir.path().join("link.mkv");
+    let pipe = dir.path().join("pipe.mkv");
+    fs::write(&path, b"abc").unwrap();
+    symlink(&path, &link).unwrap();
+    mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+    assert!(VideoInput::open(&link).is_none());
+    assert!(VideoInput::open(&pipe).is_none());
+    let input = VideoInput::open(&path).unwrap();
+    assert!(input.unchanged(&path).is_some());
+    fs::rename(&path, dir.path().join("old.mkv")).unwrap();
+    fs::write(&path, b"def").unwrap();
+    assert!(input.unchanged(&path).is_none());
 }

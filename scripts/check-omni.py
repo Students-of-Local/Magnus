@@ -19,6 +19,7 @@ calls, visits, patches = [], [], []
 
 class Fixture(BaseHTTPRequestHandler):
     mode = "normal"
+    swap = None
 
     def reply(self, obj):
         self.send_response(200)
@@ -28,6 +29,10 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         visits.append(self.path)
         assert self.path == "/v1/models"
+        if self.swap:
+            path, other = self.swap
+            path.rename(path.with_suffix(".old"))
+            path.symlink_to(other)
         if self.mode == "redirect":
             self.send_response(307)
             self.send_header("Location", "/forbidden")
@@ -124,6 +129,34 @@ def test_limits(photo, alias, video):
         assert f"{2*n-8} skipped samples" in result["warnings"][0]
 
 
+def test_source(d):
+    Fixture.mode = "normal"
+    shifted = d / "shifted.mkv"
+    ff("-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=1", "-vf", "setpts=PTS+10/TB",
+       "-fps_mode", "passthrough", "-c:v", "ffv1", shifted)
+    for start in (0, 4):
+        result = search("blue", [shifted], "d1", start_frame=start)
+        assert result["items"] and all(
+            h["pts_us"] == 10000000 + h["frame"] * 100000 for h in result["items"]
+        ), result
+
+
+def test_replace(d):
+    if os.name != "posix":
+        return
+    Fixture.mode = "normal"
+    video = d / "checked.mkv"
+    ff("-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=1", "-c:v", "ffv1", video)
+    Fixture.swap = video, d / "shifted.mkv"
+    count = len(calls)
+    try:
+        run = subprocess.run([fixtures["BIN"], "--json", "media", "find", "--d1",
+                              "--start-frame", "0", "blue", video], capture_output=True, timeout=20)
+        assert video.is_symlink() and run.returncode and len(calls) == count, run.stdout[:350]
+    finally:
+        Fixture.swap = None
+
+
 def test_window(d):
     Fixture.mode = "patch"
     video = d / "patch.mkv"
@@ -132,10 +165,10 @@ def test_window(d):
        r"drawbox=x=24:y=24:w=12:h=12:c=white:t=fill:enable=eq(n\,2331),setpts=PTS+5*gte(N\,2200)",
        "-fps_mode", "passthrough", "-c:v", "ffv1", video)
     video.with_name("patch.mkv.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:00.500\npatch")
-    visits.clear()
+    prior = len(visits)
     search("patch", [video, video], "d1", start_frame=0, reject="exactly one video")
     search("patch", [video], "d1", start_frame=2147483648, reject="2147483647")
-    assert not visits
+    assert len(visits) == prior
     for offset, next_frame in [(0, 1800), (1, 1801), (709, 2509), (710, None), (1800, None)]:
         patches.clear()
         result = search("patch", [video], "d1", start_frame=offset)
@@ -199,6 +232,8 @@ def check(d, server):
     test_models(photo, audio)
     test_short_video(d)
     test_partial(video, audio)
+    test_source(d)
+    test_replace(d)
     test_window(d)
     assert set(visits) == {"/v1/models", "/v1/systemone"}
     os.environ["LSS_LIQUID_URL"] += "/not-an-origin"
