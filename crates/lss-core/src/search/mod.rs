@@ -435,9 +435,14 @@ pub async fn meta_search(
             if opts.hidden_gems { "1" } else { "0" },
             if opts.rerank_with_liquid { "1" } else { "0" },
             if opts.with_highlights { "1" } else { "0" },
+            "coverage-v1",
+            &src_timeout.as_millis().to_string(),
         ],
     );
-    if !effective_no_cache && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id) {
+    if !effective_no_cache
+        && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id)
+        && complete_search(&hit, &sources)
+    {
         hit.cached = true;
         hit.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(hit);
@@ -890,7 +895,8 @@ pub async fn meta_search(
         }
     });
 
-    let (mut fused, diagnostics) = collect_sources(futures.collect(), &parsed_q, opts).await;
+    let (mut fused, diagnostics) =
+        collect_planned(futures.collect(), &sources, &parsed_q, opts).await;
 
     let reranked_with_liquid = finish_hits(
         &mut fused,
@@ -945,14 +951,24 @@ pub async fn meta_search(
         diagnostics,
     };
 
-    if !effective_no_cache
-        && !response.hits.is_empty()
-        && (!law_lookup(&opts.sources) || response.diagnostics.iter().all(|d| d.ok))
-    {
+    if !effective_no_cache && complete_search(&response, &sources) {
         cache::put_cached(&cache_id, &response, 900);
     }
 
     Ok(response)
+}
+
+// Plans are deduplicated. Matching every name also rules out duplicate diagnostics.
+fn complete_search(response: &SearchResponse, sources: &[String]) -> bool {
+    !response.hits.is_empty()
+        && !sources.is_empty()
+        && response.diagnostics.len() == sources.len()
+        && sources.iter().all(|name| {
+            response
+                .diagnostics
+                .iter()
+                .any(|d| &d.source == name && d.ok && d.error.is_none())
+        })
 }
 
 async fn finish_hits(
@@ -1005,6 +1021,44 @@ fn screen_hits(hits: &mut [SearchHit]) {
     }
 }
 
+async fn collect_planned(
+    pending: FuturesUnordered<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
+    sources: &[String],
+    parsed_q: &operators::ParsedQuery,
+    opts: &SearchOptions,
+) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+    let started = Instant::now();
+    let (hits, mut diagnostics) = collect_sources(pending, parsed_q, opts).await;
+    // Only the streaming grace cutoff can leave futures unreported. Attribute
+    // those to the expanded plan, never to hit labels or completion positions.
+    let completed = diagnostics.len();
+    if completed < sources.len() {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        for (i, name) in sources.iter().enumerate() {
+            if diagnostics[..completed].iter().any(|d| &d.source == name) {
+                continue;
+            }
+            let safe_id = (1..=48).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            let source = if safe_id || youtube::route(name, true) {
+                name.clone()
+            } else {
+                format!("source #{}", i + 1)
+            };
+            diagnostics.push(SourceDiagnostic {
+                source,
+                ok: false,
+                elapsed_ms,
+                hit_count: 0,
+                error: Some("Coverage incomplete: search grace period expired.".into()),
+            });
+        }
+    }
+    (hits, diagnostics)
+}
+
 async fn collect_sources(
     mut pending: FuturesUnordered<impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
     parsed_q: &operators::ParsedQuery,
@@ -1017,9 +1071,17 @@ async fn collect_sources(
     let mut by_key = HashMap::new();
     let mut diagnostics = Vec::new();
     let mut grace_deadline: Option<tokio::time::Instant> = None;
+    // The provider timeout still bounds arXiv. Run the grace clock concurrently
+    // so a late paper or timeout does not buy other sources a second grace.
+    let mut await_arxiv = opts.sources.iter().any(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "arxiv" | "papers" | "academic"
+        )
+    });
 
     loop {
-        let next_item = if let Some(deadline) = grace_deadline {
+        let next_item = if let Some(deadline) = grace_deadline.filter(|_| !await_arxiv) {
             match tokio::time::timeout_at(deadline, pending.next()).await {
                 Ok(item) => item,
                 Err(_) => break,
@@ -1052,6 +1114,7 @@ async fn collect_sources(
         } else {
             add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
         }
+        await_arxiv &= diag.source != "arxiv";
         diagnostics.push(diag);
 
         if grace_deadline.is_none()
@@ -1509,6 +1572,7 @@ mod tests {
         query: &str,
         responses: Vec<(u64, Vec<SearchHit>)>,
     ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
+        let plan: Vec<_> = (0..responses.len()).map(|i| i.to_string()).collect();
         let pending = responses
             .into_iter()
             .enumerate()
@@ -1529,7 +1593,7 @@ mod tests {
             limit: 2,
             ..Default::default()
         };
-        collect_sources(pending, &parsed, &opts).await
+        collect_planned(pending, &plan, &parsed, &opts).await
     }
 
     #[tokio::test]
@@ -1626,28 +1690,82 @@ mod tests {
             filetype: Some("pdf".into()),
             ..Default::default()
         };
-        let cfg = Config::default();
-        let cold = meta_search("map", &cfg, None, &opts).await.unwrap();
-        assert!(!cold.cached);
-        let key = |filters: &[&str]| {
-            let parts = [&["map", "fixture", "12", ""][..], filters, &["0"; 3]].concat();
+        let mut cfg = Config::default();
+        let mut seeded = meta_search("map", &cfg, None, &opts).await.unwrap();
+        assert!(!seeded.cached);
+        let key = |filters: &[&str], suffix: &[&str]| {
+            let query = &["map", "fixture", "12", ""][..];
+            let parts = [query, filters, &["0"; 3], suffix].concat();
             cache::cache_key("search", &parts)
         };
+        let filters = [r#"[["example.org/a/"],[],"pdf"]"#];
+        let suffix = ["coverage-v1", "3000"];
+        seeded.hits.push(mk_hit(
+            "map",
+            "https://example.org/a/x.pdf",
+            "fixture",
+            "web",
+        ));
+        seeded.total_hits = 1;
+        let new = key(&filters, &suffix);
+        cache::put_cached(&new, &seeded, 60);
+        assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        let diag = &mut seeded.diagnostics[0];
+        diag.ok = true;
+        diag.error = None;
+        diag.hit_count = 1;
         for legacy in [
-            key(&["example.org/a/", "", "pdf"]),
-            key(&[r#"[["example.org/a/"],[]]"#, "pdf"]),
+            key(&["example.org/a/", "", "pdf"], &suffix),
+            key(&[r#"[["example.org/a/"],[]]"#, "pdf"], &suffix),
+            key(&filters, &[]),
         ] {
-            cache::put_cached(&legacy, &cold, 60);
+            cache::put_cached(&legacy, &seeded, 60);
             assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         }
-        let new = key(&[r#"[["example.org/a/"],[],"pdf"]"#]);
-        cache::put_cached(&new, &cold, 60);
+        let names = ["fixture".into(), "other".into()];
+        assert!(!complete_search(&seeded, &names));
+        seeded.diagnostics.push(seeded.diagnostics[0].clone());
+        assert!(!complete_search(&seeded, &names));
+        seeded.diagnostics.pop();
+        cache::put_cached(&new, &seeded, 60);
         assert!(meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        opts.source_timeout_ms = 12_000;
+        assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        opts.source_timeout_ms = 3_000;
         opts.include_domains[0] = "example.org/b/".into();
         assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         opts.include_domains[0] = "example.org/a/".into();
         opts.filetype = Some("epub".into());
         assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+
+        // A real hit and a failed provider must never create a cache entry.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.network.allow_private_urls = true;
+        cfg.search.searxng_urls = vec![format!("http://{}", server.local_addr().unwrap())];
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"results":[{"url":"https://example.org/map"}]}))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        let mut mixed = SearchOptions {
+            sources: vec!["searxng".into(), "absent".into()],
+            ..Default::default()
+        };
+        let dir = std::env::var_os("LSS_CACHE_DIR").unwrap();
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        let before = count();
+        for _ in 0..2 {
+            let partial = meta_search("map", &cfg, None, &mixed).await.unwrap();
+            assert!(!partial.cached && partial.hits.len() == 1);
+            assert_eq!(partial.diagnostics.iter().filter(|d| !d.ok).count(), 1);
+            assert_eq!(count(), before);
+        }
+        mixed.sources.pop();
+        assert!(!meta_search("map", &cfg, None, &mixed).await.unwrap().cached);
+        assert!(meta_search("map", &cfg, None, &mixed).await.unwrap().cached);
+        task.abort();
     }
 
     #[tokio::test]
@@ -1692,10 +1810,89 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(diagnostics.len(), 4);
+        assert_eq!(diagnostics.len(), 5);
+        let canceled = &diagnostics[4];
+        assert!(!canceled.ok && canceled.hit_count == 0);
+        assert_eq!(canceled.source, "4");
+        assert!(canceled.error.as_ref().unwrap().contains("grace"));
         assert_eq!(hits.len(), 4);
         assert!(hits.iter().any(|h| h.source == "d"));
         assert!(!hits.iter().any(|h| h.source == "e"));
+    }
+
+    #[tokio::test]
+    async fn requested_arxiv_gets_its_budget_without_a_second_grace() {
+        for (preset, ok) in [
+            (" Papers ", true),
+            ("ACADEMIC", false),
+            ("arxiv", true),
+            ("all", true),
+        ] {
+            let opts = SearchOptions {
+                sources: vec![preset.into()],
+                limit: 1,
+                ..Default::default()
+            };
+            let parsed = operators::ParsedQuery::parse("private query", &[], &[], None);
+            let plan =
+                ["slow", "openalex", "arxiv", "bad?id=private", "pmc", "doab"].map(String::from);
+            let released = &tokio::sync::Notify::new();
+            let requested = preset != "all";
+            let pending = plan
+                .iter()
+                .map(|name| async move {
+                    if name == "arxiv" && requested {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        released.notify_one();
+                    } else if name == "slow" {
+                        released.notified().await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    } else if name == "arxiv" || name.starts_with("bad?") {
+                        std::future::pending::<()>().await;
+                    }
+                    let success = name != "arxiv" || ok;
+                    let url = format!("https://example.org/{name}");
+                    let hits: Vec<_> = success
+                        .then(|| mk_hit("paper", &url, "alias", "web"))
+                        .into_iter()
+                        .collect();
+                    let diag = SourceDiagnostic {
+                        source: name.clone(),
+                        ok: success,
+                        elapsed_ms: 0,
+                        hit_count: hits.len(),
+                        error: (!success).then(|| "provider timeout".into()),
+                    };
+                    (hits, diag)
+                })
+                .collect();
+            let (hits, diagnostics) = tokio::time::timeout(
+                Duration::from_secs(5),
+                collect_planned(pending, &plan, &parsed, &opts),
+            )
+            .await
+            .unwrap();
+            assert_eq!(diagnostics.len(), plan.len());
+            assert_eq!(
+                hits.iter().any(|h| h.url.ends_with("/arxiv")),
+                requested && ok
+            );
+            for (i, name) in plan.iter().enumerate() {
+                let label = if i == 3 { "source #4" } else { name };
+                let d = diagnostics.iter().find(|d| d.source == label).unwrap();
+                if i == 0 || i == 3 || name == "arxiv" && !requested {
+                    assert!(!d.ok && d.hit_count == 0 && d.elapsed_ms > 0);
+                    assert_eq!(
+                        d.error.as_deref(),
+                        Some("Coverage incomplete: search grace period expired.")
+                    );
+                } else if name == "arxiv" && !ok {
+                    assert_eq!(d.error.as_deref(), Some("provider timeout"));
+                } else {
+                    assert!(d.ok);
+                }
+            }
+        }
     }
 
     #[test]
