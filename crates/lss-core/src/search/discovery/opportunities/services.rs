@@ -22,10 +22,10 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("emergency-pay-rent", "Emergency help paying rent", "assistance eviction struggling afford past due behind rent overdue pay monthly apartment"),
     ("fafsa", "Apply for federal student aid", "application form financial college fafsa"),
     ("family-leave-act", "Family and medical leave", "fmla parental maternity paternity unpaid"),
-    ("federal-tax-extensions", "Request a federal tax filing extension", "taxes irs deadline more time return"),
+    ("federal-tax-extensions", "Request a federal tax filing extension", "taxes irs deadline more time return extend extending postpone"),
     ("financial-aid", "Financial aid and student loans", "college education grants paying tuition school"),
     ("food-stamps", "Apply for food stamps or SNAP benefits", "ebt groceries assistance balance grocery buy"),
-    ("help-filing-taxes", "Free help filing taxes", "vita tax file preparation prepare return irs tce filing"),
+    ("help-filing-taxes", "Free help filing taxes", "vita tax federal file preparation prepare return irs tce filing"),
     ("help-with-medical-bills", "Help paying medical bills", "hospital healthcare doctor bill debt expenses costs pay"),
     ("help-with-phone-internet-bills", "Help paying phone and internet bills", "lifeline phone cellphone mobile broadband service discount bill low income"),
     ("help-with-utility-bills", "Help paying utility bills", "bill water gas heating electricity electric overdue shutoff power energy disconnected disconnect shut utilities liheap"),
@@ -72,7 +72,7 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("es/evitar-desalojo-de-vivienda", "Evitar el desalojo de vivienda", "dueno propietario arrendador casero desalojar desahucio alquiler renta aviso"),
     ("es/dinero-sin-reclamar", "Dinero sin reclamar", "propiedad fondos perdido olvidado adeudado buscar debo pertenece cobrar cobrado nombre reclamar cuentas"),
     ("es/discriminacion-acoso-represalias", "Discriminación y acoso en el trabajo", "laboral denunciar jefe empleador represalias"),
-    ("es/extension-declarar-impuestos", "Pedir una extensión para declarar impuestos", "prorroga solicitud plazo declaracion federal"),
+    ("es/extension-declarar-impuestos", "Pedir una extensión para declarar impuestos", "prorroga solicitud plazo declaracion federal aplazar ampliar mas tiempo"),
     ("es/fafsa-ayuda-federal-estudiantes", "Solicitar ayuda federal para estudiantes", "formulario fafsa universidad presentar solicitud completar llenar"),
     ("es/informes-credito", "Informes de crédito", "gratis informe reporte obtener historial crediticio"),
     ("es/leyes-salarios", "Leyes sobre salarios", "sueldo empleador salario atrasado horas extra trabajo jefe paga pagaron pagan debo deben pago extras"),
@@ -140,9 +140,29 @@ pub(super) fn search(query: &str, body: &str) -> Option<Vec<SearchHit>> {
     }
     let full = words(query);
     let q = query_terms(full.clone());
-    // Modifiers can distinguish two guides about the same service, but they
-    // cannot establish the subject of a request on their own.
-    let subject = |w: &str| !matches!(w, "free" | "gratis" | "help" | "ayuda" | "paying" | "pagar");
+    // Modifiers can break ties, but cannot establish the subject on their own.
+    let subject = |w: &str| {
+        !matches!(w, "free" | "gratis" | "help" | "ayuda" | "paying" | "pagar")
+            && !matches!(w, "apply" | "request" | "solicitar" | "solicito")
+            && !matches!(w, "encuentro" | "encontrar" | "conseguir")
+    };
+    // Both a tax subject and an extension cue are needed. Ordinary filing
+    // questions and unrelated requests for more time share the same words.
+    let tax = q.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "tax" | "taxes" | "irs" | "impuesto" | "impuestos"
+        )
+    });
+    let extension = tax
+        && (q.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "extension" | "extensions" | "extend" | "extending" | "postpone"
+            ) || matches!(w.as_str(), "prorroga" | "aplazar" | "ampliar")
+        }) || full
+            .windows(2)
+            .any(|pair| pair == ["more", "time"] || pair == ["mas", "tiempo"]));
     let subjects = q.iter().filter(|w| subject(w)).count();
     let mut seen = HashSet::new();
     let mut ranked = Vec::new();
@@ -161,6 +181,13 @@ pub(super) fn search(query: &str, body: &str) -> Option<Vec<SearchHit>> {
         };
         let Some(slug) = allowed(path) else { continue };
         if !seen.insert(path) {
+            continue;
+        }
+        if matches!(
+            path,
+            "federal-tax-extensions" | "es/extension-declarar-impuestos"
+        ) && !extension
+        {
             continue;
         }
         let topic = TOPICS.iter().find(|r| r.0 == path);
@@ -308,6 +335,48 @@ mod tests {
             if q.contains("universidad") {
                 assert!(hits.iter().all(|h| !h.url.contains("pagar-luz")));
             }
+        }
+    }
+
+    #[test]
+    fn distinguish_filing_from_extensions_and_request_verbs_from_subjects() {
+        let mut paths = TOPICS.iter().map(|r| r.0).collect::<Vec<_>>();
+        paths.extend([
+            "unemployment-scams",
+            "disaster-unemployment",
+            "tax-return-transcripts",
+        ]);
+        let body = index(&paths);
+        for (q, path) in [
+            ("How do I file my federal tax return?", "help-filing-taxes"),
+            ("filing federal taxes", "help-filing-taxes"),
+            ("How do I apply for unemployment?", "unemployment-benefits"),
+            ("¿Dónde encuentro un abogado?", "es/asistencia-legal-gratis"),
+            ("extend my tax deadline", "federal-tax-extensions"),
+            (
+                "prórroga para declarar impuestos",
+                "es/extension-declarar-impuestos",
+            ),
+        ] {
+            let hits = search(q, &body).unwrap();
+            assert_eq!(
+                hits.first().map(|h| &h.url),
+                Some(&format!("{ORIGIN}{path}")),
+                "{q}"
+            );
+            if path == "help-filing-taxes" {
+                assert!(!hits.iter().any(|h| h.url.ends_with("tax-extensions")));
+            }
+        }
+        for unrelated in [
+            "how to apply wallpaper",
+            "donde encuentro una guitarra",
+            "free ice cream",
+            "more time to finish homework",
+            "extend a homework deadline",
+            "más tiempo para estudiar",
+        ] {
+            assert!(search(unrelated, &body).unwrap().is_empty());
         }
     }
 
