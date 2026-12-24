@@ -163,7 +163,13 @@ async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
                 .get(url)
                 .header(
                     "User-Agent",
-                    "Magnus/1.0 (https://github.com/Students-of-Local/magnus)",
+                    concat!(
+                        "local-studio-search/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (",
+                        env!("CARGO_PKG_REPOSITORY"),
+                        ")"
+                    ),
                 )
                 .send()
                 .await
