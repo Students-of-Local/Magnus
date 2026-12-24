@@ -95,7 +95,13 @@ async fn fetch(
         }
         let bytes = save::receive(res, &mut false, false, cap, cap)
             .await
-            .map_err(|_| fail())?;
+            .map_err(|e| match e {
+                LssError::InvalidArgument { message, .. } => LssError::Upstream {
+                    provider: "download".into(),
+                    message,
+                },
+                other => other,
+            })?;
         return Ok((bytes, origin(url.as_str())));
     }
     Err(fail())
@@ -123,12 +129,21 @@ fn write_error() -> LssError {
     )
 }
 
+fn directory(dir: &Path) -> Result<()> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(write_error()),
+    }
+}
+
 async fn stage(dir: &Path, data: Vec<u8>) -> Result<tempfile::TempPath> {
     tokio::task::spawn_blocking({
         let dir = dir.to_owned();
         move || {
             use std::io::Write;
             std::fs::create_dir_all(&dir).map_err(|_| write_error())?;
+            directory(&dir)?;
             let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| write_error())?;
             file.write_all(&data).map_err(|_| write_error())?;
             Ok(file.into_temp_path())
@@ -159,6 +174,8 @@ pub(super) async fn stream_http_to_disk(
             message: "Use a single visible filename without a path.".into(),
         });
     }
+    let dir = dir.components().collect::<PathBuf>();
+    directory(&dir)?;
     let dest = dir.join(name);
     if dest.symlink_metadata().is_ok() {
         return Err(write_error());
@@ -194,9 +211,21 @@ pub(super) async fn stream_http_to_disk(
     enforce(&report, size)?;
     // A cancelled blocking task may finish writing its private temporary file.
     // It cannot publish it. Dropping the returned TempPath discards only that file.
-    let staged = stage(dir, bytes).await?;
+    let staged = stage(&dir, bytes).await?;
+    #[cfg(test)]
+    if let Ok(sender) = BEFORE_PUBLISH.try_with(Clone::clone) {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        sender.send(release).unwrap();
+        wait.await.unwrap();
+    }
+    directory(&dir)?;
     staged.persist_noclobber(&dest).map_err(|_| write_error())?;
     Ok((dest, size, report, source))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_PUBLISH: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
 }
 
 #[cfg(test)]
@@ -211,7 +240,8 @@ mod tests {
         cfg
     }
 
-    async fn reply(response: &'static str) -> String {
+    async fn reply(response: impl Into<String>) -> String {
+        let response = response.into();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -224,11 +254,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reject_conflicting_transfer_encodings() {
+        for fields in [
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip, chunked",
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+            let raw = reply(response).await;
+            let tmp = tempfile::tempdir().unwrap();
+            assert!(
+                stream_http_to_disk(&raw, tmp.path(), "item", None, 80, &config())
+                    .await
+                    .is_err(),
+                "{fields}"
+            );
+            assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reject_linked_output_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("link")).unwrap();
+        for path in ["link", "link/", "link/."] {
+            let raw = reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await;
+            let dir = tmp.path().join(path);
+            assert!(
+                stream_http_to_disk(&raw, &dir, "item", None, 4, &config())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(target.read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_budget_survive_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let large = reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await;
+        assert!(matches!(
+            stream_http_to_disk(&large, dir, "item", None, 2, &config()).await,
+            Err(LssError::BudgetExceeded { limit: 2, .. })
+        ));
+        let raw = reply("HTTP/1.1 404 private-marker\r\nContent-Length: 0\r\n\r\n").await;
+        let err = stream_http_to_disk(
+            &format!("{raw}/?q=private-marker"),
+            dir,
+            "item",
+            None,
+            2,
+            &config(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("404") && !err.contains("private-marker"));
+    }
+
+    #[tokio::test]
     async fn complete_or_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = config();
         for response in [
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            // The HTTP stack discards Content-Length in favor of chunked framing.
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n",
             "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc",
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde",
@@ -309,26 +404,36 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let dest = dir.join("winner");
-        let (a, b) = tokio::join!(
-            stage(dir, b"first".to_vec()),
-            stage(dir, b"second".to_vec())
+        let run = async |body: &str| {
+            let raw = reply(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}"
+            ))
+            .await;
+            stream_http_to_disk(&raw, dir, "winner", None, 4, &config()).await
+        };
+        let (ready, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cancelled = Box::pin(BEFORE_PUBLISH.scope(ready.clone(), run("bad")));
+        let cancel = tokio::select! {
+            _ = &mut cancelled => panic!(),
+            signal = rx.recv() => signal.unwrap(),
+        };
+        let mut pair =
+            Box::pin(BEFORE_PUBLISH.scope(ready, async { tokio::join!(run("one"), run("two")) }));
+        let (a, b) = tokio::select! {
+            _ = &mut pair => panic!(),
+            signals = async { (rx.recv().await.unwrap(),rx.recv().await.unwrap()) } => signals,
+        };
+        assert!(!dest.exists());
+        a.send(()).unwrap();
+        b.send(()).unwrap();
+        let (first, second) = pair.await;
+        assert_ne!(first.is_ok(), second.is_ok());
+        drop(cancelled);
+        assert!(cancel.send(()).is_err());
+        assert_eq!(
+            std::fs::read(dest).unwrap(),
+            if first.is_ok() { b"one" } else { b"two" }
         );
-        let (a, b) = (a.unwrap(), b.unwrap());
-        let (ready, staged) = tokio::sync::oneshot::channel();
-        let mut pending = Box::pin(async {
-            let cancelled = stage(dir, b"cancelled".to_vec()).await.unwrap();
-            ready.send(()).unwrap();
-            std::future::pending::<()>().await;
-            cancelled.persist_noclobber(&dest).unwrap();
-        });
-        tokio::select! {
-            _ = &mut pending => panic!(),
-            result = staged => result.unwrap(),
-        }
-        a.persist_noclobber(&dest).unwrap();
-        assert!(b.persist_noclobber(&dest).is_err());
-        drop(pending);
-        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
         assert_eq!(dir.read_dir().unwrap().count(), 1);
     }
 

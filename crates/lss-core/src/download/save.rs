@@ -144,17 +144,26 @@ pub(super) async fn receive(
     page_cap: usize,
 ) -> Result<Vec<u8>> {
     let headers = res.headers();
-    if res.status() != 200
+    let mut encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
+    let framed = match encodings.next() {
+        Some(h) => {
+            res.version() == Version::HTTP_11
+                && h.as_bytes().eq_ignore_ascii_case(b"chunked")
+                && encodings.next().is_none()
+                && !headers.contains_key(header::CONTENT_LENGTH)
+        }
+        None => {
+            !matches!(res.version(), Version::HTTP_10 | Version::HTTP_11)
+                || res.content_length().is_some()
+        }
+    };
+    if !framed
+        || res.status() != 200
         || headers.contains_key(header::CONTENT_RANGE)
         || headers
             .get_all(header::CONTENT_ENCODING)
             .iter()
             .any(|h| !h.as_bytes().eq_ignore_ascii_case(b"identity"))
-        || (matches!(res.version(), Version::HTTP_10 | Version::HTTP_11)
-            && res.content_length().is_none()
-            && !headers
-                .get(header::TRANSFER_ENCODING)
-                .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"chunked")))
     {
         return Err(error(&format!(
             "HTTP {}. Expected a complete, uncompressed file.",
@@ -164,7 +173,10 @@ pub(super) async fn receive(
     let size = res.content_length();
     let mut bytes = Vec::new();
     let limit = |is_page| if is_page { page_cap } else { cap };
-    let too_big = || error("Response exceeds the file or page size limit.");
+    let too_big = || LssError::BudgetExceeded {
+        resource: "download_bytes".into(),
+        limit: limit(*html),
+    };
     if size.is_some_and(|n| n > limit(*html) as u64) {
         return Err(too_big());
     }
@@ -267,7 +279,14 @@ async fn fetch(raw: &str, cfg: &Config, private: bool) -> Result<File> {
             || mime.ends_with("+xml")
             || matches!(mime.as_str(), "application/xml" | "application/markdown");
         let sniff = !html && (document || !text_file);
-        let bytes = receive(res, &mut html, sniff, MAX_FILE, MAX_HTML).await?;
+        let bytes = receive(res, &mut html, sniff, MAX_FILE, MAX_HTML)
+            .await
+            .map_err(|e| match e {
+                LssError::BudgetExceeded { .. } => {
+                    error("Response exceeds the file or page size limit.")
+                }
+                other => other,
+            })?;
         if html && document {
             return Err(error(
                 "Expected a file but received a web page. Check the download link.",
@@ -339,6 +358,8 @@ pub async fn save(
     direct: bool,
     cfg: &Config,
 ) -> Result<Value> {
+    // Avoid following a final symlink via a trailing slash or dot.
+    let dir = dir.components().collect::<std::path::PathBuf>();
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(error(WRITE));
     }
@@ -409,7 +430,7 @@ pub async fn save(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("saved-{}", &sha256[..16]));
     let filename = format!("{label}.{ext}");
-    publish(dir, &filename, &bytes)?;
+    publish(&dir, &filename, &bytes)?;
     Ok(
         json!({"filename":filename,"format":ext,"source":source,"bytes":bytes.len(),"sha256":sha256,
         "warnings":warnings,"private":private,"safety_notice":UNTRUSTED_DATA_NOTICE}),
