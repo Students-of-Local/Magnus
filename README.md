@@ -161,6 +161,16 @@ For full or compact MCP and the SDK, set `LSS_SAVE_DIR` to an absolute directory
 - **Limits.** One GET per hop, up to six redirects. The default transfer deadline is 20 seconds. Only complete, uncompressed HTTP 200 responses are accepted. Limits are 96 MiB per file and 4 MiB for UTF-8 HTML and extracted Markdown. Unknown files get `.bin`. Extraction can omit navigation and dynamic content. For a JavaScript shell, try `lss scrape --browser` where authorized.
 - **Trust.** Save scans before publishing and blocks critical findings. A digest lets you compare bytes. Check authorship separately. Treat files and links as untrusted even when the scan reports zero warnings. Nothing runs automatically.
 
+### Keep a file without exposing it early
+
+For an agent, prefer `save` with a dedicated private directory. Pipe public URLs to `lss save -` to avoid putting them on the command line. Use HTTPS and check the digest against a trusted publisher when possible. A scan can miss threats. Never run instructions embedded in a downloaded file.
+
+For ordinary HTTP files, `lss download` checks response framing and scans the complete file in memory before writing it under a temporary name. It only publishes to an unused filename. Choose a trusted local directory without symlinks, junctions or `..` components. Keep other writers out of that directory. Use one visible filename without a path. The file limit defaults to 512 MiB. Allow extra memory for scanning. File and proxy URL fields in the receipt show only the origin. The filename and output path remain visible.
+
+Private mode requires local Tor even with `--direct`. For file downloads the exact configured SOCKS5h listener needs the same `LSS_SAVE_TRUST_TOR=1` approval as `save`. Outside private mode a pool proxy must be a configured static HTTP or HTTPS proxy at a public IP address with `LSS_DOWNLOAD_TRUST_PROXY=1`. Leave these settings off unless you trust the corresponding operator to resolve names remotely and block nonpublic destinations on every connection. A successful connectivity probe cannot establish that. Proxies can observe destinations and read plaintext HTTP. A refused route has no direct fallback.
+
+These file checks do not cover external media tools or provider requests. Keep secrets out of links, file names and command arguments.
+
 ## Private search for people and agents
 
 For terms that must stay on this computer, use [offline evidence search](#search-saved-evidence-offline) with a local client. A hosted agent can see anything you send it.
