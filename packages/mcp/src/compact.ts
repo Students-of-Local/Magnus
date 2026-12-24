@@ -162,13 +162,13 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Public leads. Choose kind, editions or siteLanguage. Verify sources.",
+  server.tool("search", "Public leads. Pick kind, editions or siteLanguage. Verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site language (ja)"),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
         .describe("prs/tests: owner/repo words. us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics (en:ja)") },
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
@@ -291,11 +291,11 @@ export function compactTools(server: McpServer, client: LssClient) {
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
   let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
-  server.tool("read", "Public URL. manual: vehicle topic. find: text (+captions on YouTube). links: words or *. cursor: next.",
+  server.tool("read", "Public URL. manual: car topic. find: text or captions. links: words or *. cursor: next.",
     { url: readUrl, cursor: z.string().max(60).optional(),
       links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
       find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
-      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language (en)") },
+      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("en") },
     async ({ url, cursor, links, find, manual: topic, captions: language }) => {
       if (topic) return cursor !== undefined || links || find || language ? failure("Use manual alone with the URL.") : manual(client, url, topic);
       if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");
