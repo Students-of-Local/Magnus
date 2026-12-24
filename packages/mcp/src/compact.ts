@@ -218,7 +218,8 @@ export function compactTools(server: McpServer, client: LssClient) {
             const suffix = h.url.slice(prefix.length);
             if (kind === "tests") {
               if (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob) || !/^blob\/[a-f0-9]{40}\/[^?#\\\s]+$/.test(suffix)
-                  || new URL(h.url).href !== h.url) continue;
+                  || new URL(h.url).href !== h.url || /%2f|%5c/i.test(suffix)
+                  || /[\u0000-\u001f\u007f\\]/.test(h.title) || h.title.split("/").some(s => !s || s === "." || s === "..")) continue;
               try { if (decodeURIComponent(suffix.slice(46)) !== h.title) continue; } catch { continue; }
             } else if (!/^pull\/[1-9]\d*$/.test(suffix) || suffix !== "pull/" + h.meta?.number ||
               !Number.isSafeInteger(h.meta?.number) || !z.enum(["open", "merged", "closed"]).safeParse(h.meta?.state).success) continue;
@@ -239,7 +240,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = kind === "tests" ? { blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
+          const details = kind === "tests" ? { path: h.title, blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -271,7 +272,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
-          const lead = { title: repo || catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),

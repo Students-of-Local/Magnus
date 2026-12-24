@@ -744,7 +744,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       const repo = await call("search", { kind, query: "serde-rs/json number" });
       assert.equal(repo.hits.length, 1);
       assert.equal(repo.omitted, 3);
-      if (kind === "tests") assert.equal(repo.hits[0].blob_sha, "b".repeat(40));
+      if (kind === "tests") {
+        assert.equal(repo.hits[0].path, "tests/number.rs");
+        assert.equal(repo.hits[0].blob_sha, "b".repeat(40));
+      }
       else assert.equal(repo.hits[0].state, "merged");
     }
     for (const kind of Object.keys(kinds)) {
