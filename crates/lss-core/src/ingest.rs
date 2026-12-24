@@ -307,8 +307,13 @@ pub async fn ingest_bytes_with_ocr(
                 .as_ref()
                 .and_then(|_| manual::document_base(&doc, source_name));
             let render_base = base.as_ref().map_or(source_name, |url| url.as_str());
-            let extracted =
-                crate::crawl::markdown::extract_document(&html, &mut doc, render_base, 2_000_000);
+            let extracted = crate::crawl::markdown::extract_document(
+                &html,
+                &mut doc,
+                render_base,
+                2_000_000,
+                topic.is_some(),
+            );
             if let Some(topic) = &topic {
                 if let Some(reason) = extracted.challenge_detected {
                     return Err(LssError::ChallengeBlocked {
