@@ -604,10 +604,11 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         return;
       }
       assert.deepEqual(body.sources, ["builtin:frontier"]);
-      const hit = { title: "東京", url, snippet: markdown, source: "archive" };
+      const source_check = { action: "stop", role: "unknown", signals: ["advance_fee", "text_truncated"] };
+      const hit = { title: "東京", url, snippet: markdown, source: "archive", meta: { source_check } };
       res.end(JSON.stringify({
         diagnostics: [{ source: "ddg", ok: false }, { source: "archive", ok: body.query !== "failed" }],
-        hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x") }] : [],
+        hits: body.query === "topic" ? [{ ...hit, url: url.padEnd(2049, "x") }, hit, { ...hit, url: url.padEnd(2048, "x"), meta: { source_check: { ...source_check, action: "safe" } } }] : [],
       }));
     } else if (req.url === "/v1/ingest") {
       assert.equal(body.target, url);
@@ -710,6 +711,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       const reply = await call("search", { query: "topic", ...options });
       assert.deepEqual(reply.failed, ["ddg"]);
       assert.equal(reply.hits[0].url, url);
+      assert.deepEqual(reply.hits[0].source_check, { action: "stop", role: "unknown", signals: ["advance_fee", "text_truncated"] });
+      assert.equal(reply.hits[1].source_check, undefined);
       assert.equal(reply.omitted, 1);
     }
     assert.deepEqual(budgets, [1200, 3000, 3000]);
@@ -1976,4 +1979,28 @@ test("real MCP scan and media exports match their receipts", { skip: !process.en
       }
     }
   } finally { await client.close(); }
+});
+
+test("check-source uses only stdin, with no requests or raw echoes", async () => {
+  const { spawn } = await import("node:child_process");
+  let requests = 0;
+  const server = http.createServer((req, res) => { requests++; res.end(); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const url = "http://127.0.0.1:" + server.address().port + "/PRIVATE?key=PRIVATE";
+    for (const [input, ok] of [[JSON.stringify({ url }), true], [JSON.stringify({ url: "https://PRIVATE@host.example" }), true],
+        [JSON.stringify({ url, expected_host: "PRIVATE/invalid" }), false], ["PRIVATE".repeat(5000), false]]) {
+      const child = spawn(resolveLssBinary(), ["--config", "missing-PRIVATE", "check-source"], { timeout: 5000 });
+      let out = "", err = "";
+      child.stdout.on("data", b => out += b);
+      child.stderr.on("data", b => err += b);
+      child.stdin.on("error", () => {});
+      const done = new Promise(resolve => child.on("close", resolve));
+      child.stdin.end(input);
+      assert.equal((await done) === 0, ok);
+      assert.doesNotMatch(out + err, /PRIVATE|127\.0\.0\.1|host\.example/);
+      if (ok) assert.equal(JSON.parse(out).action, input.includes("@") ? "stop" : "verify_independently");
+    }
+    assert.equal(requests, 0);
+  } finally { server.close(); }
 });

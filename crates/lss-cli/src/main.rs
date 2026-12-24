@@ -65,6 +65,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Check a suspect link offline. Pipe JSON with url and optional expected_host, title and snippet.
+    CheckSource,
     /// Read one query from a pipe. Use only the configured loopback SOCKS5h listener.
     PrivateSearch(private_search::Args),
     /// Offline tools in isolated Python 3.11+. See docs/local.md for optional packages.
@@ -1014,6 +1016,15 @@ fn main() {
         .spawn(|| {
             let cli = match Cli::try_parse() {
                 Ok(cli) => cli,
+                Err(e)
+                    if e.use_stderr()
+                        && is_command("check-source", std::env::args_os().skip(1)) =>
+                {
+                    return finish(
+                        Err(LssError::Config("Pipe JSON to lss check-source.".into())),
+                        true,
+                    );
+                }
                 Err(e) if e.use_stderr() && is_command("save", std::env::args_os().skip(1)) => {
                     return finish(Err(LssError::Config("Check lss save --help.".into())), true);
                 }
@@ -1036,6 +1047,16 @@ fn main() {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::CheckSource = cli.command {
+                let result = lss_core::search::source_check::inspect(std::io::stdin().lock())
+                    .ok_or_else(|| {
+                        LssError::Config(
+                            "Invalid check-source input. Supply one JSON object up to 32768 bytes."
+                                .into(),
+                        )
+                    });
+                return finish(result.map(|v| println!("{v}")), true);
+            }
             if let Commands::Local { tool, args } = &cli.command {
                 return local::run(tool, args);
             }
@@ -1139,7 +1160,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Files { .. } | Commands::Local { .. } | Commands::PrivateSearch(_) => {
+        Commands::CheckSource
+        | Commands::Files { .. }
+        | Commands::Local { .. }
+        | Commands::PrivateSearch(_) => {
             unreachable!()
         }
         Commands::Search {
@@ -1188,12 +1212,13 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut body = String::new();
                 for (i, h) in res.hits.iter().enumerate() {
                     body.push_str(&format!(
-                        "{}. [{}]({}) [{} | score {:.3}]\n   {}\n\n",
+                        "{}. [{}]({}) [{} | score {:.3}]\n   Source check: {}\n   {}\n\n",
                         i + 1,
                         h.title,
                         h.url,
                         h.source,
                         h.score,
+                        h.meta["source_check"],
                         h.snippet
                     ));
                 }
