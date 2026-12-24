@@ -1,5 +1,6 @@
 """Deterministic, offline retrieval checks."""
 import argparse
+import io
 import json
 from pathlib import Path
 import runpy
@@ -35,6 +36,15 @@ class Recall(unittest.TestCase):
                                ([wrong, partial, hit], (2, 3))):
             r = api["score"](CASE, dict(EMPTY, hits=hits))
             self.assertEqual((r["rank"], r["passage_rank"]), expected)
+
+    def test_live_requires_full_option(self):
+        for option in ("--l", "--li", "--liv"):
+            with patch("sys.argv", [str(SCRIPT), option]), patch("sys.stderr", io.StringIO()), \
+                    patch("subprocess.run", side_effect=AssertionError("unexpected live search")) as run:
+                with self.assertRaises(SystemExit) as err:
+                    api["main"]()
+                self.assertEqual(err.exception.code, 2)
+                run.assert_not_called()
 
     def test_timeout(self):
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired([], 15)) as run:
