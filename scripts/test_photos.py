@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -137,6 +138,62 @@ class Photos(unittest.TestCase):
             item, = self.call()
             self.assertEqual(item["flags"], flags)
             self.assertEqual(item["gps_utc"], "2024-09-04T12:00:58.123000+00:00")
+
+    def test_microsecond_window_and_calendar(self):
+        rows = []
+        for i, fraction in enumerate(("099999", "100000", "200000", "300000", "300001", "100000")):
+            row = self.photo(f"r{i}")
+            with Image.open(row["path"]) as im:
+                tags = im.getexif()
+                tags.get_ifd(34665)[37521] = fraction
+                if i == 5:
+                    tags.get_ifd(34665)[36867] = "2024:09:05 14:00:00"
+                data = tags.tobytes()
+            Image.new("RGB", (5, 4)).save(row["path"], exif=data)
+            rows.append(row)
+        self.call(rows=rows)
+        self.assertEqual(["r3", "r1"], [h["id"] for h in self.call("--around", "r2", "0.1", "1")])
+        self.assertEqual(["r2", "r0"], [h["id"] for h in self.call("--around", "r1", "0.1", "1")])
+        self.assertEqual(["r5"], [h["id"] for h in self.call("2024-09-05")])
+        self.assertEqual(5, len(self.call("2024-09-04")))
+        self.assertEqual(["r4"], [h["id"] for h in self.call("--since", "2024-09-04T12:00:00.300001Z",
+                                                              "--until", "2024-09-04T12:00:00.300002Z")])
+
+    def test_unsafe_camera_and_arguments(self):
+        row = self.photo("h", make="rm -rf .")
+        self.call(rows=[row])
+        hit, = self.call()
+        self.assertEqual(hit["flags"], ["suspicious_text"])
+        self.assertEqual(hit["camera"], "")
+        self.assertEqual(self.call("rm"), [])
+        self.assertNotIn(b"rm -rf .", (self.root / "index.db").read_bytes())
+        self.call(rows=[dict(row, id="-river")], fail=True)
+        self.call(rows=[dict(row, relations=[["a", "b", "--help"]])], fail=True)
+
+    def test_transaction_rolls_back_all_indexes(self):
+        self.call(rows=[dict(self.photo("original"), relations=[LINK])])
+        saved = self.call()
+        with closing(sqlite3.connect(self.root / "index.db")) as db, db:
+            db.execute("""CREATE TRIGGER fail BEFORE INSERT ON photos WHEN new.id='second'
+                          BEGIN SELECT RAISE(ABORT, 'test'); END""")
+        self.call(rows=[self.photo("original", "W", make="other"), self.photo("second")], fail=True)
+        self.assertEqual(saved, self.call())
+        self.assertEqual(saved, self.call("Quartz"))
+        self.assertEqual(saved, self.call("--relation", *LINK))
+        self.assertEqual([], self.call("other"))
+
+    def test_import_budget_and_unsafe_parent(self):
+        api = runpy.run_path(str(SCRIPT))
+        path = Path(self.photo("q")["path"])
+        size = path.stat().st_size
+        self.assertEqual(len(api["snapshot"](path, size)), size)
+        with self.assertRaises(ValueError):
+            api["snapshot"](path, size-1)
+        child = self.root / "folder"
+        child.mkdir(mode=0o700)
+        self.root.chmod(0o777)
+        with self.assertRaises(ValueError):
+            api["parent"](child / "db", database=True)
 
     def test_atomic_and_private(self):
         row = self.photo("e")

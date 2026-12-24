@@ -611,6 +611,7 @@ python3 -I scripts/lss-photos --db photo-index/photos.db find --review
 ```
 
 `--around` finds other photos within the given seconds and kilometers of a reference photo.
+Use nonnegative seconds with up to six decimal places. IDs and observation terms cannot begin with a hyphen.
 Time filters use the original capture time with an explicit offset. `--since` is inclusive and
 `--until` exclusive. Unzoned camera times stay local. GPS fix time is separate. Add search
 words after `find` to match ID, SHA-256, camera, format, capture date, flags or observations.
