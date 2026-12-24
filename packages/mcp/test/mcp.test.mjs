@@ -420,6 +420,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         })) }));
         return;
       }
+      if (body.query === "ordinary legal help") {
+        assert.deepEqual(body.sources, ["builtin:us_help"]);
+        assert.equal(body.with_highlights, false);
+        res.end(JSON.stringify({ hits: [{ source: "builtin:us_help", url: "https://www.usa.gov/legal-aid" }], diagnostics: [] }));
+        return;
+      }
       if (body.query === "abogado gratis") {
         assert.deepEqual(body.sources, ["builtin:us_help"]);
         const row = { source: "builtin:us_help", title: "Ayuda", snippet: "Guía", meta: { deadline: "unknown", amount: "$90" } };
@@ -731,6 +737,19 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(r.hits[0].preferred_skills, "Surveying");
       assert.equal(r.hits[0].amount, "$25 Hourly");
     }
+    const full = new Client({ name: "service-test", version: "1" });
+    try {
+      await full.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry],
+        env: { ...entry.env, LSS_SERVER_URL: "http://127.0.0.1:" + server.address().port } }));
+      const args = { query: "ordinary legal help", sources: ["builtin:us_help"] };
+      const service = await full.callTool({ name: "search", arguments: args });
+      assert.match(service.content[0].text, /https:\/\/www\.usa\.gov\/legal-aid/);
+      const before = requests;
+      const refused = await full.callTool({ name: "search", arguments: { ...args, withHighlights: true } });
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, /highlights/i);
+      assert.equal(requests, before);
+    } finally { await full.close(); }
     const serviceGuides = await call("search", { query: "abogado gratis", kind: "us_help" });
     assert.deepEqual(serviceGuides.hits.map(h => h.url), ["https://www.usa.gov/es/asistencia-legal-gratis", "https://www.usa.gov/legal-aid"]);
     assert.equal(serviceGuides.hits[0].amount, undefined);

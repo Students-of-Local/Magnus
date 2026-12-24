@@ -102,6 +102,9 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
         .describe("Fetch top hits concurrently and attach query-focused BM25 passage highlights"),
     },
     async (args) => {
+      if (args.withHighlights && args.sources?.some(s => s.trim().toLowerCase() === "builtin:us_help")) {
+        return { isError: true, content: [{ type: "text", text: "Turn off highlights for USA.gov index search." }] };
+      }
       const res = await client.search(args);
       return {
         content: [{ type: "text", text: wrapUntrustedPayload(`search:${args.query}`, res) }],

@@ -22,10 +22,10 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("emergency-pay-rent", "Emergency help paying rent", "assistance eviction struggling afford past due behind rent overdue pay monthly apartment"),
     ("fafsa", "Apply for federal student aid", "application form financial college fafsa"),
     ("family-leave-act", "Family and medical leave", "fmla parental maternity paternity unpaid"),
-    ("federal-tax-extensions", "Request a federal tax filing extension", "taxes file irs deadline time return"),
+    ("federal-tax-extensions", "Request a federal tax filing extension", "taxes irs deadline more time return"),
     ("financial-aid", "Financial aid and student loans", "college education grants paying tuition school"),
     ("food-stamps", "Apply for food stamps or SNAP benefits", "ebt groceries assistance balance grocery buy"),
-    ("help-filing-taxes", "Free help filing taxes", "vita tax preparation prepare return irs tce filing"),
+    ("help-filing-taxes", "Free help filing taxes", "vita tax file preparation prepare return irs tce filing"),
     ("help-with-medical-bills", "Help paying medical bills", "hospital healthcare doctor bill debt expenses costs pay"),
     ("help-with-phone-internet-bills", "Help paying phone and internet bills", "lifeline phone cellphone mobile broadband service discount bill low income"),
     ("help-with-utility-bills", "Help paying utility bills", "bill water gas heating electricity electric overdue shutoff power energy disconnected disconnect shut utilities liheap"),
@@ -52,7 +52,7 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("wrongful-termination", "Wrongful termination", "dismissal fired illegally firing unlawful unfairly"),
     ("es/asistencia-legal-gratis", "Asistencia legal gratis", "abogado abogada abogados gratuita ayuda juridica asesoramiento asesoria bajo costo orientacion consulta economico pagar poco"),
     ("es/averiguar-estado-reembolso-impuestos", "Estado del reembolso de impuestos", "rastrear devolucion irs federal"),
-    ("es/ayuda-economica-estudiantes", "Ayuda económica para estudiantes", "beca becas prestamos universidad financiera estudios universitarios estudiar"),
+    ("es/ayuda-economica-estudiantes", "Ayuda económica para estudiantes", "beca becas prestamos pagar universidad financiera estudios universitarios estudiar"),
     ("es/ayuda-emergencia-pagar-renta", "Ayuda de emergencia para pagar la renta", "alquiler atrasada arriendo pago atrasado pagar"),
     ("es/ayuda-gastos-medicos", "Ayuda con gastos médicos", "hospital clinica facturas deuda medico pagar"),
     ("es/ayuda-pagar-luz-gas", "Ayuda para pagar la luz y el gas", "electricidad agua servicios factura facturas electrica recibo energia pagar corte cortar"),
@@ -66,8 +66,10 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("es/congelar-credito", "Congelar su crédito", "bloquear descongelar congelamiento fraude congelo congela bloqueo proteger"),
     ("es/conseguir-alimentos-emergencia", "Alimentos de emergencia", "banco alimentos comida gratis hambre despensa"),
     ("es/corregir-errores-informe-credito", "Corregir errores del informe de crédito", "error disputar reporte incorrecto historial"),
-    ("es/derechos-inquilinos", "Derechos de los inquilinos", "arrendador propietario casero queja inquilino alquiler vivienda"),
-    ("es/despido-terminacion-empleo", "Despido injustificado", "despidieron despedido trabajo ilegal injustamente"),
+    ("es/derechos-inquilinos", "Derechos de los inquilinos", "arrendador propietario casero dueno queja inquilino alquiler vivienda"),
+    ("es/despido-injustificado", "Despido injustificado", "despidieron despedido ilegal injustamente causa motivo razon"),
+    ("es/despido-terminacion-empleo", "Terminación del empleo", "despidieron despedido trabajo despido fin contrato liquidacion"),
+    ("es/evitar-desalojo-de-vivienda", "Evitar el desalojo de vivienda", "dueno propietario arrendador casero desalojar desahucio alquiler renta aviso"),
     ("es/dinero-sin-reclamar", "Dinero sin reclamar", "propiedad fondos perdido olvidado adeudado buscar debo pertenece cobrar cobrado nombre reclamar cuentas"),
     ("es/discriminacion-acoso-represalias", "Discriminación y acoso en el trabajo", "laboral denunciar jefe empleador represalias"),
     ("es/extension-declarar-impuestos", "Pedir una extensión para declarar impuestos", "prorroga solicitud plazo declaracion federal"),
@@ -103,7 +105,7 @@ fn words(text: &str) -> Vec<String> {
 
 fn query_terms(mut q: Vec<String>) -> Vec<String> {
     // Remove conversational scaffolding, never parts of a word.
-    let ignore = "a about an and are at be by can could do does for find from get got have help how i if in is it look looking me my near nearby need of on or that the to want was what when where which who with you your \
+    let ignore = "a about an and are at be by can could do does for find from get got have how i if in is it look looking me my near nearby need of on or that the to want was what when where which who with you your \
         al como con de del donde el en es hay la las lo los mi mis necesito para por puedo que quien se si sin tengo un una y yo";
     q.retain(|w| !ignore.split_whitespace().any(|x| w == x));
     q.sort_unstable();
@@ -138,6 +140,10 @@ pub(super) fn search(query: &str, body: &str) -> Option<Vec<SearchHit>> {
     }
     let full = words(query);
     let q = query_terms(full.clone());
+    // Modifiers can distinguish two guides about the same service, but they
+    // cannot establish the subject of a request on their own.
+    let subject = |w: &str| !matches!(w, "free" | "gratis" | "help" | "ayuda" | "paying" | "pagar");
+    let subjects = q.iter().filter(|w| subject(w)).count();
     let mut seen = HashSet::new();
     let mut ranked = Vec::new();
     for row in root.children().filter(|n| n.is_element()) {
@@ -160,22 +166,22 @@ pub(super) fn search(query: &str, body: &str) -> Option<Vec<SearchHit>> {
         let topic = TOPICS.iter().find(|r| r.0 == path);
         let (_, title, aliases) = topic.copied().unwrap_or(("", slug, ""));
         let title_words = topic.map(|_| words(title)).unwrap_or_default();
-        let (mut primary, mut matched) = (0, 0);
+        let (mut specific, mut matched, mut primary) = (0, 0, 0);
         for word in &q {
-            if title_words.contains(word) || slug.split('-').any(|s| s == word) {
-                // Cost qualifiers should not outweigh the service itself.
-                primary += usize::from(!matches!(word.as_str(), "free" | "gratis"));
+            let named = title_words.contains(word) || slug.split('-').any(|s| s == word);
+            if named || aliases.split_ascii_whitespace().any(|s| s == word) {
                 matched += 1;
-            } else if aliases.split_ascii_whitespace().any(|s| s == word) {
-                matched += 1;
+                if subject(word) {
+                    specific += 1;
+                    primary += usize::from(named);
+                }
             }
         }
-        // A full question often has just two useful clues. No match on a lone stray word.
-        if matched == 0 || (matched == 1 && q.len() > 1) {
+        if specific == 0 || (matched == 1 && subjects > 1) {
             continue;
         }
         let exact = title_words == full || full.iter().map(String::as_str).eq(slug.split('-'));
-        let score = (exact, matched, primary, topic.is_some());
+        let score = (exact, specific, matched, primary, topic.is_some());
         let label = if topic.is_some() {
             title.to_owned()
         } else {
@@ -264,6 +270,7 @@ mod tests {
             assert_eq!(rows[0].url, format!("{ORIGIN}{path}"), "{q}");
         }
         for q in [
+            "ayuda para pagar",
             "who scored in overtime last night",
             "illegalities",
             "running shoes",
@@ -271,6 +278,36 @@ mod tests {
             "rent a carpet cleaner",
         ] {
             assert!(search(q, &body).unwrap().is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn topic_words_outrank_general_requests_for_help() {
+        let body = index(&TOPICS.iter().map(|r| r.0).collect::<Vec<_>>());
+        for (q, path) in [
+            ("How do I file my taxes?", "help-filing-taxes"),
+            ("tax help", "help-filing-taxes"),
+            ("me despidieron sin motivo", "es/despido-injustificado"),
+            (
+                "el dueño me quiere desalojar",
+                "es/evitar-desalojo-de-vivienda",
+            ),
+            ("file for a federal tax extension", "federal-tax-extensions"),
+            (
+                "ayuda para pagar la universidad",
+                "es/ayuda-economica-estudiantes",
+            ),
+            (
+                "ayuda para pagar la renta",
+                "es/ayuda-emergencia-pagar-renta",
+            ),
+            ("ayuda para pagar la luz", "es/ayuda-pagar-luz-gas"),
+        ] {
+            let hits = search(q, &body).unwrap();
+            assert_eq!(hits[0].url, format!("{ORIGIN}{path}"), "{q}");
+            if q.contains("universidad") {
+                assert!(hits.iter().all(|h| !h.url.contains("pagar-luz")));
+            }
         }
     }
 
@@ -326,8 +363,9 @@ mod tests {
         );
         assert!(discovery::plan(&[US_HELP.into(), "web".into()], "topic").is_err());
         for redirected in [true, false] {
-            let result = discovery::search(US_HELP, "private-marker", 1, async |url| {
-                assert_eq!(url, "https://www.usa.gov/sitemap.xml");
+            let mut requests = Vec::new();
+            let result = discovery::search(US_HELP, "lawyer", 1, async |url| {
+                requests.push(url.clone());
                 Ok(FetchedBody {
                     final_url: if redirected {
                         format!("{url}/other")
@@ -340,7 +378,12 @@ mod tests {
                 })
             })
             .await;
-            assert_eq!(result.is_err(), redirected);
+            assert_eq!(requests, ["https://www.usa.gov/sitemap.xml"]);
+            if redirected {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()[0].url, "https://www.usa.gov/legal-aid");
+            }
         }
     }
 }
