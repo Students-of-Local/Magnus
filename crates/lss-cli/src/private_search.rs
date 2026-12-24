@@ -1,6 +1,6 @@
 //! One provider per process. Never use the daemon, shared HTTP pool or application config.
 use lss_core::error::{LssError, Result};
-use lss_core::search::{archives, web};
+use lss_core::search::{archives, private_catalog, web};
 use lss_core::security::{UNTRUSTED_DATA_NOTICE, strip_tracking_params, validate_url_syntax};
 use lss_core::types::SearchHit;
 use reqwest::dns::{Name, Resolve, Resolving};
@@ -11,16 +11,10 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(clap::ValueEnum, Clone, Copy)]
-enum Source {
-    Web,
-    Arxiv,
-}
-
 #[derive(clap::Args)]
 pub struct Args {
-    #[arg(long, value_enum, default_value = "web")]
-    source: Source,
+    #[arg(long, value_parser = ["web", "arxiv", "github", "github_issues", "hf_models", "hf_datasets", "hf_spaces", "forum", "records", "onion", "news", "places", "weather", "alerts", "ip"], default_value = "web")]
+    source: String,
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=10))]
     limit: u8,
 }
@@ -75,7 +69,7 @@ fn client(port: NonZeroU16) -> Result<Client> {
         .map_err(|_| unavailable())
 }
 
-async fn web_report(mut response: reqwest::Response, limit: usize) -> Result<Value> {
+async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(unavailable());
     }
@@ -86,12 +80,23 @@ async fn web_report(mut response: reqwest::Response, limit: usize) -> Result<Val
         }
         body.extend_from_slice(&chunk);
     }
-    let html = std::str::from_utf8(&body).map_err(|_| unavailable())?;
-    // Allow a bounded number of unusable cards before the requested results.
-    report(Source::Web, web::parse_ddg_html(html, limit + 16), limit)
+    Ok(body)
 }
 
-fn report(source: Source, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
+async fn web_report(response: reqwest::Response, limit: usize) -> Result<Value> {
+    let body = bounded(response).await?;
+    let html = std::str::from_utf8(&body).map_err(|_| unavailable())?;
+    // Allow a bounded number of unusable cards before the requested results.
+    report("web", web::parse_ddg_html(html, limit + 16), limit, None)
+}
+
+fn report(
+    source: &str,
+    hits: Vec<SearchHit>,
+    limit: usize,
+    updated_at: Option<String>,
+) -> Result<Value> {
+    let had_candidates = !hits.is_empty();
     let hits: Vec<_> = hits
         .into_iter()
         .filter_map(|h| {
@@ -99,29 +104,57 @@ fn report(source: Source, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
                 return None;
             }
             let url = validate_url_syntax(&h.url, false).ok()?;
-            Some(json!({"title":h.title, "url":strip_tracking_params(&url).as_str(), "snippet":h.snippet}))
+            let mut row = json!({"title":h.title, "url":strip_tracking_params(&url).as_str(), "snippet":h.snippet});
+            if let Some(date) = h.published_at {row["published_at"] = date.into();}
+            if source == "alerts" {
+                for key in ["effective_at", "expires_at"] {
+                    row[key] = h.meta.get(key)?.clone();
+                }
+            }
+            Some(row)
         })
         .take(limit)
         .collect();
+    if had_candidates && hits.is_empty() {
+        return Err(unavailable());
+    }
     let provider = match source {
         // A block page or discarded links can look like an empty search.
-        Source::Web if hits.is_empty() => return Err(unavailable()),
-        Source::Web => "duckduckgo",
-        Source::Arxiv => "arxiv",
+        "web" if hits.is_empty() => return Err(unavailable()),
+        "web" => "duckduckgo",
+        _ => source,
     };
-    let result = json!({"route":"loopback_socks5h","provider":provider,"hits":hits,
+    let mut result = json!({"route":"loopback_socks5h","provider":provider,"hits":hits,
         "untrusted_source":true,"safety_notice":UNTRUSTED_DATA_NOTICE});
+    if let Some(updated) = updated_at {
+        result["updated_at"] = updated.into();
+    }
     if result.to_string().len() > 60 * 1024 {
         return Err(unavailable());
     }
     Ok(result)
 }
 
+fn quoted(terms: &str) -> Result<String> {
+    if terms.contains(['"', '\\']) || !terms.chars().any(char::is_alphanumeric) {
+        return Err(invalid());
+    }
+    Ok(format!(r#""{terms}""#))
+}
+
 async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
     let client = client(port)?;
     let limit = usize::from(args.limit);
-    match args.source {
-        Source::Web => {
+    let source = args.source.as_str();
+    match source {
+        "web" | "records" => {
+            let phrase;
+            let terms = if source == "records" {
+                phrase = quoted(terms)?;
+                &phrase
+            } else {
+                terms
+            };
             let response = client
                 .post("https://html.duckduckgo.com/html/")
                 .form(&[("q", terms)])
@@ -130,13 +163,36 @@ async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
                 .map_err(|_| unavailable())?;
             web_report(response, limit).await
         }
-        Source::Arxiv => report(
-            Source::Arxiv,
+        "arxiv" => report(
+            "arxiv",
             archives::search_arxiv(&client, terms, limit)
                 .await
                 .map_err(|_| unavailable())?,
             limit,
+            None,
         ),
+        _ => {
+            let url = private_catalog::request(source, terms, limit).ok_or_else(invalid)?;
+            let response = client
+                .get(url)
+                .header(
+                    "User-Agent",
+                    concat!(
+                        "local-studio-search/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (",
+                        env!("CARGO_PKG_REPOSITORY"),
+                        ")"
+                    ),
+                )
+                .send()
+                .await
+                .map_err(|_| unavailable())?;
+            let body = bounded(response).await?;
+            let hits = private_catalog::parse(source, terms, &body, chrono::Utc::now())
+                .ok_or_else(unavailable)?;
+            report(source, hits.hits, limit, hits.updated_at)
+        }
     }
 }
 
@@ -170,8 +226,22 @@ mod tests {
         assert!(query([255].as_slice()).is_err());
     }
 
+    #[test]
+    fn only_quote_one_public_phrase() {
+        for q in ["(202) 555-0100", "office@example.org", "17 Main Street"] {
+            assert_eq!(quoted(q).unwrap(), format!("\"{q}\""));
+        }
+        assert!(quoted("A\" OR B").is_err());
+    }
+
     #[tokio::test]
     async fn reject_oversize_and_unrecognized_pages() {
+        let redirect = axum::http::Response::builder()
+            .status(302)
+            .header("Location", "https://example.org")
+            .body("[]")
+            .unwrap();
+        assert!(bounded(redirect.into()).await.is_err());
         let response = |body: String| axum::http::Response::new(body).into();
         let html = r#"<div class="result"><a class="result__a" href="https://example.org/?utm_source=test">Evidence</a></div>"#;
         let out = web_report(response(html.into()), 1).await.unwrap();
@@ -204,14 +274,52 @@ mod tests {
         let out = web_report(response(mixed), 1).await.unwrap();
         assert_eq!(out["hits"].as_array().unwrap().len(), 1);
         assert_eq!(out["hits"][0]["url"], "https://example.org/first");
-        assert_eq!(report(Source::Arxiv, vec![], 1).unwrap()["hits"], json!([]));
+        assert_eq!(report("arxiv", vec![], 1, None).unwrap()["hits"], json!([]));
+    }
+
+    #[test]
+    fn alert_times_survive_empty_and_populated_reports() {
+        let now = "2026-12-21T12:00:00Z".parse().unwrap();
+        let updated = "2026-12-21T11:58:00Z";
+        let mut data = json!({"type":"FeatureCollection","updated":updated,"features":[]});
+        let run = |data: &Value| {
+            let out =
+                private_catalog::parse("alerts", "1,2", &serde_json::to_vec(data).unwrap(), now)
+                    .unwrap();
+            report("alerts", out.hits, 1, out.updated_at).unwrap()
+        };
+        assert_eq!(run(&data)["updated_at"], updated);
+        data["features"] = json!([{"id":"https://api.weather.gov/alerts/urn:oid:1",
+            "properties":{"id":"urn:oid:1","status":"Actual","messageType":"Alert",
+            "effective":"2026-12-21T11:00:00Z","expires":"2026-12-21T13:00:00Z",
+            "severity":"Severe","event":"Wind","description":"Example"}}]);
+        let result = run(&data);
+        assert_eq!(result["updated_at"], updated);
+        assert_eq!(
+            result["hits"][0]["effective_at"],
+            "2026-12-21T11:00:00+00:00"
+        );
+        assert_eq!(result["hits"][0]["expires_at"], "2026-12-21T13:00:00+00:00");
     }
 
     #[tokio::test]
     async fn only_send_hostname_to_loopback_on_refusal() {
-        for (source, host) in [
-            (Source::Web, "html.duckduckgo.com"),
-            (Source::Arxiv, "export.arxiv.org"),
+        for (source, host, terms) in [
+            ("web", "html.duckduckgo.com", "private-marker"),
+            ("records", "html.duckduckgo.com", "office@example.org"),
+            ("arxiv", "export.arxiv.org", "private-marker"),
+            ("github", "api.github.com", "private-marker"),
+            ("github_issues", "api.github.com", "repo:org/tool"),
+            ("hf_models", "huggingface.co", "private-marker"),
+            ("hf_datasets", "huggingface.co", "private-marker"),
+            ("hf_spaces", "huggingface.co", "private-marker"),
+            ("forum", "hn.algolia.com", "private-marker"),
+            ("onion", "raw.githubusercontent.com", "private-marker"),
+            ("news", "news.un.org", "private-marker"),
+            ("places", "geocoding-api.open-meteo.com", "private-marker"),
+            ("weather", "api.open-meteo.com", "0,0"),
+            ("alerts", "api.weather.gov", "38,-77"),
+            ("ip", "stat.ripe.net", "1.1.1.1"),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
@@ -233,7 +341,14 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let request = search(Args { source, limit: 1 }, "private-marker", port);
+            let request = search(
+                Args {
+                    source: source.into(),
+                    limit: 1,
+                },
+                terms,
+                port,
+            );
             let ((), err) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(proxy, request)
             })

@@ -195,11 +195,27 @@ python3 -c 'import getpass, sys; sys.stdout.write(getpass.getpass("Query "))' | 
 node packages/mcp/dist/cli.js --private-search --print-config
 ```
 
-The first command reads one UTF-8 query of up to 1024 bytes from stdin and returns JSON. Choose `web` for DuckDuckGo or `arxiv` for papers. The second prints an MCP configuration with only the `private_search` tool. Use a trusted local `LSS_BIN`. Restart the agent with this profile instead of the standard or compact server. Call with `{"query":"orbital mechanics","source":"arxiv","limit":3}`. The limit is 1 to 10. Other tools installed in the agent remain outside this profile.
+The first command reads one UTF-8 query of up to 1024 bytes from stdin and returns JSON. The second prints an MCP configuration with only the `private_search` tool. Use a trusted local `LSS_BIN`. Restart the agent with this profile instead of the standard or compact server. Call with `{"query":"repo:astral-sh/uv is:issue is:open resolver","source":"github_issues","limit":3}`. Use `source` for the provider and `limit` from 1 to 10. Unknown fields fail before a search. Other tools installed in the agent remain outside this profile.
 
-Only the selected provider receives the request over HTTPS. The client delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Web pages without recognizable hits return an error because they may be block pages. Never retry a private query in ordinary search without explicit permission.
+Each call selects one source. Only `news` and `onion` keep the terms local by retrieving a fixed index. **All other sources receive the query**, including any IP address or coordinates you supply.
 
-The provider sees the query. The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
+| Source | What to search |
+| --- | --- |
+| `web` (default), `arxiv` | DuckDuckGo web results or arXiv papers |
+| `github`, `github_issues` | Public [repositories, issues and pull requests](https://docs.github.com/en/rest/search/search). Try `ocr in:readme language:Rust` or `repo:rust-lang/rust is:pr parser`. No authenticated code search. |
+| `hf_models`, `hf_datasets`, `hf_spaces` | Public [Hugging Face Hub](https://huggingface.co/docs/hub/api) names, repository IDs or a paper tag such as `arxiv:2406.17557`. Exact IDs rank first in a sample of up to 30. |
+| `forum`, `records` | Search [Hacker News](https://hn.algolia.com/) discussions or send one public phrase in quotes to DuckDuckGo. Try a published office email, phone or street address. Check the original record. A search match cannot establish identity. |
+| `onion` | Search names and categories in [Alec Muffett's Real-World Onion Sites](https://github.com/alecmuffett/real-world-onion-sites) (CC BY-SA). Try `BBC`. The directory search checks address shape only and never visits services. Verify each address with its publisher before using Tor Browser. |
+| `news` | Match a phrase such as `ceasefire` against the last seven days in the current [UN News](https://news.un.org/) English feed. Check publication times and corroborate reports. |
+| `places`, `weather` | Look up a place name or send `latitude,longitude` to [Open-Meteo](https://open-meteo.com/en/docs) for a current model estimate up to one hour old. [Free access is for noncommercial use](https://open-meteo.com/en/terms). |
+| `alerts` | Send `latitude,longitude` to the [US National Weather Service](https://www.weather.gov/documentation/services-web-alerts) for active alerts. Check `updated_at` even on an empty list, and `effective_at` and `expires_at` on each alert. The feed must be updated within 30 minutes. Wait at least 30 seconds between requests. |
+| `ip` | Look up a public IPv4 or IPv6 address in [RIPEstat](https://stat.ripe.net/docs/data-api/api-endpoints/prefix-overview). Results show a routing prefix, origin network and holder as of the stated time. The lookup never contacts the address. |
+
+Coordinates use at most four decimal places, for example `38.91,-77.04`. No device location is read. An empty result or partial list cannot establish safety. Use official warning channels for emergencies. Data, sources and Tor availability can change.
+
+The client uses HTTPS and delegates name resolution to the local SOCKS5h listener. It skips account keys, application config, the daemon, shared proxies, response caches, redirects and automatic page visits. A failed request stops there. Web pages without recognizable hits return an error because they may be block pages. Never retry a private query in ordinary search without explicit permission.
+
+The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
 
 ## Check routes before sending a query
 

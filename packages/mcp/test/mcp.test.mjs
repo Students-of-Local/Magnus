@@ -1643,7 +1643,11 @@ test("private profile accepts only piped queries and never falls back to the dae
 const q = require("node:fs").readFileSync(0, "utf8");
 require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
 const output = JSON.stringify({route:"loopback_socks5h",provider:"duckduckgo",hits:[]});
-if (q === "hang") setInterval(() => {}, 200);
+if (q === "mismatch") process.stdout.write(output);
+else if (process.argv[4] === "alerts") process.stdout.write(JSON.stringify({...JSON.parse(output),provider:"alerts",updated_at:"2026-12-21T11:58:00Z",
+  hits:q==="catalog"?[]:[{url:"https://api.weather.gov/alerts/urn:oid:1",title:"Wind",snippet:"Example",effective_at:"2026-12-21T11:00:00Z",expires_at:"2026-12-21T13:00:00Z"}]}, (key,value) => key === q ? undefined : value));
+else if (q === "catalog") process.stdout.write(JSON.stringify({...JSON.parse(output),provider:process.argv[4]==="records"?"duckduckgo":process.argv[4]}));
+else if (q === "hang") setInterval(() => {}, 200);
 else if (q === "huge") process.stdout.write(output.padEnd(65537));
 else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "private-search --source web --limit 5" ||
   process.env.LSS_SERVER_TOKEN || process.env.LSS_SERVER_URL || process.env.LSS_CONFIG || process.env.LSS_PRIVATE_TOR_PORT !== "9150") {
@@ -1660,11 +1664,33 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
     const count = () => readFileSync(binary + ".calls", "utf8").length;
     const before = count();
+    for (const extra of [{kind:"onion"},{sources:["news"]}]) {
+      const denied = await call({query:"SENTINEL 雪🐾", ...extra});
+      assert.ok(denied.isError);
+      assert.doesNotMatch(JSON.stringify(denied), /SENTINEL/);
+    }
     assert.ok((await call({query:"\ud800"})).isError);
     assert.equal(count(), before);
     const ok = await call({query:"SENTINEL 雪🐾"});
     assert.match(ok.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
     assert.match(ok.content[0].text, /loopback_socks5h/);
+    for (const source of ["onion","records","ip","weather","alerts","news","forum","places","github","github_issues","hf_models","hf_datasets","hf_spaces"]) {
+      const reply = await call({query:"catalog",source});
+      assert.match(reply.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+      assert.ok(reply.content[0].text.includes(source === "records" ? "duckduckgo" : source));
+    }
+    assert.ok((await call({query:"mismatch",source:"onion"})).isError);
+    for (const query of ["updated_at","effective_at","expires_at"]) {
+      assert.ok((await call({query,source:"alerts"})).isError);
+    }
+    for (const query of ["catalog","warning"]) {
+      const text = (await call({query,source:"alerts"})).content[0].text;
+      assert.match(text,/2026-12-21T11:58:00Z/);
+      if (query === "warning") {
+        assert.match(text,/2026-12-21T11:00:00Z/);
+        assert.match(text,/2026-12-21T13:00:00Z/);
+      }
+    }
     assert.equal(requests, 0);
   } finally {
     await client.close();

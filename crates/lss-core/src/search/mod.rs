@@ -5,6 +5,7 @@ pub(crate) mod community;
 pub mod custom_sources;
 pub mod datasets;
 mod discovery;
+pub use discovery::private_catalog;
 pub(crate) mod editions;
 pub(crate) mod frontier;
 pub mod knowledge;
