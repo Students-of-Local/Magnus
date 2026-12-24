@@ -1742,6 +1742,56 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
   }
 });
 
+test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async () => {
+  const { spawnSync } = await import("node:child_process");
+  const run = (obj, ok = true) => {
+    const input = typeof obj === "string" ? obj : JSON.stringify(obj);
+    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, encoding: "utf8", timeout: 5000 });
+    assert.equal(p.signal, null);
+    assert.equal(p.status, ok ? 0 : 2);
+    assert.equal(p.stderr, "");
+    assert.ok(Buffer.byteLength(p.stdout) <= 32768);
+    assert.doesNotMatch(p.stdout, /PRIVATE|https?:|script>/i);
+    const report = JSON.parse(p.stdout);
+    if (ok) assert.match(report.safety_notice, /UNTRUSTED/);
+    else assert.deepEqual(Object.keys(report), ["error"]);
+    return report;
+  };
+  const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
+  const a = { url: "https://A.pages.dev./PRIVATE?k=PRIVATE", schema: org("News", "https://b.pages.dev/PRIVATE"),
+    expected_host: "other.example", package_json: { dependencies: { "@org/demo": "PRIVATE", rust: "git+https://PRIVATE" },
+      scripts: { test: "PRIVATE" }, devDependencies: { PRIVATE: "*" } } };
+  const b = { url: "https://b.pages.dev", schema: org("news") };
+  const c = { url: "https://a.pages.dev", schema: org("Other") };
+  const result = run({ sites: [a, b, c, { url: "https://pages.dev.example" }] });
+  assert.deepEqual(result.sites[0].declared_dependencies, ["@org/demo", "rust"]);
+  assert.equal(result.sites[0].host, "a.pages.dev");
+  assert.equal(result.sites[0].platform_hint, "Cloudflare Pages");
+  assert.deepEqual(result.sites[0].review, ["unexpected_host"]);
+  assert.equal(result.sites[3].platform_hint, null);
+  assert.deepEqual(result.comparisons[0], { records: [1, 2], evidence: ["same_claimed_publisher", "same_claimed_parent", "same_as_first_to_second"] });
+  assert.deepEqual(result.comparisons[1], { records: [1, 3], evidence: ["conflicting_claimed_publisher"] });
+  assert.deepEqual(run({ sites: [{ ...a, schema: { publisher: { name: "News", url: b.url } } }, b] }).comparisons[0].evidence,
+    ["same_claimed_publisher", "publisher_link_first_to_second"]);
+  const row = { url: b.url };
+  assert.deepEqual(run({ sites: [row, { url: c.url }] }).comparisons, []);
+  assert.deepEqual(run({ sites: [row, { ...row, url: "https://B.pages.dev." }] }).comparisons, []);
+  const valid = JSON.stringify({ sites: [row] });
+  run(valid.padEnd(262144));
+  const pkg = n => ({ ...row, package_json: { dependencies: Object.fromEntries(Array.from({ length: n }, (_, i) => ["long-library-package" + i, "*"])) } });
+  run({ sites: [pkg(128)] });
+  run({ sites: Array(12).fill(row) });
+  const nested = n => ({ sites: [{ ...row, schema: { extra: JSON.parse("[".repeat(n) + "]".repeat(n)) } }] });
+  run(nested(12));
+  run(nested(13), false);
+  for (const site of [{ url: "https://PRIVATE@a.example" }, { url: "https://PRIVATE%40a.example" },
+    { ...row, package_json: { dependencies: { "https://PRIVATE": "*" } } }, pkg(129),
+    { ...row, schema: org("<script>PRIVATE</script>") }, { ...row, schema: org("News", "file:///PRIVATE") }])
+    run({ sites: [site] }, false);
+  for (const bad of [valid.padEnd(262145), '{"sites":[],"sites":[{"url":"https://PRIVATE.example"}]}',
+    { sites: Array(13).fill(row) }, { sites: Array(12).fill(pkg(128)) }]) run(bad, false);
+});
+
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
