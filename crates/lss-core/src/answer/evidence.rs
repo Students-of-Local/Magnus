@@ -89,7 +89,7 @@ pub(super) fn rank(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
     ranked
 }
 
-pub(super) fn excerpt(text: &str) -> String {
+fn excerpt(text: &str, query: &str) -> String {
     let clean = sanitize_external_text(text, 20_000);
     if clean.chars().nth(700).is_none() {
         return clean;
@@ -99,9 +99,35 @@ pub(super) fn excerpt(text: &str) -> String {
     if size <= 700 {
         return super::inline_links(&clean, 700 - size).into_owned();
     }
-    let end = plain.char_indices().nth(699).unwrap().0;
-    let boundary = plain[..end].rfind(char::is_whitespace).unwrap_or(end);
-    format!("{}…", &plain[..boundary])
+    // Match against the whole report, then show context on both sides of the hit.
+    let plain = visible_prose(&plain);
+    let mut terms = super::tokenize_terms(query);
+    if terms.is_empty() {
+        terms = super::short_query_terms(query);
+    }
+    let lower = plain.to_ascii_lowercase();
+    let anchor = terms
+        .iter()
+        .filter_map(|t| lower.find(&t.to_ascii_lowercase()))
+        .min()
+        .unwrap_or(0);
+    let (prefix, start) = plain[..anchor]
+        .char_indices()
+        .rev()
+        .nth(300)
+        .map_or(("", 0), |(i, _)| ("…", i));
+    let mut view = format!("{prefix}{}", &plain[start..]);
+    if let Some((i, _)) = view.char_indices().nth(699)
+        && view.chars().nth(700).is_some()
+    {
+        let cut = view[..i]
+            .rfind(char::is_whitespace)
+            .filter(|&n| n > prefix.len() + anchor - start)
+            .unwrap_or(i);
+        view.truncate(cut);
+        view.push('…');
+    }
+    view
 }
 
 // Preserve rank within each pass. A repeated excerpt cannot use up a host's first slot.
@@ -109,6 +135,7 @@ pub(super) fn select(
     pool: &[CandidatePassage],
     ranked: &[(usize, f64)],
     limit: usize,
+    query: &str,
 ) -> Vec<(usize, f64, String)> {
     let mut chosen = vec![];
     let mut counts = HashMap::new();
@@ -128,7 +155,7 @@ pub(super) fn select(
             if first && hosts.contains(&key) {
                 continue;
             }
-            let passage = excerpt(&c.text);
+            let passage = excerpt(&c.text, query);
             let text = visible_prose(&passage);
             if text.is_empty() || !seen.insert(text) {
                 continue;
@@ -166,9 +193,24 @@ fn difference(a: &[&str], b: &[&str]) -> Option<Difference> {
         return None;
     }
     if a.len() == b.len() {
+        if a[i + 1..] != b[i + 1..] {
+            return None;
+        }
+        let can =
+            |s: &str, t: &str| s.eq_ignore_ascii_case("can") && t.eq_ignore_ascii_case("cannot");
+        if can(a[i], b[i]) || can(b[i], a[i]) {
+            return Some(Difference::Negation);
+        }
+        if i > 0
+            && matches!(
+                a[i - 1].to_ascii_lowercase().as_str(),
+                "highway" | "station" | "route" | "sensor" | "site" | "flight" | "id" | "#"
+            )
+        {
+            return None;
+        }
         let number = |s: &str| s.as_bytes().last().is_some_and(u8::is_ascii_digit);
-        return (number(a[i]) && number(b[i]) && a[i + 1..] == b[i + 1..])
-            .then_some(Difference::Number);
+        return (number(a[i]) && number(b[i])).then_some(Difference::Number);
     }
     (i > 0
         && long[i].eq_ignore_ascii_case("not")
@@ -220,7 +262,9 @@ pub(super) fn check(
     let text: Vec<_> = visible.iter().map(|s| tokens(s)).collect();
     for (i, a) in rows.iter().enumerate() {
         for (j, b) in rows.iter().enumerate().skip(i + 1) {
-            if !a.passage.ends_with('…')
+            if !a.passage.starts_with('…')
+                && !b.passage.starts_with('…')
+                && !a.passage.ends_with('…')
                 && !b.passage.ends_with('…')
                 && let Some(difference) = difference(&text[i], &text[j])
             {
@@ -317,7 +361,7 @@ mod tests {
             ("unread", "rumor"),
             ("a", "first account"),
             ("www.a", "followup"),
-            ("b", "**first**   [account](https://b.example/copy/1)"),
+            ("b", "*first*   [account](https://b.example/copy/1)"),
             ("b", "another report"),
             ("b", "second report"),
             ("b", "third report"),
@@ -335,12 +379,15 @@ mod tests {
             warnings: vec![],
         });
         let ranked: Vec<_> = (0..pool.len()).map(|i| (i, 10.0 - i as f64)).collect();
-        let ids: Vec<_> = select(&pool, &ranked, 6).iter().map(|p| p.0).collect();
+        let ids: Vec<_> = select(&pool, &ranked, 6, "first")
+            .iter()
+            .map(|p| p.0)
+            .collect();
         assert_eq!(ids, [1, 4, 2, 5, 0]);
         let mut clipped = pool;
         clipped[1].text = format!("{} 322.34 cm", "x".repeat(696));
         assert_eq!(
-            select(&clipped, &ranked, 1)[0].2,
+            select(&clipped, &ranked, 1, "x")[0].2,
             format!("{}…", "x".repeat(696))
         );
     }
@@ -367,7 +414,7 @@ mod tests {
                 "x".repeat(720)
             ),
         }];
-        let chosen = select(&pool, &[(0, 1.0)], 1);
+        let chosen = select(&pool, &[(0, 1.0)], 1, "reservoir");
         assert_eq!(
             chosen[0].2,
             "The reservoir rose 3.20 cm in [April](/reports)."
@@ -388,6 +435,46 @@ mod tests {
                 Some(Difference::Negation)
             );
         }
+    }
+
+    #[test]
+    fn can_and_cannot_must_share_the_rest_of_the_claim() {
+        let a = tokens("The bridge can open.");
+        let b = tokens("The bridge cannot open.");
+        assert_eq!(difference(&a, &b), Some(Difference::Negation));
+        assert_eq!(difference(&b, &a), Some(Difference::Negation));
+        assert_eq!(difference(&a, &tokens("The bridge cannot close.")), None);
+    }
+
+    #[test]
+    fn compare_measurements_without_conflating_numbered_subjects() {
+        for subject in ["Highway", "Station"] {
+            let a = format!("{subject} 101 recorded 32 accidents.");
+            let b = format!("{subject} 280 recorded 32 accidents.");
+            let c = format!("{subject} 101 recorded 42 accidents.");
+            assert_eq!(difference(&tokens(&a), &tokens(&b)), None);
+            assert_eq!(
+                difference(&tokens(&a), &tokens(&c)),
+                Some(Difference::Number)
+            );
+        }
+    }
+
+    #[test]
+    fn emphasis_cannot_change_corpus_scores() {
+        let expected = rank("reservoir bridge", &["reservoir 32 cm", "bridge 42 cm"]);
+        for markup in [
+            "*reservoir* 32 cm",
+            "reservoir _32_ cm",
+            "reservoir *32* cm",
+        ] {
+            let text = visible_prose(markup);
+            assert_eq!(text, "reservoir 32 cm");
+            let docs = ["reservoir 32 cm", "bridge 42 cm", &text];
+            assert_eq!(rank("reservoir bridge", &docs)[0], expected[0]);
+        }
+        let formula = "x_y_z = 2 * 3 * 4 + x*y*z";
+        assert_eq!(visible_prose(formula), formula);
     }
 
     #[test]

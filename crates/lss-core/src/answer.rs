@@ -216,24 +216,31 @@ pub async fn answer_query(
         }
     }
 
-    let displayed: Vec<_> = pool.iter().map(|c| evidence::excerpt(&c.text)).collect();
-    let visible: Vec<_> = displayed.iter().map(|p| visible_prose(p)).collect();
+    let visible: Vec<_> = pool
+        .iter()
+        .map(|c| visible_prose(&sanitize_external_text(&c.text, 20_000)))
+        .collect();
     let scored_indices = evidence::rank(
         query,
         &visible.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
     );
     let mut citations = Vec::new();
-    for (idx, score, passage) in
-        evidence::select(&pool, &scored_indices, opts.max_passages.clamp(1, 16))
-    {
+    let limit = opts.max_passages.clamp(1, 16);
+    for (idx, score, passage) in evidence::select(&pool, &scored_indices, limit, query) {
         let cand = &pool[idx];
         // Fast SIMD prompt-injection check on every selected passage.
         let mut warnings = cand.warnings.clone();
-        let scan = scan_bytes_with_options(cand.text.as_bytes(), "passage.txt", None, false);
-        for f in scan.findings {
-            let label = format!("{}: {}", f.rule, f.detail);
-            if !warnings.contains(&label) {
-                warnings.push(label);
+        let rendered = visible_prose(&passage);
+        let mut inputs = HashSet::new();
+        for text in [&cand.text, &passage, &rendered] {
+            if !inputs.insert(text) {
+                continue;
+            }
+            for f in scan_bytes_with_options(text.as_bytes(), "passage.txt", None, false).findings {
+                let label = format!("{}: {}", f.rule, f.detail);
+                if !warnings.contains(&label) {
+                    warnings.push(label);
+                }
             }
         }
         citations.push(CitedPassage {
@@ -457,13 +464,32 @@ fn has_reading_unit(number_and_unit: &str) -> bool {
 
 // Use link labels for matching. Preserve the original links in cited passages and scans.
 fn visible_prose(text: &str) -> String {
-    static BOLD: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\*\*([^*]+)\*\*").unwrap());
+    static STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_").unwrap()
+    });
     let plain = inline_links(text, 0);
-    BOLD.replace_all(&plain, "$1")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut words = String::new();
+    let mut end = 0;
+    for m in STYLE.find_iter(&plain) {
+        let raw = m.as_str();
+        let n = if raw.starts_with("**") || raw.starts_with("__") {
+            2
+        } else {
+            1
+        };
+        let inner = &raw[n..raw.len() - n];
+        if inner.trim() != inner
+            || plain[..m.start()].ends_with(char::is_alphanumeric)
+            || plain[m.end()..].starts_with(char::is_alphanumeric)
+        {
+            continue;
+        }
+        words.push_str(&plain[end..m.start()]);
+        words.push_str(inner);
+        end = m.end();
+    }
+    words.push_str(&plain[end..]);
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // A destination costs extra characters. Preserve it only if the entire visible text still fits.
