@@ -399,6 +399,16 @@ fn place(row: &Value) -> Option<SearchHit> {
 }
 
 fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
+    news_feed(xml, query, now, false)
+}
+
+fn news_feed(
+    xml: &str,
+    query: &str,
+    now: DateTime<Utc>,
+    require_current: bool,
+) -> Option<Vec<SearchHit>> {
+    let mut current = false;
     let options = roxmltree::ParsingOptions {
         nodes_limit: 10000,
         ..Default::default()
@@ -427,17 +437,19 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
             .with_timezone(&Utc);
         let title = read("title")?;
         let desc = read("description").unwrap_or("");
-        if !(now - Duration::days(7)..=now).contains(&date)
-            || ![title, desc].iter().any(|s| {
-                super::contains_term(
-                    &s.split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase(),
-                    &phrase,
-                )
-            })
-        {
+        if !(now - Duration::days(7)..=now).contains(&date) {
+            continue;
+        }
+        let matches = [title, desc].iter().any(|s| {
+            super::contains_term(
+                &s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+                &phrase,
+            )
+        });
+        if !matches && !require_current {
             continue;
         }
         let guid = read("guid")?;
@@ -451,11 +463,15 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
             return None;
         }
         let mut h = hit(NEWS, "news", title, guid.into(), desc)?;
+        current = true;
+        if !matches {
+            continue;
+        }
         h.published_at = Some(date.to_rfc3339());
         h.meta.insert("publisher".into(), json!("UN News"));
         hits.push(h);
     }
-    Some(hits)
+    (current || !require_current).then_some(hits)
 }
 
 #[cfg(test)]

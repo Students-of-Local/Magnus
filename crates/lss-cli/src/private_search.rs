@@ -87,10 +87,15 @@ async fn web_report(response: reqwest::Response, limit: usize) -> Result<Value> 
     let body = bounded(response).await?;
     let html = std::str::from_utf8(&body).map_err(|_| unavailable())?;
     // Allow a bounded number of unusable cards before the requested results.
-    report("web", web::parse_ddg_html(html, limit + 16), limit)
+    report("web", web::parse_ddg_html(html, limit + 16), limit, None)
 }
 
-fn report(source: &str, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
+fn report(
+    source: &str,
+    hits: Vec<SearchHit>,
+    limit: usize,
+    updated_at: Option<String>,
+) -> Result<Value> {
     let had_candidates = !hits.is_empty();
     let hits: Vec<_> = hits
         .into_iter()
@@ -101,6 +106,11 @@ fn report(source: &str, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
             let url = validate_url_syntax(&h.url, false).ok()?;
             let mut row = json!({"title":h.title, "url":strip_tracking_params(&url).as_str(), "snippet":h.snippet});
             if let Some(date) = h.published_at {row["published_at"] = date.into();}
+            if source == "alerts" {
+                for key in ["effective_at", "expires_at"] {
+                    row[key] = h.meta.get(key)?.clone();
+                }
+            }
             Some(row)
         })
         .take(limit)
@@ -114,8 +124,11 @@ fn report(source: &str, hits: Vec<SearchHit>, limit: usize) -> Result<Value> {
         "web" => "duckduckgo",
         _ => source,
     };
-    let result = json!({"route":"loopback_socks5h","provider":provider,"hits":hits,
+    let mut result = json!({"route":"loopback_socks5h","provider":provider,"hits":hits,
         "untrusted_source":true,"safety_notice":UNTRUSTED_DATA_NOTICE});
+    if let Some(updated) = updated_at {
+        result["updated_at"] = updated.into();
+    }
     if result.to_string().len() > 60 * 1024 {
         return Err(unavailable());
     }
@@ -156,6 +169,7 @@ async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
                 .await
                 .map_err(|_| unavailable())?,
             limit,
+            None,
         ),
         _ => {
             let url = private_catalog::request(source, terms, limit).ok_or_else(invalid)?;
@@ -177,7 +191,7 @@ async fn search(args: Args, terms: &str, port: NonZeroU16) -> Result<Value> {
             let body = bounded(response).await?;
             let hits = private_catalog::parse(source, terms, &body, chrono::Utc::now())
                 .ok_or_else(unavailable)?;
-            report(source, hits, limit)
+            report(source, hits.hits, limit, hits.updated_at)
         }
     }
 }
@@ -260,7 +274,32 @@ mod tests {
         let out = web_report(response(mixed), 1).await.unwrap();
         assert_eq!(out["hits"].as_array().unwrap().len(), 1);
         assert_eq!(out["hits"][0]["url"], "https://example.org/first");
-        assert_eq!(report("arxiv", vec![], 1).unwrap()["hits"], json!([]));
+        assert_eq!(report("arxiv", vec![], 1, None).unwrap()["hits"], json!([]));
+    }
+
+    #[test]
+    fn alert_times_survive_empty_and_populated_reports() {
+        let now = "2026-12-21T12:00:00Z".parse().unwrap();
+        let updated = "2026-12-21T11:58:00Z";
+        let mut data = json!({"type":"FeatureCollection","updated":updated,"features":[]});
+        let run = |data: &Value| {
+            let out =
+                private_catalog::parse("alerts", "1,2", &serde_json::to_vec(data).unwrap(), now)
+                    .unwrap();
+            report("alerts", out.hits, 1, out.updated_at).unwrap()
+        };
+        assert_eq!(run(&data)["updated_at"], updated);
+        data["features"] = json!([{"id":"https://api.weather.gov/alerts/urn:oid:1",
+            "properties":{"id":"urn:oid:1","status":"Actual","messageType":"Alert",
+            "effective":"2026-12-21T11:00:00Z","expires":"2026-12-21T13:00:00Z",
+            "severity":"Severe","event":"Wind","description":"Example"}}]);
+        let result = run(&data);
+        assert_eq!(result["updated_at"], updated);
+        assert_eq!(
+            result["hits"][0]["effective_at"],
+            "2026-12-21T11:00:00+00:00"
+        );
+        assert_eq!(result["hits"][0]["expires_at"], "2026-12-21T13:00:00+00:00");
     }
 
     #[tokio::test]

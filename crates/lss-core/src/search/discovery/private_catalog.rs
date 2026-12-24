@@ -1,6 +1,6 @@
 //! Only the isolated CLI sends these requests. No config, cache or automatic follow-ups.
 mod live;
-use super::{DateTime, NEWS, PLACES, SearchHit, Url, Utc, Value, hit, hub, pinpoint};
+use super::{DateTime, PLACES, SearchHit, Url, Utc, Value, hit, hub, pinpoint};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -38,23 +38,39 @@ pub fn request(source: &str, q: &str, limit: usize) -> Option<String> {
     )
 }
 
-pub fn parse(source: &str, q: &str, body: &[u8], now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
-    match source {
-        "onion" => return directory(std::str::from_utf8(body).ok()?, q),
-        "news" => return super::parse(NEWS, q, now, body),
-        "places" => return super::parse(PLACES, q, now, body),
-        _ => {}
-    }
-    let data: Value = serde_json::from_slice(body).ok()?;
+pub struct Results {
+    pub hits: Vec<SearchHit>,
+    pub updated_at: Option<String>,
+}
+
+pub fn parse(source: &str, q: &str, body: &[u8], now: DateTime<Utc>) -> Option<Results> {
+    let mut updated_at = None;
+    let hits = match source {
+        "onion" => directory(std::str::from_utf8(body).ok()?, q)?,
+        "news" => super::news_feed(std::str::from_utf8(body).ok()?, q, now, true)?,
+        "places" => super::parse(PLACES, q, now, body)?,
+        _ => {
+            let data: Value = serde_json::from_slice(body).ok()?;
+            let rows = json_hits(source, q, &data, now)?;
+            if source == "alerts" {
+                updated_at = Some(data["updated"].as_str()?.into());
+            }
+            rows
+        }
+    };
+    Some(Results { hits, updated_at })
+}
+
+fn json_hits(source: &str, q: &str, data: &Value, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
     if let Some(kind) = source.strip_prefix("hf_") {
-        return hub::parse(source, kind, q, &data);
+        return hub::parse(source, kind, q, data);
     }
     let (rows, total) = match source {
         "github" | "github_issues" if data["incomplete_results"] == false => {
             (&data["items"], &data["total_count"])
         }
         "forum" => (&data["hits"], &data["nbHits"]),
-        _ => return live::parse(source, q, &data, now),
+        _ => return live::parse(source, q, data, now),
     };
     let rows = rows.as_array()?;
     let total = total.as_u64()?;
@@ -113,7 +129,7 @@ fn directory(text: &str, q: &str) -> Option<Vec<SearchHit>> {
         Regex::new(concat!(
             r"^### \[([^\]]{1,300})\]\((https?://",
             r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*",
-            r"[a-z2-7]{55}d\.onion(?:/[A-Za-z0-9_./~-]*)?)\)$",
+            r"[a-z2-7]{54}[aiqy]d\.onion(?:/[A-Za-z0-9_./~-]*)?)\)$",
         ))
         .unwrap()
     });
@@ -184,6 +200,7 @@ mod tests {
             "HOST/a/../b",
             "HOST/?x",
             "short.onion",
+            &format!("{}bd.onion", "a".repeat(54)),
         ] {
             text.push_str(&entry(&bad.replace("HOST", &host)));
         }
@@ -193,6 +210,23 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].url, format!("https://www.{host}/en"));
         assert!(directory(&text, "absent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_current_feed_can_have_no_matches_but_a_stale_one_cannot() {
+        let now = "2026-12-21T12:00:00Z".parse().unwrap();
+        let feed = |date: &str| {
+            format!(
+                "<rss><channel><item><title>Report</title><guid>https://news.un.org/en/story/2026/12/1</guid><pubDate>{date} Dec 2026 12:00:00 +0000</pubDate></item></channel></rss>"
+            )
+        };
+        assert!(parse("news", "report", feed("13").as_bytes(), now).is_none());
+        assert!(
+            parse("news", "other", feed("14").as_bytes(), now)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
     }
 
     #[test]
@@ -206,7 +240,12 @@ mod tests {
         r["html_url"] = json!("https://elsewhere.test/");
         assert!(discussion("github_issues", &r).is_none());
         let empty = br#"{"items":[],"total_count":0,"incomplete_results":false}"#;
-        assert!(parse("github", "x", empty, Utc::now()).unwrap().is_empty());
+        assert!(
+            parse("github", "x", empty, Utc::now())
+                .unwrap()
+                .hits
+                .is_empty()
+        );
         assert!(parse("github", "x", br#"{"message":"rate limited"}"#, Utc::now()).is_none());
         assert!(request("hf_other", "bert", 1).is_none());
     }

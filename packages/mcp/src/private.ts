@@ -13,7 +13,11 @@ const fields = {
 const request = z.object(fields).strict("Unknown private search option");
 const result = z.object({
   route: z.literal("loopback_socks5h"), provider: z.string(),
-  hits: z.array(z.object({ title: z.string(), url: z.string(), snippet: z.string(), published_at: z.string().optional() })).max(10),
+  updated_at: z.string().optional(),
+  hits: z.array(z.object({
+    title: z.string(), url: z.string(), snippet: z.string(), published_at: z.string().optional(),
+    effective_at: z.string().optional(), expires_at: z.string().optional(),
+  })).max(10),
 });
 let active = 0;
 
@@ -38,6 +42,7 @@ export async function privateLookup(binary: string, input: z.infer<typeof reques
     });
     const data = result.parse(response);
     if (data.provider !== (source === "web" || source === "records" ? "duckduckgo" : source) || data.hits.length > limit) throw Error();
+    if (source === "alerts" && (!data.updated_at || data.hits.some(h => !h.effective_at || !h.expires_at))) throw Error();
     const text = wrapUntrustedPayload("private_search", data);
     if (Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text }] })) > cap) throw Error();
     return text;

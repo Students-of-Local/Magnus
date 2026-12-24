@@ -97,10 +97,19 @@ pub(super) fn parse(
     let mut hits = vec![];
     for row in d["features"].as_array()? {
         let p = &row["properties"];
-        if p["status"].as_str()? != "Actual"
-            || !matches!(p["messageType"].as_str()?, "Alert" | "Update")
-            || stamp(&p["effective"])? > now
-            || stamp(&p["expires"])? <= now
+        let status = p["status"].as_str()?;
+        let kind = p["messageType"].as_str()?;
+        if !matches!(status, "Actual" | "Exercise" | "System" | "Test" | "Draft")
+            || !matches!(kind, "Alert" | "Update" | "Cancel" | "Ack" | "Error")
+        {
+            return None;
+        }
+        let effective = stamp(&p["effective"])?;
+        let expires = stamp(&p["expires"])?;
+        if status != "Actual"
+            || !matches!(kind, "Alert" | "Update")
+            || effective > now
+            || expires <= now
             || (!p["ends"].is_null() && stamp(&p["ends"])? <= now)
         {
             continue;
@@ -120,16 +129,23 @@ pub(super) fn parse(
         let info = format!(
             "NWS {}. Expires {}. {}",
             p["severity"].as_str()?,
-            stamp(&p["expires"])?,
+            expires,
             p["description"].as_str()?
         );
-        hits.push(hit(
+        let mut warning = hit(
             source,
             source,
             p["headline"].as_str().or_else(|| p["event"].as_str())?,
             url,
             &info,
-        )?);
+        )?;
+        warning
+            .meta
+            .insert("effective_at".into(), effective.to_rfc3339().into());
+        warning
+            .meta
+            .insert("expires_at".into(), expires.to_rfc3339().into());
+        hits.push(warning);
     }
     Some(hits)
 }
@@ -227,6 +243,11 @@ mod tests {
         let mut a = json!({"type":"FeatureCollection","updated":"2026-12-21T11:30:00Z","features":[{"id":"https://api.weather.gov/alerts/urn:oid:1","properties":{"id":"urn:oid:1","status":"Actual","messageType":"Alert","effective":"2026-12-21T11:00:00Z","expires":"2026-12-21T12:01:00Z","severity":"Severe","event":"Wind","description":"Example"}}]});
         let alerts = |a: &Value| parse("alerts", "1,2", a, now);
         assert_eq!(alerts(&a).unwrap().len(), 1);
+        for field in ["status", "messageType"] {
+            let mut bad = a.clone();
+            bad["features"][0]["properties"][field] = json!("unknown");
+            assert!(alerts(&bad).is_none());
+        }
         a["features"][0]["properties"]["messageType"] = json!("Cancel");
         assert!(alerts(&a).unwrap().is_empty());
         a["features"][0]["properties"]["messageType"] = json!("Update");
