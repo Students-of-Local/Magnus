@@ -8,11 +8,30 @@ use std::collections::{BTreeMap, HashSet};
 pub(super) const PAGE_CHARS: usize = 1 << 20;
 const KEEP: usize = 60;
 
+// Preserve whole BM25 tokens. Also allow boundaries within scripts that
+// use substring matching. Keep signs and decimal points inside numbers.
+fn gap(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | ';' | ':' | '/' | '|' | '(' | ')' | '[' | ']' | '，' | '。' | '、'
+        )
+        || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
+}
+
 pub(super) fn bounded(text: &str) -> (&str, bool) {
     if text.len() > PAGE_CHARS
-        && let Some((end, _)) = text.char_indices().nth(PAGE_CHARS)
+        && let Some((end, next)) = text.char_indices().nth(PAGE_CHARS)
     {
-        (&text[..end], true)
+        // The sentinel distinguishes a complete final token from a cut
+        // through a longer word. Do not score a truncated prefix as a word.
+        let head = &text[..end];
+        let complete = if !gap(next) && !head.ends_with(gap) {
+            &head[..head.rfind(gap).unwrap_or(0)]
+        } else {
+            head
+        };
+        (complete, true)
     } else {
         (text, false)
     }
@@ -28,17 +47,18 @@ fn windows(text: &str, mut emit: impl FnMut(&str)) {
     let plain = inline_links(text, 0);
     let mut rest = plain.trim();
     let mut prefix = "";
-    let gap = |c: char| {
-        c.is_whitespace() || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
-    };
     while let Some((end, _)) = rest.char_indices().nth(698) {
         let head = &rest[..end];
         let overlap = head.char_indices().rev().nth(127).unwrap().0;
         // Do not turn a token suffix into a whole word, or end with a
         // measurement just before its unit. Ellipses suppress comparisons.
-        let cut = head.char_indices().rev().find_map(|(i, c)| {
-            (i > 0 && gap(c) && !head[..i].ends_with(char::is_numeric)).then_some(i)
-        });
+        let cut = head
+            .char_indices()
+            .rev()
+            .find_map(|(i, c)| {
+                (i > 0 && gap(c) && !head[..i].ends_with(char::is_numeric)).then_some(i)
+            })
+            .or_else(|| head.rfind(gap).filter(|&i| i > 0));
         let start = if let Some(cut) = cut {
             emit(&format!("{prefix}{}…", head[..cut].trim_end()));
             head[..cut]
@@ -192,6 +212,43 @@ mod tests {
             passages
                 .iter()
                 .all(|p| p.chars().count() <= 700 && !p.contains("silvertip"))
+        );
+    }
+
+    #[test]
+    fn keep_trimmed_sentence_tails() {
+        for n in [44, 45] {
+            let tail = format!(
+                "Silver fir clearance is 42 microns measured.{}",
+                "!".repeat(n - 44)
+            );
+            assert_eq!(tail.trim().len(), n);
+            let input = format!("{}. {tail}", "x".repeat(560));
+            let pieces = select("silver fir clearance", &input);
+            assert!(pieces.iter().any(|p| p.contains("42 microns")));
+        }
+    }
+
+    #[test]
+    fn windows_keep_numbered_parts() {
+        let numbered = format!(
+            "sensor42 {}clearance is 42 microns",
+            "sensor84 ".repeat(100)
+        );
+        assert!(
+            select("sensor42", &numbered)
+                .iter()
+                .any(|s| s.contains("sensor42"))
+        );
+    }
+
+    #[test]
+    fn punctuation_can_separate_complete_words() {
+        let line = format!("{}silver,fir,clearance,42,microns", "brass,".repeat(150));
+        assert!(
+            select("silver fir clearance", &line)
+                .iter()
+                .any(|s| s.contains("silver,fir,clearance,42,microns"))
         );
     }
 }

@@ -1594,10 +1594,21 @@ async fn answer_finds_a_measurement_in_the_last_section_of_a_manual() {
 #[tokio::test]
 async fn answer_reports_the_text_cap_only_when_the_sentinel_was_read() {
     use lss_core::answer::{AnswerOptions, answer_query};
-    for extra in [false, true] {
+    for (end, query, extra, present) in [
+        ("", "水", false, false),
+        ("水", "水", true, false),
+        ("silver", "silver", false, true),
+        ("silverfish", "silver", true, false),
+    ] {
         let pages = start_test_server(Router::new().route(
             "/large",
-            get(move || async move { "海".repeat(1 << 20) + if extra { "水" } else { "" } }),
+            get(move || async move {
+                if query == "水" {
+                    "海".repeat(1 << 20) + end
+                } else {
+                    "x ".repeat(524285) + end
+                }
+            }),
         ))
         .await;
         let source = start_test_server(Router::new().route("/search",get(move || async move {
@@ -1611,9 +1622,9 @@ async fn answer_reports_the_text_cap_only_when_the_sentinel_was_read() {
             exclude_domains: vec![format!("{}.invalid", pages.port())],
             ..Default::default()
         };
-        let result = answer_query("水", &cfg, None, &opts).await.unwrap();
+        let result = answer_query(query, &cfg, None, &opts).await.unwrap();
         assert_eq!(result.pages_fetched, 1);
-        assert!(result.citations.is_empty());
+        assert_eq!(!result.citations.is_empty(), present, "{end}");
         assert_eq!(
             result.evidence_check.unwrap().capped_pages,
             usize::from(extra)
