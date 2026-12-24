@@ -434,7 +434,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
-      if (body.query === "serde-rs/json number") {
+      if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
         const prefix = "https://github.com/serde-rs/json/";
@@ -742,9 +742,10 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(quick.hits[0].channel_id, "UC1234567890123456789012");
     const beforeRepository = requests;
     for (const kind of ["prs", "tests"])
-      for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67)])
+      for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67), "a/b  " + "x".repeat(201)])
         await call("search", { kind, query }, true);
     assert.equal(requests, beforeRepository);
+    assert.equal((await call("search", { kind:"tests", query:"serde-rs/json  " + "x".repeat(200) })).hits.length, 1);
     for (const kind of ["prs", "tests"]) {
       const repo = await call("search", { kind, query: "serde-rs/json number" });
       assert.equal(repo.hits.length, 1);

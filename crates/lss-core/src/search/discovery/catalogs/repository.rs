@@ -11,6 +11,7 @@ pub(super) fn query<'a>(source: &str, q: &'a str) -> Option<(&'a str, &'a str)> 
         .trim()
         .split_once(char::is_whitespace)
         .unwrap_or((q.trim(), ""));
+    let terms = terms.trim();
     (matches!(source, PRS | TESTS)
         && github_id(repo)
         && terms.len() <= 200
@@ -20,7 +21,7 @@ pub(super) fn query<'a>(source: &str, q: &'a str) -> Option<(&'a str, &'a str)> 
                 && !s.starts_with('-')
                 && !matches!(s.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT")
         }))
-    .then_some((repo, terms.trim()))
+    .then_some((repo, terms))
 }
 
 pub(super) fn request(repo: &str, terms: &str, limit: usize) -> String {
@@ -142,8 +143,10 @@ pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Opti
     }
     let mut found = vec![];
     let rows = data["tree"].as_array()?;
-    let paths: std::collections::BTreeSet<_> =
-        rows.iter().filter_map(|r| r["path"].as_str()).collect();
+    let paths: std::collections::HashMap<_, _> = rows
+        .iter()
+        .filter_map(|r| Some((r["path"].as_str()?, r["mode"].as_str()?)))
+        .collect();
     if paths.len() != rows.len() {
         return None;
     }
@@ -154,15 +157,10 @@ pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Opti
         if path.is_empty() || path.split('/').any(|s| matches!(s, "" | "." | "..")) {
             return None;
         }
-        if item["type"] != "tree" {
-            let prefix = format!("{path}/");
-            if paths
-                .range(prefix.as_str()..)
-                .next()
-                .is_some_and(|p| p.starts_with(&prefix))
-            {
-                return None;
-            }
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && paths.get(parent) != Some(&"040000")
+        {
+            return None;
         }
         match (item["mode"].as_str()?, item["type"].as_str()?) {
             ("100644" | "100755", "blob") => (),
@@ -225,6 +223,8 @@ mod tests {
             );
         }
         assert!(super::super::super::plan(&[PRS.into(), "web".into()], "a/b").is_err());
+        assert!(query(TESTS, &format!("a/b  {}", "a".repeat(200))).is_some());
+        assert!(query(TESTS, &format!("a/b  {}", "a".repeat(201))).is_none());
         let url = request("a/b", "東京", 3);
         assert_eq!(
             Url::parse(&url).unwrap().query_pairs().next().unwrap().1,
@@ -248,6 +248,24 @@ mod tests {
         .unwrap();
         assert_eq!(hits[0].meta["state"], "merged");
         assert!(pulls("a/c", &doc, 1).is_none());
+        let mut second = r.clone();
+        second["number"] = json!(2);
+        second["html_url"] = json!("https://github.com/a/b/pull/2");
+        second["pull_request"]["html_url"] = second["html_url"].clone();
+        second["pull_request"]["url"] = json!("https://api.github.com/repos/a/b/pulls/2");
+        let records = data(vec![r.clone(), second]);
+        assert_eq!(pulls("a/b", &records, 2).unwrap().len(), 2);
+        for key in [
+            "/repository_url",
+            "/html_url",
+            "/pull_request/html_url",
+            "/pull_request/url",
+        ] {
+            let mut bad = records.clone();
+            let field = bad["items"][1].pointer_mut(key).unwrap();
+            *field = json!(field.as_str().unwrap().replace("a/b", "c/d"));
+            assert!(pulls("a/b", &bad, 2).is_none());
+        }
         doc["total_count"] = json!(10);
         assert!(pulls("a/b", &doc, 1).is_some());
         assert!(pulls("a/b", &doc, 2).is_none());
@@ -281,7 +299,13 @@ mod tests {
         let sha = "a".repeat(40);
         let id = "b".repeat(40);
         let item = |p: &str, m: &str| json!({"path":p,"type":"blob","mode":m,"sha":"c".repeat(40)});
-        let mut tree = json!({"sha":id,"truncated":false,"tree":[item("tests/paper #1.rs","100755"),item("paper.rs","100644"),item("test_paper.py","120000")]});
+        let dir =
+            |path: &str| json!({"path":path,"type":"tree","mode":"040000","sha":"d".repeat(40)});
+        for path in ["tests/paper.rs", "src/main.rs", "tests/unit/paper.rs"] {
+            let invalid = json!({"sha":id,"truncated":false,"tree":[item(path,"100644")]});
+            assert!(tests("a/b", &sha, &invalid, "paper").is_none(), "{path}");
+        }
+        let mut tree = json!({"sha":id,"truncated":false,"tree":[dir("tests"),item("tests/paper #1.rs","100755"),item("paper.rs","100644"),item("test_paper.py","120000")]});
         let fetch = |tree: Value| async move {
             let calls = std::cell::RefCell::new(vec![]);
             let result = search(TESTS, "a/b paper", 1, |url| {
@@ -314,12 +338,13 @@ mod tests {
         assert_eq!(tests("a/b", &sha, &tree, "").unwrap().len(), 1);
         let mut named = item("tests/paper_link.rs", "100644");
         named["sha"] = json!(id);
-        let ordered = json!({"sha":id,"truncated":false,"tree":[item("paper/tests/link.rs","100644"),item("tests/paper.rs","100644"),named]});
+        let ordered = json!({"sha":id,"truncated":false,"tree":[dir("paper"),dir("paper/tests"),dir("tests"),item("paper/tests/link.rs","100644"),item("tests/paper.rs","100644"),named]});
         let hits = tests("a/b", &sha, &ordered, "paper link").unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].meta["blob_sha"], id);
         assert_eq!(hits[1].title, "paper/tests/link.rs");
         assert_eq!(fetch(ordered).await.unwrap().len(), 1);
+        assert!(tests("a/b",&sha,&json!({"tree":[dir("tests"),named,item("tests/paper_link.rs","100644")],"truncated":false}),"").is_none());
         for parent in [
             item("tests", "120000"),
             item("tests/paper_link.rs", "100644"),
