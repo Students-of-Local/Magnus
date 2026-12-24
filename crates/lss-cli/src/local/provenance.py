@@ -47,11 +47,11 @@ def host(s):
     return name
 
 
-def site(url):
+def target(url):
     require(isinstance(url, str) and re.match(r"^https?://", url, re.I | re.ASCII))
     require("\\" not in url and not any(c.isspace() or not c.isprintable() for c in url))
     parts = urlsplit(url)
-    return host(parts.netloc)
+    return parts.scheme, host(parts.netloc), parts.path or "/", parts.query, parts.fragment
 
 
 def label(s):
@@ -73,7 +73,8 @@ def packages(manifest):
 
 def record(row):
     require(isinstance(row, dict) and row.keys() <= {"url", "expected_host", "schema", "package_json"})
-    name = site(row["url"])
+    page = target(row["url"])
+    name = page[1]
     platform = next((v for k, v in PLATFORMS.items() if name.endswith("." + k) or name == k), None)
     report = {"host": name, "platform_hint": platform, "review": []}
     expected = host(row["expected_host"]) if "expected_host" in row else None
@@ -85,12 +86,13 @@ def record(row):
     require(isinstance(schema, dict))
     if "publisher" not in schema:
         report["review"].append("publisher_missing")
-        return report
+        return report, page, None, ()
     publisher = schema["publisher"]
     require(isinstance(publisher, dict))
     report["claimed_publisher"] = label(publisher["name"])
-    if "url" in publisher:
-        report["publisher_host"] = site(publisher["url"])
+    declared = target(publisher["url"]) if "url" in publisher else None
+    if declared:
+        report["publisher_host"] = declared[1]
         if report["publisher_host"] != name:
             report["review"].append("external_publisher_host")
         if expected and expected != report["publisher_host"]:
@@ -101,8 +103,9 @@ def record(row):
     if isinstance(links, str):
         links = [links]
     require(isinstance(links, list) and len(links) <= 8)
-    report["declared_hosts"] = sorted({site(s) for s in links} - {name})
-    return report
+    targets = {target(s) for s in links}
+    report["declared_hosts"] = sorted({link[1] for link in targets} - {name})
+    return report, page, declared, targets
 
 
 def comparison_key(value):
@@ -110,7 +113,9 @@ def comparison_key(value):
 
 
 def compare(records):
-    for (i, a), (j, b) in itertools.combinations(enumerate(records), 2):
+    for (i, first), (j, second) in itertools.combinations(enumerate(records), 2):
+        a, page_a, pub_a, links_a = first
+        b, page_b, pub_b, links_b = second
         evidence = []
         same = a["host"] == b["host"]
         for key in ("claimed_publisher", "claimed_parent"):
@@ -118,13 +123,15 @@ def compare(records):
                 equal = comparison_key(a[key]) == comparison_key(b[key])
                 if equal and not same:
                     evidence.append("same_" + key)
-                if not equal and same:
+                if not equal and page_a == page_b:
                     evidence.append("conflicting_" + key)
-        if not same:
-            for src, dst, direction in ((a, b, "first_to_second"), (b, a, "second_to_first")):
-                if dst["host"] in src.get("declared_hosts", ()):
+        if page_a != page_b:
+            for page, publisher, links, direction in (
+                (page_b, pub_a, links_a, "first_to_second"), (page_a, pub_b, links_b, "second_to_first")
+            ):
+                if page in links:
                     evidence.append("same_as_" + direction)
-                if dst["host"] == src.get("publisher_host"):
+                if page == publisher:
                     evidence.append("publisher_link_" + direction)
         if evidence:
             yield {"records": [i + 1, j + 1], "evidence": evidence}
@@ -143,7 +150,7 @@ def main():
     require(isinstance(data, dict) and set(data) == {"sites"})
     require(isinstance(data["sites"], list) and 1 <= len(data["sites"]) <= 12)
     records = [record(row) for row in data["sites"]]
-    result = {"safety_notice": NOTICE, "sites": records, "comparisons": list(compare(records)),
+    result = {"safety_notice": NOTICE, "sites": [report for report, *_ in records], "comparisons": list(compare(records)),
               "limits": "Hosting hints and claims cannot establish ownership or deception. Dependencies do not prove deployment."}
     encoded = json.dumps(result, separators=(",", ":"))
     require(len(encoded) < 32768)

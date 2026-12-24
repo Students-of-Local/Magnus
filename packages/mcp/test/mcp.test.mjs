@@ -1776,11 +1776,11 @@ exec(start)
     return report;
   };
   const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
-  const a = { url: "https://A.pages.dev./PRIVATE?k=PRIVATE", schema: org("News", "https://b.pages.dev/PRIVATE"),
+  const a = { url: "https://A.pages.dev./PRIVATE?k=PRIVATE", schema: org("News", "https://b.pages.dev/"),
     expected_host: "other.example", package_json: { dependencies: { "@org/demo": "PRIVATE", rust: "git+https://PRIVATE" },
       scripts: { test: "PRIVATE" }, devDependencies: { PRIVATE: "*" } } };
   const b = { url: "https://b.pages.dev", schema: org("news") };
-  const c = { url: "https://a.pages.dev", schema: org("Other") };
+  const c = { url: "https://a.pages.dev/PRIVATE?k=PRIVATE", schema: org("Other") };
   const result = run({ sites: [a, b, c, { url: "https://pages.dev.example" }] });
   assert.deepEqual(result.sites[0].declared_dependencies, ["@org/demo", "rust"]);
   assert.equal(result.sites[0].host, "a.pages.dev");
@@ -1797,6 +1797,18 @@ exec(start)
   assert.deepEqual(reasons("NEWS.example."), ["unexpected_host", "external_publisher_host"]);
   assert.deepEqual(reasons("other.example"), ["unexpected_host", "external_publisher_host", "unexpected_publisher_host"]);
   assert.deepEqual(reasons("alpha.pages.dev"), ["external_publisher_host", "unexpected_publisher_host"]);
+  const profile = { url: "https://news.example", schema: { publisher: { name: "News",
+    url: "https://github.com/PRIVATE", sameAs: "https://GITHUB.com./PRIVATE" } } };
+  for (const variant of ["/other", "/private", "/PRIVATE?another", "/PRIVATE#another", ""]) {
+    assert.deepEqual(run({ sites: [profile, { url: "https://github.com" + variant }] }).comparisons, []);
+  }
+  assert.deepEqual(run({ sites: [profile, { url: "https://github.com/PRIVATE" }] }).comparisons,
+    [{ records: [1, 2], evidence: ["same_as_first_to_second", "publisher_link_first_to_second"] }]);
+  const [root, misleading] = run({ sites: [{ url: "https://pages.dev" }, { url: "https://notpages.dev" }] }).sites;
+  assert.equal(root.platform_hint, "Cloudflare Pages");
+  assert.equal(misleading.platform_hint, null);
+  assert.deepEqual(misleading.review, ["publisher_missing"]);
+  assert.equal(misleading.claimed_publisher, undefined);
   const cafe = { url: b.url, schema: org("Café") };
   assert.deepEqual(run({ sites: [cafe, { ...cafe, schema: org("Cafe\u0301") }] }).comparisons, []);
   assert.ok(run({ sites: [cafe, { url: a.url, schema: org("Cafe\u0301") }] }).comparisons[0].evidence.includes("same_claimed_publisher"));

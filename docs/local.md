@@ -24,7 +24,7 @@ Look at the one-based record numbers in comparisons. A repeated name or a [publi
 
 Platform hints use only the address suffixes of GitHub Pages, Cloudflare Pages, Netlify, Vercel, WordPress.com and Read the Docs. Custom domains can hide this signal. A null hint means unknown. This tool never visits a site or locates its underlying server.
 
-Use ASCII DNS hosts, including punycode, and HTTP or HTTPS URLs without credentials or ports. The optional schema contains a publisher with a name, optional URL in `url`, optional parent name in `parentOrganization.name` and up to eight `sameAs` links. Only hosts survive. When you control the project, pass its parsed `package.json` under `package_json` to see up to 128 direct dependency names. A declaration cannot prove the code is deployed.
+Use ASCII DNS hosts, including punycode, and HTTP or HTTPS URLs without credentials or ports. The optional schema contains a publisher with a name, optional URL in `url`, optional parent name in `parentOrganization.name` and up to eight `sameAs` links. Link comparisons match the scheme, normalized host, path, query and fragment. Only hosts appear in the report. Two profiles on the same host remain distinct. When you control the project, pass its parsed `package.json` under `package_json` to see up to 128 direct dependency names. A declaration cannot prove the code is deployed.
 
 Pipe 1 to 12 records as one UTF-8 JSON object, up to 256 KiB and 16 container levels deep. Reports over 32 KiB fail. Split a large request before retrying. The command discards version strings and page paths. Use only public labels and package names you intend to share.
 
