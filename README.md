@@ -595,6 +595,40 @@ Use stored or deflated archives with up to 4,096 entries and 256 MiB total image
 Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages render at
 1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
+### Search local photos by time, place and relationships
+
+Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
+files are read. Pick a private directory and use paths without symlinks or parent traversal.
+
+```bash
+mkdir -m 700 photo-index
+printf '%s\n' '[{"id":"river","path":"bank.jpg","relations":[["otter","beside","canoe"]]},{"id":"dock","path":"dock.png"}]' |
+  python3 -I scripts/lss-photos --db photo-index/photos.db add
+python3 -I scripts/lss-photos --db photo-index/photos.db find --relation otter beside canoe
+python3 -I scripts/lss-photos --db photo-index/photos.db find --near 45 10 2 --since 2024-09-04T12:00Z
+python3 -I scripts/lss-photos --db photo-index/photos.db find --around river 90 0.5
+python3 -I scripts/lss-photos --db photo-index/photos.db find --review
+```
+
+`--around` finds other photos within the given seconds and kilometers of a reference photo.
+Time filters use the original capture time with an explicit offset. `--since` is inclusive and
+`--until` exclusive. Unzoned camera times stay local. GPS fix time is separate. Add search
+words after `find` to match ID, SHA-256, camera, format, capture date, flags or observations.
+Relationships match a complete, directional triple supplied by the caller, ignoring case.
+The tool does no visual identification. Reusing an ID replaces the record and its observations.
+
+Add a trusted `sha256` to an input record to flag different bytes. `--review` also finds unusual
+endings, format mismatches, suspicious descriptive tags, invalid times or coordinates and GPS
+clocks over five minutes from capture. Metadata can be edited or missing. A stale GPS fix can
+explain a clock discrepancy. Verify the originals independently before drawing conclusions.
+Use an up-to-date decoder on trusted inputs. These checks cannot certify safety or detect every forgery.
+
+The private, unencrypted index retains exact locations. `--coordinates` reveals them in hits.
+Distances, queries and supplied labels can also reveal location. Keep the database, shell history
+and results private. Input limits are 1 MiB of JSON, 512 photos, 512 MiB total, 24 MiB and
+16 megapixels per still JPEG, PNG or WebP. Return up to 50 hits with `--limit` (default 10).
+Narrow the search if the 128 KiB hit budget sets `truncated`. Test with `python3 -I scripts/test_photos.py`.
+
 ### Find an edit in local media
 
 ```bash
