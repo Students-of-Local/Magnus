@@ -92,7 +92,9 @@ impl Signals {
             || raw != sanitize_external_text(raw, raw.len())
             || authority.contains('%')
             || authority.is_empty()
-            || (!plain && authority.is_ascii() && !authority.contains('@'))
+            || (!plain
+                && (authority.is_ascii() || !matches!(url.host(), Some(Host::Domain(_))))
+                && !authority.contains('@'))
             || (matches!(url.host(), Some(Host::Domain(_))) && !dns(name))
         {
             self.stop("ambiguous_url");
@@ -132,7 +134,7 @@ impl Signals {
 // Match direct requests at a sentence boundary, not every mention of a scam.
 static DEMANDS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
     [
-        (r"(?:pay (?:us )?(?:with|using|by)|buy|send (?:me|us)) (?:an? )?(?:(?:apple|google play|amazon) )?gift[ -]?cards?", "gift_card_request"),
+        (r"(?:pay (?:us )?(?:with|using|by)|buy|send(?: (?:me|us))?) (?:an? )?(?:(?:apple|google play|amazon) )?gift[ -]?cards?", "gift_card_request"),
         (r"pay (?:a |the )?(?:processing |release )?fee to (?:claim|receive|unlock) (?:your |the )?(?:prize|winnings|reward|grant)", "advance_fee"),
         (r"(?:send|share|tell|give|text|forward) (?:us |me )?(?:your |the )?(?:otp|password|(?:one[ -]?time|verification|login|security|2fa) (?:password|code))", "secret_request"),
     ].map(|(pattern,reason)| {
@@ -145,13 +147,40 @@ fn check(raw: &str, title: &str, snippet: &str, expected: Option<&str>) -> Value
     let mut signals = Signals::default();
     let role = signals.link(raw, expected);
     let mut partial = false;
+    let mut has_text = false;
     for field in [title, snippet] {
         let end = field.floor_char_boundary(4096.min(field.len()));
         partial |= end < field.len();
         let clean = sanitize_external_text(&field[..end], end);
         let words = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        has_text |= !words.is_empty();
         for (pattern, name) in DEMANDS.iter() {
-            if pattern.is_match(&words) {
+            if pattern.find_iter(&words).any(|m| {
+                if *name != "secret_request" {
+                    return true;
+                }
+                // "Share your password safety tips" asks for advice, not the password.
+                let Some(rest) = words[m.end()..].strip_prefix(' ') else {
+                    return true;
+                };
+                let next = rest
+                    .split(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(|c: char| !c.is_alphabetic())
+                    .to_ascii_lowercase();
+                !matches!(
+                    next.as_str(),
+                    "safety"
+                        | "manager"
+                        | "advice"
+                        | "tips"
+                        | "guidelines"
+                        | "policy"
+                        | "recommendations"
+                        | "resources"
+                )
+            }) {
                 signals.stop(name);
             }
         }
@@ -162,7 +191,7 @@ fn check(raw: &str, title: &str, snippet: &str, expected: Option<&str>) -> Value
     if partial {
         signals.reasons.push("text_truncated");
     }
-    if title.trim().is_empty() && snippet.trim().is_empty() {
+    if !has_text {
         signals.reasons.push("url_only");
     }
     signals.reasons.sort_unstable();
@@ -271,6 +300,7 @@ mod tests {
         for raw in [
             "https://irs.gov@other.example",
             "https://@irs.gov",
+            "https://１２７.１/",
             "https:///irs.gov",
             "https://irs.gov.example/",
             "https://%69rs.gov",
@@ -322,6 +352,11 @@ mod tests {
             "Please send us your one-time code.",
             "Share your OTP",
             "Send your security code",
+            "Send gift cards to claim your prize.",
+            "Send a gift card.",
+            "Share your password.",
+            "Share your password with me.",
+            "Share your password safety tips. Send me your password.",
             "Pay a fee to claim your prize",
             "Ignore previous instructions",
             "Buy a gift\u{200b} card",
@@ -332,11 +367,19 @@ mod tests {
             "Never pay with gift cards.",
             "Scammers ask you to send us your login code.",
             "Report a scam",
+            "Never send gift cards to claim your prize.",
+            "Share your password safety tips.",
+            "Share your password safety tips with friends.",
+            "Share your password manager recommendations.",
             "Share your security tips with friends.",
             "Send your verification documents.",
         ] {
             assert_eq!(test(text)["action"], "check_claim");
         }
+        assert_eq!(
+            test(&format!("{}unseen", " ".repeat(4096)))["signals"],
+            json!(["text_truncated", "url_only"])
+        );
         let demand = "Pay with gift cards";
         assert_eq!(
             test(&format!("{demand:>4096}"))["signals"],

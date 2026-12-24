@@ -1995,9 +1995,13 @@ test("check-source uses only stdin, with no requests or raw echoes", async () =>
       child.stdout.on("data", b => out += b);
       child.stderr.on("data", b => err += b);
       child.stdin.on("error", () => {});
-      const done = new Promise(resolve => child.on("close", resolve));
+      const done = new Promise((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code, signal) => resolve({ code, signal }));
+      });
       child.stdin.end(input);
-      assert.equal((await done) === 0, ok);
+      assert.deepEqual(await done, { code: ok ? 0 : 1, signal: null });
+      if (!ok) assert.match(out + err, /Invalid check-source input/);
       assert.doesNotMatch(out + err, /PRIVATE|127\.0\.0\.1|host\.example/);
       if (ok) assert.equal(JSON.parse(out).action, input.includes("@") ? "stop" : "verify_independently");
     }
