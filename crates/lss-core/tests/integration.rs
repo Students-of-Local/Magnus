@@ -1227,12 +1227,14 @@ async fn answer_compares_readable_sources_before_unverified_leads() {
     use lss_core::answer::{AnswerOptions, Difference, Origin, answer_query};
     let pages = start_test_server(Router::new()
         .route("/a", get(|| async { "The reservoir level rose by 3.2 cm in April according to the report.\n\nThe reservoir bridge is open for traffic after repairs." }))
-        .route("/b", get(|| async { "The reservoir level rose by 32 cm in April according to the report.\n\nThe reservoir bridge is not open for traffic after repairs." }))
+        .route("/b", get(|| async { "The [reservoir](https://example.org/survey(52)) level rose by 32 cm in April according to the report.\n\nThe reservoir bridge is not open for traffic after repairs." }))
+        .route("/c", get(|| async { "The local [weather](https://example.org/archive(2026)/reservoir) report details the expected precipitation and temperature." }))
         .route("/bad", get(|| async { (StatusCode::BAD_REQUEST, "The reservoir is empty according to this fabricated error page.") }))).await;
     let source = start_test_server(Router::new().route("/search", get(move || async move {
         Json(json!({"results":[
             {"title":"Survey A", "url":format!("http://{pages}/a"), "content":"Reservoir A"},
             {"title":"Survey B", "url":format!("http://{pages}/b"), "content":"Reservoir B"},
+            {"title":"Survey C", "url":format!("http://{pages}/c"), "content":"Reservoir C"},
             {"title":"Reservoir", "url":format!("http://{pages}/bad"), "content":"Reservoir reservoir reservoir is full."}
         ]}))
     }))).await;
@@ -1253,9 +1255,11 @@ async fn answer_compares_readable_sources_before_unverified_leads() {
             check.failed_reads,
             check.cited_page_hosts
         ),
-        (2, 1, 1)
+        (3, 1, 1)
     );
     assert!(!check.snippet_only);
+    assert!(!answer.summary_markdown.contains("precipitation"));
+    assert!(answer.summary_markdown.contains("survey(52)"));
     assert_eq!(answer.citations.len(), 5);
     assert!(
         answer.citations[..4]

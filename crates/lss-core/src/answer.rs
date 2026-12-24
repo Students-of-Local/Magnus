@@ -2,6 +2,7 @@ mod evidence;
 use evidence::CandidatePassage;
 pub use evidence::{Comparison, Difference, EvidenceCheck, Origin};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use url::Url;
@@ -220,9 +221,10 @@ pub async fn answer_query(
     }
 
     // Score every candidate passage against the query with Okapi BM25.
+    let visible: Vec<_> = pool.iter().map(|c| visible_prose(&c.text)).collect();
     let scored_indices = rank_passages_bm25(
         query,
-        &pool.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        &visible.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
     );
 
     let mut citations = Vec::new();
@@ -458,6 +460,48 @@ fn has_reading_unit(number_and_unit: &str) -> bool {
         && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
 }
 
+// Use link labels for matching. Preserve the original links in cited passages and scans.
+fn visible_prose(mut text: &str) -> Cow<'_, str> {
+    if !text.contains("](") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    while let Some((label, dest)) = text.split_once("](") {
+        let Some((prefix, name)) = label.rsplit_once('[') else {
+            out.push_str(label);
+            out.push_str("](");
+            text = dest;
+            continue;
+        };
+        out.push_str(prefix);
+        if out.ends_with(char::is_alphanumeric) && name.starts_with(char::is_alphanumeric) {
+            out.push(' ');
+        }
+        out.push_str(name);
+        // Balance parentheses in links and drop an unfinished destination at the excerpt limit.
+        let mut depth = 1usize;
+        text = "";
+        for (i, c) in dest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 1 => {
+                    text = &dest[i + 1..];
+                    if name.ends_with(char::is_alphanumeric)
+                        && text.starts_with(char::is_alphanumeric)
+                    {
+                        out.push(' ');
+                    }
+                    break;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    out.push_str(text);
+    Cow::Owned(out)
+}
+
 fn is_toc_or_boilerplate_passage(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -472,20 +516,7 @@ fn is_toc_or_boilerplate_passage(text: &str) -> bool {
     // Reject pure markdown link/navigation bars (e.g. GitHub "[Branches](...)[Tags](...)" or arXiv author link lists)
     let link_markers = trimmed.matches("](http").count() + trimmed.matches("](/").count();
     if link_markers >= 1 {
-        let mut prose = String::with_capacity(trimmed.len());
-        let mut rest = trimmed;
-        while let Some(open) = rest.find("](") {
-            prose.push_str(&rest[..open]);
-            let after = &rest[open + 2..];
-            if let Some(close) = after.find(')') {
-                rest = &after[close + 1..];
-            } else {
-                rest = "";
-                break;
-            }
-        }
-        prose.push_str(rest);
-        let visible: String = prose
+        let visible: String = visible_prose(trimmed)
             .chars()
             .filter(|c| !matches!(c, '[' | ']' | '*' | '_'))
             .collect();
@@ -751,6 +782,18 @@ fn is_stopword(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_targets_are_separate_from_the_claim() {
+        assert_eq!(
+            visible_prose("A[river](https://a/(b))[level](/c)rose 3.2 cm."),
+            "A river level rose 3.2 cm."
+        );
+        assert_eq!(
+            visible_prose("Depth [3.2](https://a/b(1)/truncated"),
+            "Depth 3.2"
+        );
+    }
 
     #[test]
     fn bm25_highlights_surface_exact_relevant_passage() {

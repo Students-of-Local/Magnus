@@ -1,5 +1,5 @@
 //! Auditable observations about the selected text. No knowledge of which account is true.
-use super::{CitedPassage, sanitize_external_text};
+use super::{CitedPassage, sanitize_external_text, visible_prose};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -85,7 +85,10 @@ pub(super) fn select(
                 passage.truncate(boundary);
                 passage.push('…');
             }
-            let text = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = visible_prose(&passage)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             if text.is_empty() || !seen.insert(text) {
                 continue;
             }
@@ -165,7 +168,8 @@ pub(super) fn check(
         comparisons: vec![],
         comparisons_truncated: false,
     };
-    let text: Vec<_> = rows.iter().map(|c| tokens(&c.passage)).collect();
+    let visible: Vec<_> = rows.iter().map(|c| visible_prose(&c.passage)).collect();
+    let text: Vec<_> = visible.iter().map(|s| tokens(s)).collect();
     for (i, a) in rows.iter().enumerate() {
         for (j, b) in rows.iter().enumerate().skip(i + 1) {
             if !a.passage.ends_with('…')
@@ -265,7 +269,7 @@ mod tests {
             ("unread", "rumor"),
             ("a", "first account"),
             ("www.a", "followup"),
-            ("b", "first   account"),
+            ("b", "first   [account](https://b.example/copy/1)"),
             ("b", "another report"),
             ("b", "second report"),
             ("b", "third report"),
