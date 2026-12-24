@@ -1223,6 +1223,45 @@ async fn answer_excludes_unrelated_passages_and_keeps_source_ids() {
 }
 
 #[tokio::test]
+async fn answer_prefers_a_quoted_work_only_when_the_fetched_title_and_body_match() {
+    use lss_core::answer::{AnswerOptions, answer_query};
+    const QUERY: &str = r#""Attention Is All You Need""#;
+    let pages = start_test_server(Router::new()
+        .route("/related", get(|| async { Html("<title>Tensor Product Attention Is All You Need</title><p>Attention models need attention. Attention is all you need for an attention model.</p>") }))
+        .route("/original", get(|| async { Html("<title>Attention Is All You Need</title><p>The transformer relies on attention mechanisms to dispense with recurrence and convolutions in translation.</p>") }))
+        .route("/changed", get(|| async { Html("<title>A different paper</title><p>Attention is all you need when making a list of research topics.</p>") }))
+        .route("/empty", get(|| async { Html("<title>Attention Is All You Need</title><p>Schedules for local buses and trains are posted beside the information booth.</p>") }))).await;
+    let source = start_test_server(Router::new().route("/search", get(move || async move {
+        Json(json!({"results":[
+            {"title":"Tensor Product Attention Is All You Need","url":format!("http://{pages}/related"), "content":"Attention is all you need."},
+            {"title":"Attention Is All You Need","url":format!("http://{pages}/original"), "content":"Study."},
+            {"title":"Attention Is All You Need","url":format!("http://{pages}/changed"), "content":"Study."},
+            {"title":"Attention Is All You Need","url":format!("http://{pages}/empty"), "content":"Study."}
+        ]}))
+    }))).await;
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.search.searxng_urls = vec![format!("http://{source}")];
+    let mut opts = AnswerOptions {
+        sources: vec!["searxng".into()],
+        hidden_gems: false,
+        exclude_domains: vec![format!("{}.invalid", pages.port())],
+        ..Default::default()
+    };
+    let result = answer_query(QUERY, &cfg, None, &opts).await.unwrap();
+    assert_eq!(result.pages_fetched, 4);
+    let rows = &result.citations;
+    assert!(rows[0].url.ends_with("/original"), "{rows:?}");
+    assert!(rows[0].bm25_score < rows[1].bm25_score);
+    assert!(rows.iter().all(|c| !c.url.ends_with("/empty")));
+    opts.max_sources = 1;
+    opts.max_passages = 1;
+    let one = answer_query(QUERY, &cfg, None, &opts).await.unwrap();
+    assert_eq!(one.pages_fetched, 1);
+    assert!(one.citations[0].url.ends_with("/original"));
+}
+
+#[tokio::test]
 async fn answer_compares_readable_sources_before_unverified_leads() {
     use lss_core::answer::{AnswerOptions, Difference, Origin, answer_query};
     let pages = start_test_server(Router::new()

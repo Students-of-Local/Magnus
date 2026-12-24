@@ -351,6 +351,8 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 `lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Use `lss similar` to find related pages outside the seed domain by default.
 
+**Find a specific work.** Keep the quotation marks in the query, for example `lss answer '"Attention Is All You Need"' --sources web,arxiv --max-passages 1 --json`. For titles of three or more words, an exact title breaks ties in query coverage when choosing pages to read. A matching page can lead the answer only if its fetched title still matches and its text contains a relevant passage. Standard arXiv abstract pages also support unquoted titles. Check the authors, identifier and version before citing. A title match alone cannot establish authenticity.
+
 **Check a claim.** Start with the original record. For example, try `lss answer "RFC 9110 HTTP Semantics" --include-domains rfc-editor.org --max-sources 3 --json`. Then widen the search and check whether other reports cite the same standard. Compare dates, definitions, units and corrections.
 
 - Check each citation’s `origin`. A `page` is a successful read, `archive` indicates archive recovery, and `search_snippet` is an unverified lead from the index. A successful read alone tells you nothing about accuracy.
