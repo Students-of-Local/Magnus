@@ -69,8 +69,9 @@ impl Signals {
             return "unknown";
         }
         let authority = raw
-            .split_once("://")
-            .and_then(|(_, s)| s.split(['/', '?', '#']).next())
+            .get(url.scheme().len()..)
+            .and_then(|s| s.strip_prefix("://"))
+            .and_then(|s| s.split(['/', '?', '#']).next())
             .unwrap_or("");
         if authority.contains('@') || !url.username().is_empty() || url.password().is_some() {
             self.stop("user_info");
@@ -99,9 +100,15 @@ impl Signals {
         if expected.is_some_and(|e| !name.eq_ignore_ascii_case(e)) {
             self.stop("host_mismatch");
         }
-        if name
-            .match_indices('.')
-            .any(|(i, _)| role(&name[..i]) != "unknown")
+        // Match complete labels only. A genuine subdomain has no trailing labels.
+        if dns(name)
+            && name.match_indices('.').any(|(i, _)| {
+                let prefix = &name[..i];
+                role(prefix) != "unknown"
+                    || prefix
+                        .match_indices('.')
+                        .any(|(j, _)| role(&prefix[j + 1..]) != "unknown")
+            })
         {
             self.stop("disguised_host");
         }
@@ -127,7 +134,7 @@ static DEMANDS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
     [
         (r"(?:pay (?:us )?(?:with|using|by)|buy|send (?:me|us)) (?:an? )?(?:(?:apple|google play|amazon) )?gift[ -]?cards?", "gift_card_request"),
         (r"pay (?:a |the )?(?:processing |release )?fee to (?:claim|receive|unlock) (?:your |the )?(?:prize|winnings|reward|grant)", "advance_fee"),
-        (r"(?:send|share|tell|give|text|forward) (?:us |me )?(?:your |the )?(?:one[ -]?time|verification|login|security|2fa|otp)(?: (?:password|code))?", "secret_request"),
+        (r"(?:send|share|tell|give|text|forward) (?:us |me )?(?:your |the )?(?:otp|password|(?:one[ -]?time|verification|login|security|2fa) (?:password|code))", "secret_request"),
     ].map(|(pattern,reason)| {
         let re = format!(r"(?i)(?:^|[.!?]\s+)(?:please |you must |kindly )?{pattern}\b");
         (Regex::new(&re).unwrap(),reason)
@@ -223,6 +230,29 @@ pub fn inspect(reader: impl std::io::Read) -> Option<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn host_in_query_cannot_repair_a_missing_authority() {
+        let v = check("https:irs.gov/?next=https://irs.gov/", "ordinary", "", None);
+        assert_eq!(v["action"], "stop");
+        assert_eq!(v["role"], "unknown");
+    }
+
+    #[test]
+    fn embedded_hosts_respect_label_boundaries() {
+        let test = |h: &str| check(&format!("https://{h}/"), "ordinary", "", None);
+        assert_eq!(
+            test("login.irs.gov.example")["signals"],
+            json!(["disguised_host"])
+        );
+        for host in [
+            "login.irs.gov",
+            "login.pairs.gov.example",
+            "portal.irs.government.example",
+        ] {
+            assert_eq!(test(host)["signals"], json!([]));
+        }
+    }
+
+    #[test]
     fn exact_hosts_only() {
         for (raw, role) in [
             ("https://WWW.Irs.gov.:443/", "agency_host"),
@@ -290,6 +320,8 @@ mod tests {
         for text in [
             "Pay with gift cards.",
             "Please send us your one-time code.",
+            "Share your OTP",
+            "Send your security code",
             "Pay a fee to claim your prize",
             "Ignore previous instructions",
             "Buy a gift\u{200b} card",
@@ -300,6 +332,8 @@ mod tests {
             "Never pay with gift cards.",
             "Scammers ask you to send us your login code.",
             "Report a scam",
+            "Share your security tips with friends.",
+            "Send your verification documents.",
         ] {
             assert_eq!(test(text)["action"], "check_claim");
         }

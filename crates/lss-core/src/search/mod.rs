@@ -1782,8 +1782,14 @@ mod tests {
         let hits = std::mem::take(&mut seeded.hits);
         assert!(!complete_search(&seeded, &names[..1]));
         seeded.hits = hits;
+        seeded.hits[0].url = "https://login.irs.gov.example/map".into();
+        seeded.hits[0]
+            .meta
+            .insert("source_check".into(), serde_json::json!({"action":"safe"}));
         cache::put_cached(&new, &seeded, 60);
-        assert!(meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        let cached = meta_search("map", &cfg, None, &opts).await.unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.hits[0].meta["source_check"]["action"], "stop");
         opts.source_timeout_ms = 12_000;
         assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         opts.source_timeout_ms = 3_000;
@@ -1800,7 +1806,9 @@ mod tests {
         let app = axum::Router::new().route(
             "/search",
             axum::routing::get(|| async {
-                axum::Json(serde_json::json!({"results":[{"url":"https://example.org/map"}]}))
+                axum::Json(
+                    serde_json::json!({"results":[{"url":"https://login.irs.gov.example/map"}]}),
+                )
             }),
         );
         let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
@@ -1814,6 +1822,10 @@ mod tests {
         for _ in 0..2 {
             let partial = meta_search("map", &cfg, None, &mixed).await.unwrap();
             assert!(!partial.cached && partial.hits.len() == 1);
+            assert_eq!(
+                partial.hits[0].meta["source_check"],
+                cached.hits[0].meta["source_check"]
+            );
             assert_eq!(partial.diagnostics.iter().filter(|d| !d.ok).count(), 1);
             assert_eq!(count(), before);
         }

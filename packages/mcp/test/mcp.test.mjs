@@ -1989,7 +1989,7 @@ test("check-source uses only stdin, with no requests or raw echoes", async () =>
   try {
     const url = "http://127.0.0.1:" + server.address().port + "/PRIVATE?key=PRIVATE";
     for (const [input, ok] of [[JSON.stringify({ url }), true], [JSON.stringify({ url: "https://PRIVATE@host.example" }), true],
-        [JSON.stringify({ url, expected_host: "PRIVATE/invalid" }), false], ["PRIVATE".repeat(5000), false]]) {
+        [JSON.stringify({ url, expected_host: "PRIVATE/invalid" }), false], [JSON.stringify({ url }).padEnd(32768), true], [JSON.stringify({ url }).padEnd(32769), false]]) {
       const child = spawn(resolveLssBinary(), ["--config", "missing-PRIVATE", "check-source"], { timeout: 5000 });
       let out = "", err = "";
       child.stdout.on("data", b => out += b);
