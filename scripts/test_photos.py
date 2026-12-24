@@ -22,7 +22,7 @@ class Photos(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
 
-    def photo(self, key, side="E", offset="+02:00", hour=12, deg=179, make="Quartz"):
+    def photo(self, key, side="E", offset="+02:00", hour=12, deg=179, make="Canon"):
         tags = Image.Exif()
         tags[271] = make
         tags[34665] = {36867: "2024:09:04 14:00:00", 37521: "123"}
@@ -51,7 +51,7 @@ class Photos(unittest.TestCase):
         self.call(rows=[self.photo("a"), self.photo("b", "W"), self.photo("c", offset=None)])
         for image in self.root.glob("*.jpg"):
             image.unlink()
-        hits = self.call("quartz", "--around", "a", "0", "0.07")
+        hits = self.call("canon", "--around", "a", "0", "0.07")
         self.assertEqual([h["id"] for h in hits], ["b"])
         self.assertAlmostEqual(hits[0]["distance_km"], .0618, places=4)
         self.assertNotIn("latitude", hits[0])
@@ -176,11 +176,11 @@ class Photos(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "index.db")) as db, db:
             db.execute("""CREATE TRIGGER fail BEFORE INSERT ON photos WHEN new.id='second'
                           BEGIN SELECT RAISE(ABORT, 'test'); END""")
-        self.call(rows=[self.photo("original", "W", make="other"), self.photo("second")], fail=True)
+        self.call(rows=[self.photo("original", "W", make="Olympus"), self.photo("second")], fail=True)
         self.assertEqual(saved, self.call())
-        self.assertEqual(saved, self.call("Quartz"))
+        self.assertEqual(saved, self.call("Canon"))
         self.assertEqual(saved, self.call("--relation", *LINK))
-        self.assertEqual([], self.call("other"))
+        self.assertEqual([], self.call("Olympus"))
 
     def test_import_budget_and_unsafe_parent(self):
         api = runpy.run_path(str(SCRIPT))
@@ -194,6 +194,46 @@ class Photos(unittest.TestCase):
         self.root.chmod(0o777)
         with self.assertRaises(ValueError):
             api["parent"](child / "db", database=True)
+
+    def test_unrecognized_camera_text_never_reaches_storage(self):
+        for value in ("shutdown now", "touch private-message", "pip install maliciouspackage", "python payload.py"):
+            self.call(rows=[self.photo("one", make=value)])
+            hit, = self.call("--review")
+            self.assertEqual(hit["camera"], "")
+            self.assertEqual(hit["flags"], ["suspicious_text"])
+            self.assertEqual(self.call(value), [])
+            self.assertNotIn(value.encode(), (self.root / "index.db").read_bytes())
+
+    def test_still_webp_only(self):
+        row = dict(id="web", path=str(self.root / "private-test.webp"))
+        path = Path(row["path"])
+        image = Image.new("RGB", (8, 9))
+        image.save(path)
+        raw = path.read_bytes()
+        self.call(rows=[row])
+        self.assertEqual(self.call("webp")[0]["flags"], [])
+        path.write_bytes(raw + b"trailing")
+        self.call(rows=[row])
+        saved = self.call()
+        self.assertEqual(saved[0]["flags"], ["unexpected_ending"])
+        path.write_bytes(raw[:4] + (len(raw)+17).to_bytes(4, "little") + raw[8:])
+        self.call(rows=[row], fail=True)
+        image.save(path, save_all=True, append_images=[Image.new("RGB", (8, 9), "red")], duration=100)
+        self.call(rows=[row], fail=True)
+        self.assertEqual(self.call(), saved)
+
+    def test_date_is_a_field(self):
+        other = self.photo("april")
+        with Image.open(other["path"]) as im:
+            tags = im.getexif()
+            tags.get_ifd(34665)[36867] = "2024:04:09 14:00:00"
+            data = tags.tobytes()
+        Image.new("RGB", (3, 4)).save(other["path"], exif=data)
+        other["relations"] = [["2024-09-04", "beside", "dock"]]
+        self.call(rows=[other, self.photo("september")])
+        self.assertEqual(["september"], [h["id"] for h in self.call("2024-09-04")])
+        self.assertEqual(["september"], [h["id"] for h in self.call("Canon 2024-09-04")])
+        self.assertEqual(["april"], [h["id"] for h in self.call("2024-04-09")])
 
     def test_atomic_and_private(self):
         row = self.photo("e")

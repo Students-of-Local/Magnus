@@ -615,7 +615,9 @@ Use nonnegative seconds with up to six decimal places. IDs and observation terms
 Time filters use the original capture time with an explicit offset. `--since` is inclusive and
 `--until` exclusive. Unzoned camera times stay local. GPS fix time is separate. Add search
 words after `find` to match ID, SHA-256, camera, format, capture date, flags or observations.
-Relationships match a complete, directional triple supplied by the caller, ignoring case.
+A full YYYY-MM-DD matches only the original local capture date. Camera text is restricted to
+recognized makers and model formats. Other values are withheld and flagged as `suspicious_text`
+even when genuine. Relationships match a complete, directional triple supplied by the caller, ignoring case.
 The tool does no visual identification. Reusing an ID replaces the record and its observations.
 
 Add a trusted `sha256` to an input record to flag different bytes. `--review` also finds unusual
