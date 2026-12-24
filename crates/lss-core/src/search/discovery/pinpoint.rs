@@ -21,7 +21,7 @@ fn hub_id(id: &str) -> bool {
         })
 }
 
-fn github_id(id: &str) -> bool {
+pub(super) fn github_id(id: &str) -> bool {
     let Some((owner, name)) = id.split_once('/') else {
         return false;
     };

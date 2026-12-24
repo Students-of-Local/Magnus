@@ -7,13 +7,13 @@ import { wrapUntrustedPayload } from "./types.js";
 const cap = 65536;
 const fields = {
   query: z.string().min(1).max(1024).refine(q => Buffer.byteLength(q) <= 1024 && Buffer.from(q).toString() === q && !/[\x00-\x1f\x7f]/.test(q)),
-  source: z.enum(["web", "arxiv"], { errorMap: () => ({ message: "Choose web or arxiv" }) }).optional(),
+  source: z.enum(["web", "arxiv", "github", "github_issues", "hf_models", "hf_datasets", "hf_spaces", "forum", "records", "onion", "news", "places", "weather", "alerts", "ip"], { errorMap: () => ({ message: "Choose a listed private source" }) }).optional(),
   limit: z.number().int().min(1).max(10).optional(),
 };
-const request = z.object(fields);
+const request = z.object(fields).strict("Unknown private search option");
 const result = z.object({
   route: z.literal("loopback_socks5h"), provider: z.string(),
-  hits: z.array(z.object({ title: z.string(), url: z.string(), snippet: z.string() })).max(10),
+  hits: z.array(z.object({ title: z.string(), url: z.string(), snippet: z.string(), published_at: z.string().optional() })).max(10),
 });
 let active = 0;
 
@@ -37,7 +37,7 @@ export async function privateLookup(binary: string, input: z.infer<typeof reques
       child.stdin!.end(query);
     });
     const data = result.parse(response);
-    if (data.provider !== (source === "web" ? "duckduckgo" : "arxiv") || data.hits.length > limit) throw Error();
+    if (data.provider !== (source === "web" || source === "records" ? "duckduckgo" : source) || data.hits.length > limit) throw Error();
     const text = wrapUntrustedPayload("private_search", data);
     if (Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text }] })) > cap) throw Error();
     return text;
@@ -50,7 +50,15 @@ export async function privateLookup(binary: string, input: z.infer<typeof reques
 
 export async function runPrivateSearch(binary: string) {
   const server = new McpServer({name: "local-studio-search-private", version: "1.0.0"});
-  server.tool("private_search", "Search one provider via a trusted local Tor listener. The provider sees the query. Never send secrets.",
-    fields, async input => ({ content: [{ type: "text", text: await privateLookup(binary, input) }] }));
+  server.registerTool("private_search", {
+    inputSchema: request,
+    description: [
+      "One request via a trusted local Tor listener. Only onion (public directory) and news (UN) match locally.",
+      "Other providers see the query. Default web. Never send secrets. records quotes public text on the web.",
+      "forum searches Hacker News. ip looks up a public IP network. weather (noncommercial only) and alerts (US)",
+      "send explicit latitude,longitude, up to four decimals. Check official warnings separately.",
+      "Never automatically open links or fall back to ordinary search.",
+    ].join(" "),
+  }, async input => ({ content: [{ type: "text", text: await privateLookup(binary, input) }] }));
   await server.connect(new StdioServerTransport());
 }

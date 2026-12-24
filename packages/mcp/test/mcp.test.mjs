@@ -1643,7 +1643,8 @@ test("private profile accepts only piped queries and never falls back to the dae
 const q = require("node:fs").readFileSync(0, "utf8");
 require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
 const output = JSON.stringify({route:"loopback_socks5h",provider:"duckduckgo",hits:[]});
-if (q === "hang") setInterval(() => {}, 200);
+if (q === "catalog") process.stdout.write(JSON.stringify({...JSON.parse(output),provider:process.argv[4]==="records"?"duckduckgo":process.argv[4]}));
+else if (q === "hang") setInterval(() => {}, 200);
 else if (q === "huge") process.stdout.write(output.padEnd(65537));
 else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "private-search --source web --limit 5" ||
   process.env.LSS_SERVER_TOKEN || process.env.LSS_SERVER_URL || process.env.LSS_CONFIG || process.env.LSS_PRIVATE_TOR_PORT !== "9150") {
@@ -1660,11 +1661,22 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
     const count = () => readFileSync(binary + ".calls", "utf8").length;
     const before = count();
+    for (const extra of [{kind:"onion"},{sources:["news"]}]) {
+      const denied = await call({query:"SENTINEL 雪🐾", ...extra});
+      assert.ok(denied.isError);
+      assert.doesNotMatch(JSON.stringify(denied), /SENTINEL/);
+    }
     assert.ok((await call({query:"\ud800"})).isError);
     assert.equal(count(), before);
     const ok = await call({query:"SENTINEL 雪🐾"});
     assert.match(ok.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
     assert.match(ok.content[0].text, /loopback_socks5h/);
+    for (const source of ["onion","records","ip","weather","alerts","news","forum","places","github","github_issues","hf_models","hf_datasets","hf_spaces"]) {
+      const reply = await call({query:"catalog",source});
+      assert.match(reply.content[0].text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
+      assert.ok(reply.content[0].text.includes(source === "records" ? "duckduckgo" : source));
+    }
+    assert.ok((await call({query:"SENTINEL 雪🐾",source:"onion"})).isError);
     assert.equal(requests, 0);
   } finally {
     await client.close();

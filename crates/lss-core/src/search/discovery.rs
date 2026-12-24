@@ -7,6 +7,7 @@ pub(super) mod inventory;
 pub(super) mod opportunities;
 pub(super) mod phase;
 pub(super) mod pinpoint;
+pub mod private_catalog;
 mod records;
 pub(super) mod scans;
 mod sites;
