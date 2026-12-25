@@ -7,7 +7,7 @@ mod server;
 
 mod onair;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
 use lss_core::cache;
 use lss_core::config::Config;
@@ -1006,15 +1006,20 @@ fn only_file_command_redacts_parse_errors() {
     }
 }
 
-fn main() {
+/// Start the shared CLI with the name of the compiled binary.
+pub fn start(name: &'static str) {
     // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
     // with an 8 MiB stack so deep async command graphs never overflow on Windows.
     const STACK_BYTES: usize = 8 * 1024 * 1024;
     let code = std::thread::Builder::new()
         .name("lss-main".to_string())
         .stack_size(STACK_BYTES)
-        .spawn(|| {
-            let cli = match Cli::try_parse() {
+        .spawn(move || {
+            let parsed = Cli::command()
+                .name(name)
+                .try_get_matches()
+                .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
+            let cli = match parsed {
                 Ok(cli) => cli,
                 Err(e)
                     if e.use_stderr()
