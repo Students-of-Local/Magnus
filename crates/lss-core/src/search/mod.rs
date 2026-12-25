@@ -375,6 +375,13 @@ pub async fn meta_search(
     } else {
         expand_sources(&opts.sources, cfg)
     };
+    let rights = discovery && sources[0] == discovery::rights::SOURCE;
+    if rights && (opts.with_highlights || parsed_q.has_filters()) {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use plain Archive queries without highlights or operators.".into(),
+        });
+    }
     if opts.with_highlights && discovery && sources[0] == discovery::opportunities::US_HELP {
         return Err(crate::error::LssError::InvalidArgument {
             field: "highlights".into(),
@@ -472,12 +479,12 @@ pub async fn meta_search(
     let nist = discovery && sources[0] == discovery::phase::SOURCE;
     let catalog = discovery && discovery::catalogs::selected(&sources[0]);
     let opportunities = discovery && discovery::opportunities::selected(&sources[0]);
-    if books || nist || catalog || opportunities {
+    if books || nist || catalog || opportunities || rights {
         network.max_redirects = 0;
         network.allow_private_urls = false;
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
     }
-    if catalog || opportunities {
+    if catalog || opportunities || rights {
         network.max_body_bytes = network.max_body_bytes.min(2_000_000);
     }
     if nist {

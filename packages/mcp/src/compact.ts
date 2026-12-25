@@ -72,6 +72,7 @@ const sources = {
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
+  public_domain: ["builtin:public_domain"], clips: ["archive_video", "wikimedia_video"],
   images: ["wikimedia", "openverse"],
   video: ["builtin:youtube"],
   recent: ["builtin:recent"], news: ["builtin:news"],
@@ -175,7 +176,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("prs/tests: owner/repo words. us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -194,7 +195,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
-          query, sources: selected, limit: kind === "archives" ? 12 : 5,
+          query, sources: selected, noCache: kind === "public_domain", limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
@@ -254,7 +255,23 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = kind === "tests" ? { path: h.title, blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
+          const rights = kind === "public_domain";
+          if (rights) {
+            const id = /^https:\/\/archive\.org\/details\/([A-Za-z0-9][\w.-]{0,99})$/.exec(h.url)?.[1];
+            const [mode = "", requested, ...extra] = query.split(/\s+/);
+            const medium = mode === "video" ? "movies" : mode;
+            const deed = h.meta?.license === "CC0 1.0" ? "zero" : h.meta?.license === "Public Domain Mark 1.0" ? "mark" : undefined;
+            if (!id || h.source !== selected[0] || (mode === "verify"
+              ? extra.length > 0 || id !== requested || h.meta?.rights_source !== "item_metadata"
+              : !["movies", "audio", "image"].includes(medium) || h.meta?.media_type !== medium || h.meta?.rights_source !== "search_index" || !deed)
+              || (deed ? h.meta?.license_url !== "https://creativecommons.org/publicdomain/" + deed + "/1.0/"
+                : h.meta?.license !== "Unknown or other license" || h.meta?.license_url !== undefined)) continue;
+          }
+          const details = rights ? {
+            license: h.meta?.license, license_url: h.meta?.license_url, rights_source: h.meta?.rights_source,
+            media_type: z.string().max(64).safeParse(h.meta?.media_type).data,
+            rights: z.string().max(560).safeParse(h.meta?.rights).data, runtime: z.string().max(560).safeParse(h.meta?.runtime).data,
+          } : kind === "tests" ? { path: h.title, blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,

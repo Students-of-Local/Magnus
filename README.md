@@ -121,6 +121,21 @@ Use public terms only. The grant, scholarship and NYC catalogs receive the query
 
 Inspect `meta.deadline`, `meta.amount` and `meta.qualifications` where available. Compact agents get these fields directly. Results exclude deadlines before the current UTC date. An unknown deadline gives no assurance that applications are open. Verify the time zone, terms and availability on the linked listing before applying.
 
+## Find footage and check reuse claims
+
+For general clips use compact search with `{"kind":"clips","query":"moon landing"}` for Internet Archive and Wikimedia Commons. Use `video` for YouTube and `images` for pictures. Clip results can include full recordings.
+
+For a narrower search, use `{"kind":"public_domain","query":"video Apollo 11"}`. Start with `video`, `audio` or `image` and up to 12 plain title words. Magnus checks the first 50 Internet Archive candidates by download count for the requested medium, every title word and a single recognized declaration.
+
+~~~sh
+lss search --sources builtin:public_domain --json "image ocean"
+lss search --sources builtin:public_domain --json "verify gov.archives.arc.45017"
+~~~
+
+Copy the identifier after `archive.org/details/` into `verify ID` to read that item's current metadata separately. Compare `rights_source`, `license`, `license_url`, any `rights` note and creator. Search uses the index. Verification bypasses the search cache and reports unknown or other licenses explicitly. Notes can be shortened.
+
+A [Public Domain Mark](https://creativecommons.org/publicdomain/mark/1.0/) records a claim about copyright status. [CC0](https://creativecommons.org/publicdomain/zero/1.0/) is a dedication. Neither proves the uploader had authority or clears each clip, soundtrack, person or jurisdiction. Review the original record and component rights before reuse.
+
 ## Check standards and review agent resources
 
 Use one publisher catalog at a time. A compact agent can call `search` with `{"kind":"standards","query":"NASA 5001"}`. The other kinds are `skills`, `tools` and `workflows`.
