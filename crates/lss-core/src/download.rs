@@ -1,8 +1,9 @@
+pub mod save;
+mod transfer;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::config::Config;
@@ -12,7 +13,7 @@ use crate::http::build_client;
 use crate::media;
 use crate::proxy::ProxyPool;
 use crate::scanner::{self, ScanReport, ThreatSeverity};
-use crate::security::{redact_url_credentials, safe_child_path, validate_remote_url};
+use transfer::{origin, stream_http_to_disk};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,7 +168,11 @@ pub async fn download_secure(
     let has_debrid = !cfg.debrid.configured_providers().is_empty();
 
     // 1. Debrid route when configured and not forcing Tor.
-    if has_debrid && !opts.force_tor && (is_magnet || opts.debrid_provider.is_some()) {
+    if has_debrid
+        && !cfg.network.private_mode
+        && !opts.force_tor
+        && (is_magnet || opts.debrid_provider.is_some())
+    {
         let resolved = debrid::resolve_link(
             target,
             opts.debrid_provider.as_deref(),
@@ -191,13 +196,12 @@ pub async fn download_secure(
             .clone()
             .or(resolved.filename)
             .unwrap_or_else(|| infer_filename_from_url(&dl_url));
-        let (saved, bytes) =
+        let (saved, bytes, scan, resolved_url) =
             stream_http_to_disk(&dl_url, &opts.out_dir, &fname, None, opts.max_bytes, cfg).await?;
-        let scan = scan_and_enforce_downloaded_file(&saved).await?;
         return Ok(DownloadResult {
             route: DownloadRoute::Debrid,
             proxy_used: None,
-            resolved_url: dl_url,
+            resolved_url,
             saved_path: saved.display().to_string(),
             bytes_written: bytes,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -237,8 +241,8 @@ pub async fn download_secure(
         let scan = scan_and_enforce_downloaded_file(&saved).await?;
         return Ok(DownloadResult {
             route,
-            proxy_used: chosen_proxy.as_deref().map(redact_url_credentials),
-            resolved_url: target.to_string(),
+            proxy_used: chosen_proxy.as_deref().map(origin),
+            resolved_url: origin(target),
             saved_path: saved.display().to_string(),
             bytes_written: size,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -251,7 +255,7 @@ pub async fn download_secure(
         .filename
         .clone()
         .unwrap_or_else(|| infer_filename_from_url(target));
-    let (saved, bytes) = stream_http_to_disk(
+    let (saved, bytes, scan, resolved_url) = stream_http_to_disk(
         target,
         &opts.out_dir,
         &fname,
@@ -260,12 +264,10 @@ pub async fn download_secure(
         cfg,
     )
     .await?;
-    let scan = scan_and_enforce_downloaded_file(&saved).await?;
-
     Ok(DownloadResult {
         route,
-        proxy_used: chosen_proxy.as_deref().map(redact_url_credentials),
-        resolved_url: target.to_string(),
+        proxy_used: chosen_proxy.as_deref().map(origin),
+        resolved_url,
         saved_path: saved.display().to_string(),
         bytes_written: bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -305,15 +307,12 @@ pub async fn select_privacy_transport(
     cfg: &Config,
     proxy_pool: Option<&ProxyPool>,
 ) -> Result<(DownloadRoute, Option<String>)> {
-    if opts.force_tor {
+    if opts.force_tor || cfg.network.private_mode {
         let tor = detect_local_tor(&cfg.proxy.tor_socks_url)
             .await
             .ok_or_else(|| LssError::ToolMissing {
                 tool: "tor".to_string(),
-                hint: format!(
-                    "Tor SOCKS5 proxy is not listening at {} (or 127.0.0.1:9150). Start Tor (`sudo systemctl start tor` or `brew services start tor`) or configure a Debrid key",
-                    cfg.proxy.tor_socks_url
-                ),
+                hint: "A trusted local Tor SOCKS5h listener is required.".into(),
             })?;
         return Ok((DownloadRoute::Tor, Some(tor)));
     }
@@ -338,81 +337,20 @@ pub async fn select_privacy_transport(
     Ok((DownloadRoute::Direct, None))
 }
 
-async fn stream_http_to_disk(
-    raw_url: &str,
-    out_dir: &Path,
-    filename: &str,
-    proxy_url: Option<&str>,
-    max_bytes: u64,
-    cfg: &Config,
-) -> Result<(PathBuf, u64)> {
-    let validated = validate_remote_url(raw_url, cfg.network.allow_private_urls).await?;
-    tokio::fs::create_dir_all(out_dir)
-        .await
-        .map_err(|e| LssError::Io {
-            path: out_dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-    let dest = safe_child_path(out_dir, filename)?;
-
-    let mut dl_net = cfg.network.clone();
-    dl_net.timeout_secs = dl_net.timeout_secs.max(120);
-    let client = build_client(&dl_net, proxy_url)?;
-
-    let mut resp = client
-        .get(validated.clone())
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "download".to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "download".to_string(),
-            message: format!("HTTP {} fetching {}", resp.status(), validated),
-        });
-    }
-
-    let mut file = tokio::fs::File::create(&dest)
-        .await
-        .map_err(|e| LssError::Io {
-            path: dest.display().to_string(),
-            message: e.to_string(),
-        })?;
-
-    let mut written = 0u64;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| LssError::Upstream {
-        provider: "download".to_string(),
-        message: e.to_string(),
-    })? {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > max_bytes {
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err(LssError::BudgetExceeded {
-                resource: "download_bytes".to_string(),
-                limit: max_bytes as usize,
-            });
-        }
-        file.write_all(&chunk).await.map_err(|e| LssError::Io {
-            path: dest.display().to_string(),
-            message: e.to_string(),
-        })?;
-    }
-    file.flush().await.map_err(|e| LssError::Io {
-        path: dest.display().to_string(),
-        message: e.to_string(),
-    })?;
-
-    Ok((dest, written))
-}
-
 fn parse_socks_socket_addr(socks_url: &str) -> Option<SocketAddr> {
     let parsed = url::Url::parse(socks_url).ok()?;
-    let host = parsed.host_str()?;
-    let port = parsed.port()?;
-    format!("{host}:{port}").parse().ok()
+    let addr: SocketAddr = format!("{}:{}", parsed.host_str()?, parsed.port()?)
+        .parse()
+        .ok()?;
+    (parsed.scheme() == "socks5h"
+        && addr.ip().is_loopback()
+        && addr.port() != 0
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && matches!(parsed.path(), "" | "/"))
+    .then_some(addr)
 }
 
 fn infer_filename_from_url(raw: &str) -> String {
@@ -439,20 +377,25 @@ fn infer_filename_from_url(raw: &str) -> String {
 }
 
 fn looks_like_streaming_media_url(raw: &str) -> bool {
-    let low = raw.to_ascii_lowercase();
-    [
-        "youtube.com/watch",
-        "youtu.be/",
-        "twitch.tv/",
-        "rumble.com/",
-        "odysee.com/",
-        "vimeo.com/",
-        "soundcloud.com/",
-        "bitchute.com/",
-        "tiktok.com/",
-    ]
-    .iter()
-    .any(|pat| low.contains(pat))
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let site =
+        |name: &str| host == name || host.strip_suffix(name).is_some_and(|s| s.ends_with('.'));
+    (site("youtube.com") && url.path() == "/watch")
+        || [
+            "youtu.be",
+            "twitch.tv",
+            "rumble.com",
+            "odysee.com",
+            "vimeo.com",
+            "soundcloud.com",
+            "bitchute.com",
+            "tiktok.com",
+        ]
+        .into_iter()
+        .any(site)
 }
 
 #[cfg(test)]

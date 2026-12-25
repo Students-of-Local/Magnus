@@ -22,6 +22,10 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
             message: "Use builtin:frontier alone with public search terms.".into(),
         });
     }
+    let paper = super::archives::papers::lookup(query);
+    if matches!(paper, Some((_, true))) {
+        return Ok(vec!["arxiv".into()]);
+    }
     let terms = words(query);
     let any = |words: &[&str]| words.iter().any(|word| terms.contains(*word));
     let pair = if any(&[
@@ -90,7 +94,8 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
     } else {
         ["openalex", "arxiv"]
     };
-    Ok(["ddg", "wikipedia", "hn", "archive", pair[0], pair[1]]
+    let last = if paper.is_some() { "arxiv" } else { pair[1] };
+    Ok(["ddg", "wikipedia", "hn", "archive", pair[0], last]
         .map(String::from)
         .into())
 }
@@ -98,6 +103,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
 // Count distinct whole terms once. Within a coverage band, give each host
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
+    let paper = super::archives::papers::lookup(query);
     let mut terms = words(query);
     terms.retain(|w| {
         !is_stopword(w)
@@ -113,10 +119,14 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
         .drain(..)
         .filter_map(|hit| {
             let hay = format!("{} {}", hit.title, hit.snippet).to_lowercase();
-            let count = terms
-                .iter()
-                .filter(|term| super::contains_term(&hay, term))
-                .count();
+            let count = if paper.is_some_and(|(id, _)| super::archives::papers::exact(&hit, id)) {
+                terms.len() + 1
+            } else {
+                terms
+                    .iter()
+                    .filter(|term| super::contains_term(&hay, term))
+                    .count()
+            };
             // Word boundaries and Unicode composition differ between indexes.
             // Keep multilingual leads at the end if both sides need segmentation.
             if count == 0 && (query.is_ascii() || (hit.title.is_ascii() && hit.snippet.is_ascii()))

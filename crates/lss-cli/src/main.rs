@@ -1,6 +1,11 @@
 mod doctor;
 mod extra_cmds;
+mod files;
+mod local;
+mod private_search;
 mod server;
+
+mod onair;
 
 use clap::{Parser, Subcommand};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
@@ -34,7 +39,7 @@ use std::path::PathBuf;
 #[command(
     name = "lss",
     version,
-    about = "Local Studio Search: single-binary Rust search, crawl, archive, social (X, Reddit, Bluesky), media, and local multimodal decision engine"
+    about = "Magnus searches public sources, archives, media and local files"
 )]
 struct Cli {
     /// Path to config.toml (defaults to ~/.config/local-studio-search/config.toml)
@@ -60,10 +65,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Read one query from a pipe. Use only the configured loopback SOCKS5h listener.
+    PrivateSearch(private_search::Args),
+    /// Offline tools in isolated Python 3.11+. See docs/local.md for optional packages.
+    #[command(after_help = "Examples:
+  lss local book --db books.db find detail.jpg
+  lss local capture scan.pdf pages --ocr --pages 4
+  lss local events index video launch.mp4 scenes.idx
+  lss local events find scenes.idx 'engine nozzles firing'
+  lss local events extract scenes.idx launch.mp4 11000 16500 clip.mp4
+  lss local motion launch.mp4 11000 16500
+  lss local inspect csv log.csv temperature
+  lss local math diff 'sin(x**2)'
+
+Choose a trusted Python executable with LSS_LOCAL_PYTHON. Use LSS_MEDIA_PYTHON for events and math.
+Use lss local events models to see the offline model files and their checksums.")]
+    Local {
+        #[arg(value_enum)]
+        tool: local::Tool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Rank file names under a trusted local directory. JSON output, no content reads
+    Files {
+        root: PathBuf,
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        query: Option<String>,
+        /// Read 1 to 16 queries as a JSON array from stdin and return ordered reports in one walk
+        #[arg(long)]
+        batch: bool,
+        #[arg(long, short, default_value_t = 10)]
+        limit: usize,
+    },
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets such as builtin:frontier, builtin:docs, builtin:news, web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
@@ -84,10 +121,10 @@ enum Commands {
         /// Bypass local disk+memory response cache
         #[arg(long)]
         no_cache: bool,
-        /// Restrict results to comma-separated domains (Exa-style includeDomains; also supports site: in query)
+        /// Restrict results to comma-separated domains (also supports site: in query)
         #[arg(long)]
         include_domains: Option<String>,
-        /// Exclude comma-separated domains (Exa-style excludeDomains; also supports -site: in query)
+        /// Exclude comma-separated domains (also supports -site: in query)
         #[arg(long)]
         exclude_domains: Option<String>,
         /// Filter results by file extension (e.g. pdf, epub; also supports filetype: in query)
@@ -98,7 +135,7 @@ enum Commands {
         highlights: bool,
     },
 
-    /// Grounded citation-backed evidence brief (Exa /answer equivalent, 100% local, zero hallucination)
+    /// Search the web and compare cited passages. Unverified snippets are labeled separately
     Answer {
         query: String,
         #[arg(long, short, default_value = "web")]
@@ -115,7 +152,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Discover pages conceptually similar to a seed URL (Exa /findSimilar equivalent, 100% local)
+    /// Find pages related to a seed URL, excluding its domain by default
     Similar {
         url: String,
         #[arg(long, short, default_value = "gems")]
@@ -129,7 +166,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Firecrawl /extract equivalent: zero-LLM deterministic structured JSON extraction from any URL
+    /// Fetch a URL and extract JSON fields with their sources
     Extract {
         url: String,
         /// Comma-separated field names (e.g. title,author,date,price,license,summary,"rate limits")
@@ -162,7 +199,7 @@ enum Commands {
         browser: bool,
     },
 
-    /// Firecrawl-class clean Markdown + structured metadata scraper (supports Amazon, Wayback recovery, Browserless/Local Studio Use)
+    /// Read one or more web pages as Markdown with links and structured metadata
     Scrape {
         /// One or more URLs (multiple URLs are scraped concurrently over the shared HTTP/2 pool)
         #[arg(required = true)]
@@ -259,6 +296,23 @@ enum Commands {
         action: DebridAction,
     },
 
+    /// Save a page as Markdown or download a file. Use --direct for a public connection.
+    Save {
+        /// Public HTTP(S) URL, or - for one piped URL
+        url: String,
+        /// Existing destination directory
+        #[arg(short = 'o', long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Optional filename without extension. Defaults to a name based on saved bytes.
+        #[arg(long)]
+        name: Option<String>,
+        /// Keep HTML source in .html.txt instead of extracting text
+        #[arg(long)]
+        original: bool,
+        /// Allow a direct connection. Private mode always takes priority.
+        #[arg(long)]
+        direct: bool,
+    },
     /// Privacy-first downloader: routes through Debrid (if configured) -> Tor SOCKS5h -> verified proxy, failing closed unless --direct
     Download {
         url_or_magnet: String,
@@ -334,7 +388,7 @@ enum Commands {
         no_hash: bool,
     },
 
-    /// SOTA document OCR via LightOnOCR-3-4B / GLM-OCR (OpenAI VLM endpoint) with local tesseract fallback
+    /// Read images or scanned PDFs with the configured OCR service or local Tesseract
     Ocr {
         /// Local image/PDF path or remote HTTP/HTTPS URL
         target: String,
@@ -465,6 +519,127 @@ enum CacheAction {
     Clear,
 }
 
+fn pipe_error() -> LssError {
+    LssError::Config("expected one token from a private pipe, see lss x search --help".into())
+}
+
+#[cfg(unix)]
+fn pipe_token(input: &impl std::os::fd::AsFd) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::File::from(
+        input
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|_| pipe_error())?,
+    );
+    if !file
+        .metadata()
+        .map_err(|_| pipe_error())?
+        .file_type()
+        .is_fifo()
+    {
+        return Err(pipe_error());
+    }
+    let mut buf = Vec::with_capacity(4099);
+    file.take(4099)
+        .read_to_end(&mut buf)
+        .map_err(|_| pipe_error())?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if !(1..=4096).contains(&buf.len()) || !buf.iter().all(u8::is_ascii_graphic) {
+        return Err(pipe_error());
+    }
+    String::from_utf8(buf).map_err(|_| pipe_error())
+}
+
+fn select_x_access(
+    cfg: &mut Config,
+    requested: bool,
+    read: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    if requested {
+        cfg.x.api_bearer_token = Some(read()?);
+    }
+    Ok(())
+}
+
+fn require_x_route(required: bool, proxy: Option<&str>) -> Result<()> {
+    if required && proxy.is_none_or(str::is_empty) {
+        return Err(LssError::Config(
+            "X search requires a configured proxy for this request".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod x_access_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_pipe_overrides_only_on_success() {
+        let mut cfg = Config::default();
+        cfg.x.api_bearer_token = Some("configured".into());
+        select_x_access(&mut cfg, false, || panic!()).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("configured"));
+        assert!(select_x_access(&mut cfg, true, || Err(pipe_error())).is_err());
+        select_x_access(&mut cfg, true, || Ok("replacement".into())).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("replacement"));
+        for args in [
+            ["lss", "x", "search", "topic", "--token-stdin"],
+            ["lss", "x", "search", "topic", "--require-proxy"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        assert!(Cli::try_parse_from(["lss", "x", "post", "1", "--token-stdin"]).is_err());
+        assert!(require_x_route(true, None).is_err());
+        assert!(require_x_route(true, Some("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(require_x_route(false, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_input_requires_a_pipe_and_one_line() {
+        use std::io::{Write, pipe};
+        assert!(pipe_token(&std::fs::File::open("Cargo.toml").unwrap()).is_err());
+        assert!(pipe_token(&std::fs::File::open("/dev/null").unwrap()).is_err());
+        let read = |data: String| {
+            let (rx, mut tx) = pipe().unwrap();
+            let writer = std::thread::spawn(move || tx.write_all(data.as_bytes()));
+            let result = pipe_token(&rx);
+            writer.join().unwrap().unwrap();
+            result
+        };
+        for end in ["", "\n", "\r\n"] {
+            assert_eq!(
+                read(format!("{}{end}", "z".repeat(4096))).unwrap().len(),
+                4096
+            );
+            assert!(read(format!("{}{end}", "z".repeat(4097))).is_err());
+        }
+        for invalid in ["", "\n", "mock value", "mock\r", "mock\nsecond", "mock\0"] {
+            assert!(
+                !read(invalid.into())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mock")
+            );
+        }
+        let (rx, mut tx) = pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            tx.write_all(&[b'z'; 4099]).unwrap();
+            tx
+        });
+        assert!(pipe_token(&rx).is_err());
+        drop(writer.join().unwrap());
+    }
+}
+
 #[derive(Subcommand)]
 enum XAction {
     /// Search the last seven days with official API access (X_BEARER_TOKEN, usage may be billed)
@@ -472,6 +647,12 @@ enum XAction {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
+        /// Unix only. Read one authorized token from a pipe, never a terminal or file
+        #[arg(long)]
+        token_stdin: bool,
+        /// Require a configured proxy or private transport. Never retry direct
+        #[arg(long)]
+        require_proxy: bool,
         /// Prefer latest/chronological ordering where supported (official API v2 recency sort)
         #[arg(long)]
         latest: bool,
@@ -535,19 +716,28 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Search currently live Twitch channels. Direct public request with explicit authorization.
+    Live {
+        query: String,
+        /// Read a client ID and access token on separate lines from a pipe.
+        #[arg(long, required = true)]
+        twitch_stdin: bool,
+        #[arg(long, short, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=20))]
+        limit: u8,
+    },
     /// Find local images, video and audio by name or caption. Return edit points in ms.
     Find {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
-        /// First video frame to compare (zero-based, with a still reference).
-        #[arg(long, requires = "like", conflicts_with = "start_ms")]
+        /// First video frame, zero-based. Use --like with a still, or --d1 with one video.
+        #[arg(long, conflicts_with = "start_ms")]
         start_frame: Option<u32>,
         /// First millisecond to compare (from the first decoded audio sample).
         #[arg(long, requires = "like")]
         start_ms: Option<u32>,
         /// Ask a compatible local d1-Omni server to score decoded samples.
-        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
+        #[arg(long, conflicts_with_all = ["like", "start_ms"])]
         d1: bool,
         query: String,
         #[arg(required = true)]
@@ -678,6 +868,8 @@ enum ArchiveAction {
 
 #[derive(Subcommand)]
 enum ProxyAction {
+    /// Offline route counts and provider capabilities, without endpoint addresses
+    Routes,
     List,
     Refresh {
         #[arg(long, default_value_t = 120)]
@@ -776,6 +968,42 @@ fn plain_research_reports_missing_evidence() {
     assert!(summary.contains("## Crawled Pages") && !summary.contains("Primary Extracts"));
 }
 
+fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            args.next();
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
+            return arg == name;
+        }
+    }
+    false
+}
+
+#[test]
+fn files_requires_exactly_one_query_source() {
+    for args in ["files . --batch", "files . word", "files . -- --batch"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_ok());
+    }
+    for args in ["files .", "files . word --batch", "files . --batch word"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_err());
+    }
+}
+
+#[test]
+fn only_file_command_redacts_parse_errors() {
+    for (args, expected) in [
+        ("--config files search files --bad", false),
+        ("files --limit /private", true),
+        ("--json --config foo files --bad", true),
+        ("search files --bad", false),
+    ] {
+        assert_eq!(
+            is_command("files", args.split_whitespace().map(Into::into)),
+            expected
+        );
+    }
+}
+
 fn main() {
     // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
     // with an 8 MiB stack so deep async command graphs never overflow on Windows.
@@ -784,12 +1012,53 @@ fn main() {
         .name("lss-main".to_string())
         .stack_size(STACK_BYTES)
         .spawn(|| {
+            let cli = match Cli::try_parse() {
+                Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("save", std::env::args_os().skip(1)) => {
+                    return finish(Err(LssError::Config("Check lss save --help.".into())), true);
+                }
+                Err(e) if e.use_stderr() && is_command("files", std::env::args_os().skip(1)) => {
+                    return finish(
+                        Err(LssError::Config(
+                            "invalid arguments, see lss files --help".into(),
+                        )),
+                        true,
+                    );
+                }
+                Err(e) if e.use_stderr() && is_command("local", std::env::args_os().skip(1)) => {
+                    return local::error();
+                }
+                Err(e)
+                    if e.use_stderr()
+                        && is_command("private-search", std::env::args_os().skip(1)) =>
+                {
+                    return finish(Err(private_search::invalid()), true);
+                }
+                Err(e) => e.exit(),
+            };
+            if let Commands::Local { tool, args } = &cli.command {
+                return local::run(tool, args);
+            }
+            let json_mode = cli.json;
+            if let Commands::Files {
+                root, query, limit, ..
+            } = &cli.command
+            {
+                let result = match query {
+                    Some(q) => files::search(root, q, *limit).map(|r| json!(r)),
+                    None => files::batch(root, std::io::stdin().lock(), *limit).map(|r| json!(r)),
+                };
+                return finish(result.map(|r| println!("{r}")), true);
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_BYTES)
                 .build()
                 .expect("failed to initialize Tokio runtime");
-            rt.block_on(async_main())
+            if let Commands::PrivateSearch(args) = cli.command {
+                return finish(rt.block_on(private_search::run(args)), true);
+            }
+            finish(rt.block_on(Box::pin(run(cli))), json_mode)
         })
         .expect("failed to spawn lss main thread")
         .join()
@@ -799,10 +1068,8 @@ fn main() {
     }
 }
 
-async fn async_main() -> i32 {
-    let cli = Cli::parse();
-    let json_mode = cli.json;
-    if let Err(err) = Box::pin(run(cli)).await {
+fn finish(result: Result<()>, json_mode: bool) -> i32 {
+    if let Err(err) = result {
         if json_mode {
             println!(
                 "{}",
@@ -820,17 +1087,61 @@ async fn async_main() -> i32 {
     0
 }
 
+fn command_config(cli: &Cli) -> Result<Config> {
+    Config::load(cli.config.as_deref()).map_err(|error| {
+        if matches!(cli.command, Commands::Save { .. }) {
+            return LssError::Config("Check the save configuration.".into());
+        }
+        if matches!(
+            cli.command,
+            Commands::Proxy {
+                action: ProxyAction::Routes
+            }
+        ) {
+            LssError::Config("route configuration unavailable".into())
+        } else {
+            error
+        }
+    })
+}
+
+#[test]
+fn route_config_errors_omit_paths_and_input() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("private-marker-{}.toml", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(b"private-marker = [").unwrap();
+    drop(file);
+    let mut cli = Cli::try_parse_from(["lss", "proxy", "routes", "--json"]).unwrap();
+    cli.config = Some(path.clone());
+    let result = command_config(&cli);
+    std::fs::remove_file(path).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("private-marker"));
+    assert!(error.contains("route configuration unavailable"));
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let mut cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = command_config(&cli)?;
     if cli.private_mode || cli.use_tor {
         cfg.network.private_mode = true;
     }
     let global_private = cli.private_mode || cfg.network.private_mode;
     let global_tor = cli.use_tor;
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
-    let _ = proxies.load_cache().await;
+    if !matches!(
+        cli.command,
+        Commands::Proxy {
+            action: ProxyAction::Routes
+        }
+    ) {
+        let _ = proxies.load_cache().await;
+    }
 
     match cli.command {
+        Commands::Files { .. } | Commands::Local { .. } | Commands::PrivateSearch(_) => {
+            unreachable!()
+        }
         Commands::Search {
             query,
             sources,
@@ -921,7 +1232,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&brief).unwrap());
             } else {
                 println!(
-                    "Grounded brief ready in {}ms ({} citations from {} pages)\n\n{}",
+                    "Evidence brief ready in {}ms ({} excerpts, {} successful page reads)\n\n{}",
                     brief.elapsed_ms,
                     brief.citations.len(),
                     brief.pages_fetched,
@@ -1180,15 +1491,47 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::X { action } => {
+            let required = matches!(
+                action,
+                XAction::Search {
+                    require_proxy: true,
+                    ..
+                }
+            );
+            let piped = matches!(
+                action,
+                XAction::Search {
+                    token_stdin: true,
+                    ..
+                }
+            );
+            // An explicitly protected request never borrows a public proxy
+            // discovered by the shared pool.
+            let configured = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
             let transport = resolve_transport(
                 global_private,
                 global_tor,
-                false,
+                required,
                 None,
                 &cfg,
-                Some(&proxies),
+                Some(if required || piped {
+                    &configured
+                } else {
+                    &proxies
+                }),
             )
             .await?;
+            require_x_route(required, transport.proxy_url.as_deref())?;
+            select_x_access(&mut cfg, piped, || {
+                #[cfg(unix)]
+                {
+                    pipe_token(&std::io::stdin())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(pipe_error())
+                }
+            })?;
             let client = build_client_with_privacy(
                 &cfg.network,
                 transport.proxy_url.as_deref(),
@@ -1200,6 +1543,7 @@ async fn run(cli: Cli) -> Result<()> {
                     limit,
                     latest,
                     max_pages,
+                    ..
                 } => {
                     let opts = x::XSearchOptions {
                         limit,
@@ -1442,6 +1786,23 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::Live {
+                query,
+                twitch_stdin,
+                limit,
+            } => {
+                let report =
+                    onair::search(&query, limit, twitch_stdin, global_private || global_tor)
+                        .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        json!({"safety_notice":UNTRUSTED_DATA_NOTICE, "report":report})
+                    );
+                } else {
+                    println!("{report}");
+                }
+            }
             MediaAction::Find {
                 like,
                 start_frame,
@@ -1451,7 +1812,13 @@ async fn run(cli: Cli) -> Result<()> {
                 paths,
                 limit,
             } => {
-                let (items, warnings) = if d1 {
+                let mut coverage = None;
+                let (items, warnings) = if let (true, Some(start)) = (d1, start_frame) {
+                    let (items, warnings, window) =
+                        media::local::video_window(&query, &paths, limit, &cfg, start).await?;
+                    coverage = Some(window);
+                    (items, warnings)
+                } else if d1 {
                     media::local::rank(&query, &paths, limit, &cfg).await?
                 } else if like {
                     let start = start_frame
@@ -1466,9 +1833,18 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await?
                 } else {
+                    if start_frame.is_some() {
+                        return Err(LssError::InvalidArgument {
+                            field: "--start-frame".into(),
+                            message: "requires --like or --d1".into(),
+                        });
+                    }
                     (media::local::find(&query, &paths, limit)?, vec![])
                 };
-                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                let mut body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                if let Some(window) = coverage {
+                    body["video_window"] = json!(window);
+                }
                 if cli.json {
                     println!("{body}");
                 } else {
@@ -1826,6 +2202,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Proxy { action } => match action {
+            ProxyAction::Routes => {
+                println!("{}", ProxyPool::routes(cfg.proxy, cfg.network).await);
+            }
             ProxyAction::List => {
                 let list = proxies.list().await;
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
@@ -1840,6 +2219,51 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
 
+        Commands::Save {
+            mut url,
+            out_dir,
+            name,
+            original,
+            direct,
+        } => {
+            use std::io::{IsTerminal, Read};
+            if url == "-" {
+                let stdin = std::io::stdin();
+                let invalid =
+                    || LssError::Config("Pipe one public URL of at most 4096 bytes.".into());
+                if stdin.is_terminal() {
+                    return Err(invalid());
+                }
+                url.clear();
+                stdin
+                    .lock()
+                    .take(4099)
+                    .read_to_string(&mut url)
+                    .map_err(|_| invalid())?;
+                if url.ends_with('\n') {
+                    url.pop();
+                    if url.ends_with('\r') {
+                        url.pop();
+                    }
+                }
+            }
+            let receipt =
+                download::save::save(&url, &out_dir, name.as_deref(), original, direct, &cfg)
+                    .await?;
+            if cli.json {
+                println!("{receipt}");
+            } else {
+                println!(
+                    "Saved {} ({} bytes, {} warnings)\nSHA-256 {}",
+                    out_dir
+                        .join(receipt["filename"].as_str().unwrap())
+                        .display(),
+                    receipt["bytes"],
+                    receipt["warnings"],
+                    receipt["sha256"].as_str().unwrap()
+                );
+            }
+        }
         Commands::Download {
             url_or_magnet,
             out_dir,
@@ -1911,6 +2335,17 @@ async fn run(cli: Cli) -> Result<()> {
                     if res.scan.clean { "CLEAN" } else { "WARNINGS" },
                     res.elapsed_ms
                 );
+                if let Some(manual) = res.metadata.get("manual") {
+                    body.push_str("Check the edition and trim. Contents links are unverified.\n");
+                    if let Some(leads) = manual["leads"].as_array() {
+                        for lead in leads {
+                            body.push_str(&format!("- {} {}\n", lead["label"], lead["url"]));
+                        }
+                    }
+                    if manual["at_limit"] == true {
+                        body.push_str("Partial results. Try a narrower topic or section.\n");
+                    }
+                }
                 if res.query_ranked {
                     for c in &res.chunks {
                         body.push_str(&format!(
@@ -2426,7 +2861,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                println!("Local Studio Search v{}", report.version);
+                println!("Magnus v{}", report.version);
                 for c in &report.checks {
                     let badge = if c.ok { "OK  " } else { "INFO" };
                     println!("[{badge}] {:20} {}", c.name, c.detail);

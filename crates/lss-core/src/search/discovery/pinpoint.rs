@@ -21,7 +21,7 @@ fn hub_id(id: &str) -> bool {
         })
 }
 
-fn github_id(id: &str) -> bool {
+pub(super) fn github_id(id: &str) -> bool {
     let Some((owner, name)) = id.split_once('/') else {
         return false;
     };
@@ -178,8 +178,17 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
 }
 
 impl Lookup {
-    pub(in crate::search) async fn search(
+    #[cfg(test)]
+    async fn search(
         &self,
+        fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_with_index(None, fetch).await
+    }
+
+    pub(in crate::search) async fn search_with_index(
+        &self,
+        reuse: Option<usize>,
         fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
     ) -> Result<Vec<SearchHit>> {
         if self.source == GITHUB {
@@ -213,7 +222,7 @@ impl Lookup {
         }
         // The symbol parser compares full or project-relative names on dotted
         // lookups. Two matching definitions are enough to establish ambiguity.
-        let mut rows = super::search(self.source, &self.query, 30, fetch).await?;
+        let mut rows = super::search_with_index(reuse, self.source, &self.query, 30, fetch).await?;
         rows.retain(|h| match self.source {
             symbols::SOURCE => true,
             "builtin:sites:ja" | "builtin:sites:en" => h.meta["partial"] == false,

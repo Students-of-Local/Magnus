@@ -1,7 +1,13 @@
 //! Explicit, source-ordered searches. Never expand a topic into other providers.
+pub(super) mod audio;
 pub(super) mod books;
+pub(super) mod catalogs;
 mod hub;
+pub(super) mod inventory;
+pub(super) mod opportunities;
+pub(super) mod phase;
 pub(super) mod pinpoint;
+pub mod private_catalog;
 mod records;
 pub(super) mod scans;
 mod sites;
@@ -23,10 +29,14 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || catalogs::selected(&source)
+            || opportunities::selected(&source)
+            || source.starts_with(phase::SOURCE)
             || source.starts_with(scans::SOURCE)
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
+            || audio::selected(&source)
             || source.starts_with(books::SOURCE)
             || source.starts_with(symbols::SOURCE)
     })
@@ -37,6 +47,22 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if opportunities::selected(&source) && opportunities::request(&source, query).is_none() {
+        return Err(LssError::InvalidArgument { field: "query".into(),
+            message: "Use a public topic up to 160 bytes. For an Ashby board use its slug | job keywords.".into() });
+    }
+    if catalogs::selected(&source) && !catalogs::valid(&source, query) {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use MMPDS, NASA and topic, RFC and number, or an agent catalog with a name."
+                .into(),
+        });
+    }
+    if source.starts_with(phase::SOURCE)
+        && (source != phase::SOURCE || phase::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument { field:"query".into(), message:"Use a public name alone or CAS number, triple/boil/fusion/critical and optional comment words, e.g. 7782-39-0 triple equilibrium.".into() });
+    }
     if source.starts_with(scans::SOURCE)
         && (source != scans::SOURCE || scans::request(query).is_none())
     {
@@ -54,6 +80,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         });
     }
     if raw.len() != 1
+        || (audio::selected(&source) && audio::request(&source, query).is_none())
         || source
             .strip_prefix(hub::PREFIX)
             .is_some_and(|kind| !hub::valid(kind, query))
@@ -110,7 +137,18 @@ fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String 
     url.into()
 }
 
-pub(super) async fn search(
+#[cfg(test)]
+async fn search(
+    source: &str,
+    query: &str,
+    limit: usize,
+    fetch: impl AsyncFnOnce(String) -> Result<FetchedBody>,
+) -> Result<Vec<SearchHit>> {
+    search_with_index(None, source, query, limit, fetch).await
+}
+
+pub(super) async fn search_with_index(
+    reuse: Option<usize>,
     source: &str,
     query: &str,
     limit: usize,
@@ -122,15 +160,33 @@ pub(super) async fn search(
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
-    let url = if source == scans::SOURCE {
+    if source == symbols::SOURCE {
+        return inventory::lookup(query, limit, reuse, fetch).await;
+    }
+    if source == phase::SOURCE {
+        let url = phase::request(query).ok_or_else(invalid)?;
+        let body = {
+            let _slot = phase::reserve().await;
+            fetch(url.clone()).await.map_err(|_| invalid())?
+        };
+        if !phase::accepts(&body, &url) {
+            return Err(invalid());
+        }
+        return phase::parse(query, &body.bytes, limit).ok_or_else(invalid);
+    }
+    let url = if opportunities::selected(source) {
+        opportunities::request(source, query).ok_or_else(invalid)?
+    } else if audio::selected(source) {
+        audio::request(source, query).ok_or_else(invalid)?
+    } else if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
-    } else if source == symbols::SOURCE {
-        format!(
-            "{}objects.inv",
-            symbols::project(query).ok_or_else(invalid)?.1
-        )
     } else {
         request(source, query, limit, now.date_naive())
+    };
+    let _slot = if source == audio::MUSIC {
+        Some(audio::reserve().await)
+    } else {
+        None
     };
     let _reservation = if source == books::SOURCE {
         Some(books::reserve().await)
@@ -141,8 +197,10 @@ pub(super) async fn search(
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
     }
-    if source == symbols::SOURCE {
-        return symbols::parse(query, &body.bytes, limit).ok_or_else(invalid);
+    if opportunities::selected(source) {
+        // Apply site filters before the final result limit.
+        return opportunities::parse(source, query, now.date_naive(), &body.bytes)
+            .ok_or_else(invalid);
     }
     let mut hits = if source == scans::SOURCE {
         let malformed = || LssError::Parse {
@@ -174,6 +232,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::parse(source, kind, query, &data);
+    }
+    if audio::selected(source) {
+        return audio::parse(source, query, now, &data);
     }
     if source == records::SOURCE {
         return records::parse(query, &data);
@@ -338,6 +399,16 @@ fn place(row: &Value) -> Option<SearchHit> {
 }
 
 fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
+    news_feed(xml, query, now, false)
+}
+
+fn news_feed(
+    xml: &str,
+    query: &str,
+    now: DateTime<Utc>,
+    require_current: bool,
+) -> Option<Vec<SearchHit>> {
+    let mut current = false;
     let options = roxmltree::ParsingOptions {
         nodes_limit: 10000,
         ..Default::default()
@@ -366,17 +437,19 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
             .with_timezone(&Utc);
         let title = read("title")?;
         let desc = read("description").unwrap_or("");
-        if !(now - Duration::days(7)..=now).contains(&date)
-            || ![title, desc].iter().any(|s| {
-                super::contains_term(
-                    &s.split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase(),
-                    &phrase,
-                )
-            })
-        {
+        if !(now - Duration::days(7)..=now).contains(&date) {
+            continue;
+        }
+        let matches = [title, desc].iter().any(|s| {
+            super::contains_term(
+                &s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+                &phrase,
+            )
+        });
+        if !matches && !require_current {
             continue;
         }
         let guid = read("guid")?;
@@ -390,11 +463,15 @@ fn news(xml: &str, query: &str, now: DateTime<Utc>) -> Option<Vec<SearchHit>> {
             return None;
         }
         let mut h = hit(NEWS, "news", title, guid.into(), desc)?;
+        current = true;
+        if !matches {
+            continue;
+        }
         h.published_at = Some(date.to_rfc3339());
         h.meta.insert("publisher".into(), json!("UN News"));
         hits.push(h);
     }
-    Some(hits)
+    (current || !require_current).then_some(hits)
 }
 
 #[cfg(test)]

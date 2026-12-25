@@ -1,6 +1,6 @@
 use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use url::Url;
 
@@ -25,23 +25,40 @@ pub struct ExtractedPage {
 /// Strips scripts, styles, hidden DOM prompt-injection traps (display:none, opacity:0, visibility:hidden,
 /// font-size:0, sr-only/hidden attributes), comments, and invisible Unicode smuggling chars.
 pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> ExtractedPage {
-    let base = Url::parse(base_url).ok();
-    let doc = Html::parse_document(html);
+    extract_document(
+        html,
+        &mut Html::parse_document(html),
+        base_url,
+        max_markdown_chars,
+        false,
+    )
+}
 
-    let title = extract_title(&doc);
+pub(crate) fn extract_document(
+    html: &str,
+    doc: &mut Html,
+    base_url: &str,
+    max_markdown_chars: usize,
+    manual_base: bool,
+) -> ExtractedPage {
+    let hidden_trap = html_contains_hidden_injection_trap(doc);
+    let removed_challenge = remove_placements(doc);
+    let urls = PageUrls::new(doc, base_url, manual_base);
+
+    let title = extract_title(doc);
     let description =
-        extract_meta(&doc, "description").or_else(|| extract_meta_property(&doc, "og:description"));
-    let json_ld = extract_json_ld(&doc);
-    let links = extract_links(&doc, base.as_ref());
-    let media = extract_media(&doc, base.as_ref());
-    let product = extract_product_metadata(&doc, &json_ld, base_url);
+        extract_meta(doc, "description").or_else(|| extract_meta_property(doc, "og:description"));
+    let json_ld = extract_json_ld(doc);
+    let links = extract_links(doc, &urls);
+    let media = extract_media(doc, &urls);
+    let product = extract_product_metadata(doc, &json_ld, base_url);
 
     // Choose main content container if available, otherwise fall back to <body>.
-    let root = find_main_container(&doc);
+    let root = find_main_container(doc);
     let mut raw_md = String::with_capacity(html.len().min(32_768) / 2);
     let mut examples = Vec::new();
     if let Some(el) = root {
-        render_element(el, base.as_ref(), &mut raw_md, &mut examples, 0);
+        render_element(el, &urls, &mut raw_md, &mut examples, 0);
     }
 
     let (cleaned_ws, markdown) = format_blocks(&raw_md, &examples, max_markdown_chars);
@@ -55,15 +72,15 @@ pub fn extract_html(html: &str, base_url: &str, max_markdown_chars: usize) -> Ex
             injection_warnings.push(label);
         }
     }
-    if html_contains_hidden_injection_trap(&doc) {
+    if hidden_trap {
         injection_warnings.push(
             "hidden_dom_stripped: removed hidden HTML elements (display:none/opacity:0/hidden) before extraction"
                 .to_string(),
         );
     }
 
-    let challenge_detected = detect_challenge(&title, &cleaned_ws, html);
-    let js_heavy_detected = detect_js_shell(&cleaned_ws, &doc);
+    let challenge_detected = detect_challenge(&title, &cleaned_ws, html).or(removed_challenge);
+    let js_heavy_detected = detect_js_shell(&cleaned_ws, doc);
 
     ExtractedPage {
         title: sanitize_external_text(&title, 300),
@@ -141,96 +158,299 @@ fn extract_json_ld(doc: &Html) -> Vec<serde_json::Value> {
     out
 }
 
-fn extract_links(doc: &Html, base: Option<&Url>) -> Vec<String> {
-    let sel = Selector::parse("a[href]").unwrap();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for el in doc.select(&sel) {
-        if is_hidden_element(el) {
-            continue;
-        }
-        if let Some(href) = el.value().attr("href") {
-            let trimmed = href.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("javascript:")
-                || trimmed.starts_with("mailto:")
-            {
-                continue;
-            }
-            if let Some(resolved) = resolve_url(base, trimmed)
-                && seen.insert(resolved.clone())
-            {
-                out.push(resolved);
-                if out.len() >= 250 {
-                    break;
-                }
-            }
-        }
+fn ad_placement(el: ElementRef<'_>) -> bool {
+    let v = el.value();
+    if matches!(v.name(), "html" | "body" | "head" | "main") {
+        return false;
     }
-    out
+    if v.attr("data-ad-slot").is_some()
+        || v.attr("data-ad-client").is_some()
+        || (matches!(v.name(), "div" | "aside" | "ins" | "iframe")
+            && v.attr("aria-label")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("advertisement")))
+        || v.id().is_some_and(|s| s.starts_with("div-gpt-ad-"))
+    {
+        return true;
+    }
+    v.id()
+        .into_iter()
+        .chain(
+            v.attr("class")
+                .into_iter()
+                .flat_map(str::split_ascii_whitespace),
+        )
+        .any(|s| {
+            [
+                "ad-slot",
+                "ad-unit",
+                "ad-banner",
+                "ad-wrapper",
+                "ad-container",
+                "adsbygoogle",
+                "promo-banner",
+            ]
+            .iter()
+            .any(|m| s.eq_ignore_ascii_case(m))
+                || (v.name() == "div" && s.eq_ignore_ascii_case("advertisement"))
+                || (matches!(v.name(), "ins" | "aside")
+                    && matches!(s, "ad" | "ads" | "advertisement"))
+        })
 }
 
-fn extract_media(doc: &Html, base: Option<&Url>) -> Vec<MediaEmbed> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+fn remove_placements(doc: &mut Html) -> Option<String> {
+    let mut challenge = None;
+    // Html::select scans the arena for parented nodes. Detach descendants too
+    // so an inner article, link or media element cannot re-enter extraction.
+    let mut stack = vec![doc.tree.root()];
+    let mut remove = Vec::new();
+    while let Some(node) = stack.pop() {
+        if let Some(slot) = ElementRef::wrap(node).filter(|e| ad_placement(*e)) {
+            if challenge.is_none()
+                && exposed(slot)
+                && !std::iter::once(slot)
+                    .chain(slot.ancestors().filter_map(ElementRef::wrap))
+                    .any(|e| should_skip_tag(e.value().name()) || is_boilerplate_element(e))
+            {
+                challenge = detect_challenge("", &collect_inline_text(slot), "");
+            }
+            remove.extend(node.descendants().map(|n| n.id()));
+        } else {
+            stack.extend(node.children());
+        }
+    }
+    for id in remove {
+        doc.tree.get_mut(id).unwrap().detach();
+    }
+    challenge
+}
 
-    // OpenGraph video/image/audio
-    for (prop, kind) in [
-        ("og:video", "video"),
-        ("og:video:url", "video"),
-        ("og:audio", "audio"),
-        ("og:image", "image"),
-    ] {
-        if let Some(u) = extract_meta_property(doc, prop)
-            && let Some(resolved) = resolve_url(base, &u)
-            && seen.insert(resolved.clone())
+fn exposed(el: ElementRef<'_>) -> bool {
+    !std::iter::once(el)
+        .chain(el.ancestors().filter_map(ElementRef::wrap))
+        .enumerate()
+        .any(|(depth, e)| {
+            depth >= 96
+                || is_hidden_element(e)
+                || matches!(e.value().name(), "template" | "noscript" | "script")
+                || e.attr("aria-hidden")
+                    .is_some_and(|a| a.eq_ignore_ascii_case("true"))
+        })
+}
+
+fn manifest_mime(value: &str) -> Option<&'static str> {
+    let mime = value.split(';').next()?.trim();
+    if mime.eq_ignore_ascii_case("application/dash+xml") {
+        Some("dash")
+    } else if [
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+    ]
+    .iter()
+    .any(|t| mime.eq_ignore_ascii_case(t))
+    {
+        Some("hls")
+    } else {
+        None
+    }
+}
+
+struct PageUrls {
+    base: Option<Url>,
+    // MIME declarations can follow an untyped link or the last returned embed.
+    declared: HashMap<String, &'static str>,
+}
+
+impl PageUrls {
+    fn new(doc: &Html, base: &str, manual_base: bool) -> Self {
+        let mut urls = Self {
+            base: Url::parse(base).ok(),
+            declared: HashMap::new(),
+        };
+        // Manual navigation has already resolved and constrained its base.
+        if !manual_base
+            && let Some(el) = doc
+                .select(&Selector::parse("base[href]").unwrap())
+                .find(|e| exposed(*e))
+            && let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
         {
-            out.push(MediaEmbed {
-                kind: kind.to_string(),
-                url: resolved,
-                alt: None,
+            // A rejected base must not manufacture targets on the page's origin.
+            urls.base = urls.resolve(href).filter(|base| {
+                base.as_str().len() <= 2048
+                    && crate::security::validate_url_syntax(base.as_str(), false).is_ok()
             });
+        }
+        for kind in ["og:audio", "og:video"] {
+            let mut group = Vec::new();
+            let mut mime = None;
+            let sel = Selector::parse(&format!("meta[property^='{kind}' i][content]")).unwrap();
+            for el in doc.select(&sel).filter(|e| exposed(*e)) {
+                let value = el.attr("content").unwrap();
+                match &el.attr("property").unwrap().to_ascii_lowercase()[kind.len()..] {
+                    "" | ":url" => {
+                        group.clear();
+                        group.push(value);
+                        mime = None;
+                    }
+                    ":secure_url" => {
+                        if let Some(t) = mime {
+                            urls.declare(value, t);
+                        } else {
+                            group.push(value);
+                        }
+                    }
+                    ":type" => {
+                        mime = manifest_mime(value);
+                        if let Some(protocol) = mime {
+                            for src in group.drain(..) {
+                                urls.declare(src, protocol);
+                            }
+                        } else {
+                            group.clear();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let typed = Selector::parse("audio[type], video[type], audio source[type], video source[type], a[type], link[rel~=alternate i][type]").unwrap();
+        for el in doc.select(&typed).filter(|e| exposed(*e)) {
+            if let Some(protocol) = el.attr("type").and_then(manifest_mime) {
+                for src in sources(el) {
+                    urls.declare(src, protocol);
+                }
+            }
+        }
+        urls
+    }
+
+    fn declare(&mut self, src: &str, protocol: &'static str) {
+        if let Some(mut url) = self.resolve(src) {
+            url.set_fragment(None);
+            self.declared.insert(url.into(), protocol);
         }
     }
 
-    // <video>, <audio>, <source>
-    for (selector_str, kind) in [
-        ("video[src], video source[src]", "video"),
-        ("audio[src], audio source[src]", "audio"),
-        ("img[src]", "image"),
+    fn resolve(&self, raw: &str) -> Option<Url> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let url = Url::options()
+            .base_url(self.base.as_ref())
+            .parse(raw)
+            .ok()?;
+        (matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(url)
+    }
+
+    fn protocol(&self, url: &Url) -> Option<&'static str> {
+        match url.path().rsplit_once('.').map(|(_, ext)| ext) {
+            Some(ext) if ext.eq_ignore_ascii_case("m3u8") => Some("hls"),
+            Some(ext) if ext.eq_ignore_ascii_case("mpd") => Some("dash"),
+            _ => self
+                .declared
+                .get(&url[..url::Position::AfterQuery])
+                .copied(),
+        }
+    }
+
+    fn link(&self, el: ElementRef<'_>) -> Option<String> {
+        if !exposed(el) || el.attr("type").and_then(manifest_mime).is_some() {
+            return None;
+        }
+        let url = self.resolve(el.attr("href")?)?;
+        self.protocol(&url).is_none().then(|| url.into())
+    }
+}
+
+fn sources(el: ElementRef<'_>) -> impl Iterator<Item = &str> {
+    match el.value().name() {
+        "a" | "link" => [el.attr("href"), None],
+        "meta" => [el.attr("content"), None],
+        _ => [el.attr("src"), el.attr("data-src")],
+    }
+    .into_iter()
+    .flatten()
+    .filter(|raw| !raw.trim_start().starts_with('#'))
+}
+
+fn extract_links(doc: &Html, urls: &PageUrls) -> Vec<String> {
+    let sel = Selector::parse("a[href]").unwrap();
+    let mut seen = HashSet::new();
+    doc.select(&sel)
+        .filter(|el| !el.attr("href").unwrap().trim_start().starts_with('#'))
+        .filter_map(|el| urls.link(el))
+        .filter(|url| seen.insert(url.clone()))
+        .take(250)
+        .collect()
+}
+
+fn extract_media(doc: &Html, urls: &PageUrls) -> Vec<MediaEmbed> {
+    let mut seen = HashSet::new();
+    let mut streams = Vec::new();
+    let mut other = Vec::new();
+    for (selector, kind) in [
+        (
+            "meta[property='og:video' i], meta[property='og:video:url' i], meta[property='og:video:secure_url' i], video, video source",
+            "video",
+        ),
+        (
+            "meta[property='og:audio' i], meta[property='og:audio:url' i], meta[property='og:audio:secure_url' i], audio, audio source",
+            "audio",
+        ),
+        ("a[href], link[rel~=alternate i][href]", "stream"),
+        (
+            "meta[property='og:image' i], img[src], img[data-src]",
+            "image",
+        ),
     ] {
-        let sel = Selector::parse(selector_str).unwrap();
+        let sel = Selector::parse(selector).unwrap();
         for el in doc.select(&sel) {
-            if out.len() >= 100 {
+            if streams.len() == 100 || (kind == "image" && streams.len() + other.len() >= 100) {
                 break;
             }
-            if let Some(src) = el
-                .value()
-                .attr("src")
-                .or_else(|| el.value().attr("data-src"))
-            {
-                if src.starts_with("data:") {
+            for url in sources(el).filter_map(|s| urls.resolve(s)) {
+                let protocol = urls.protocol(&url);
+                let target = if protocol.is_some() {
+                    if kind == "image"
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                        || crate::security::validate_url_syntax(url.as_str(), false).is_err()
+                    {
+                        continue;
+                    }
+                    &mut streams
+                } else if kind == "stream" {
                     continue;
-                }
-                if let Some(resolved) = resolve_url(base, src)
-                    && seen.insert(resolved.clone())
-                {
-                    out.push(MediaEmbed {
-                        kind: kind.to_string(),
-                        url: resolved,
-                        alt: el
-                            .value()
-                            .attr("alt")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from),
+                } else {
+                    &mut other
+                };
+                if target.len() < 100 && exposed(el) && seen.insert(url.clone()) {
+                    target.push(MediaEmbed {
+                        kind: kind.into(),
+                        url: url.into(),
+                        protocol: protocol.map(String::from),
+                        alt: if protocol.is_some() && el.value().name() == "a" {
+                            let label =
+                                sanitize_external_text(&inline_text(el, Some(&mut false)), 160);
+                            (!label.is_empty()).then_some(label)
+                        } else {
+                            el.attr("alt")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        },
                     });
                 }
             }
         }
     }
-    out
+    streams.extend(other.into_iter().take(100 - streams.len()));
+    streams
 }
 
 /// Extract structured e-commerce/Amazon product metadata from DOM + JSON-LD.
@@ -505,9 +725,6 @@ fn is_boilerplate_element(el: ElementRef<'_>) -> bool {
         "social-share",
         "breadcrumb",
         "related-posts",
-        "ad-container",
-        "advertisement",
-        "promo-banner",
     ];
     NOISE_MARKERS.iter().any(|m| lower.contains(m))
 }
@@ -585,7 +802,7 @@ fn html_contains_hidden_injection_trap(doc: &Html) -> bool {
 
 fn render_element(
     el: ElementRef<'_>,
-    base: Option<&Url>,
+    urls: &PageUrls,
     out: &mut String,
     examples: &mut Vec<std::ops::Range<usize>>,
     depth: usize,
@@ -674,7 +891,7 @@ fn render_element(
         "a" => {
             let text = collect_inline_text(el);
             if !text.is_empty() {
-                if let Some(href) = el.value().attr("href").and_then(|h| resolve_url(base, h)) {
+                if let Some(href) = urls.link(el) {
                     out.push('[');
                     out.push_str(&text);
                     out.push_str("](");
@@ -713,7 +930,7 @@ fn render_element(
             }
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    render_element(child_el, base, out, examples, depth + 1);
+                    render_element(child_el, urls, out, examples, depth + 1);
                 }
             }
             _ => {}
@@ -726,39 +943,69 @@ fn render_element(
 }
 
 fn collect_inline_text(el: ElementRef<'_>) -> String {
+    inline_text(el, None)
+}
+
+pub(crate) fn inline_text(el: ElementRef<'_>, mut limit: Option<&mut bool>) -> String {
+    let contents = limit.is_some();
+    let omit = |e: ElementRef<'_>| {
+        let tag = e.value().name();
+        (should_skip_tag(tag) && !(contents && matches!(tag, "nav" | "aside")))
+            || is_hidden_element(e)
+            || (contents
+                && e.value()
+                    .attr("aria-hidden")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true")))
+    };
     let mut acc = String::new();
-    for node in el.descendants() {
-        if let Node::Element(_) = node.value()
-            && let Some(e) = ElementRef::wrap(node)
-            && (should_skip_tag(e.value().name()) || is_hidden_element(e))
+    let mut block = None;
+    for (i, node) in el.descendants().enumerate() {
+        if let Some(capped) = limit.as_deref_mut()
+            && (i >= 512 || acc.len() > 4096 || node.ancestors().nth(96).is_some())
         {
+            *capped = true;
+            break;
+        }
+        let text = match node.value() {
+            Node::Text(t) => t.as_ref(),
+            Node::Element(e) if contents && e.name() == "br" => " ",
+            _ => continue,
+        };
+        if node.ancestors().filter_map(ElementRef::wrap).any(omit) {
             continue;
         }
-        if let Node::Text(t) = node.value() {
-            // Skip text whose ancestor is hidden/skipped.
-            let mut skip = false;
-            let mut cur = node.parent();
-            while let Some(p) = cur {
-                if let Some(pe) = ElementRef::wrap(p)
-                    && (should_skip_tag(pe.value().name()) || is_hidden_element(pe))
-                {
-                    skip = true;
-                    break;
-                }
-                cur = p.parent();
+        if let Some(capped) = limit.as_deref_mut() {
+            let parent = node.ancestors().filter_map(ElementRef::wrap).find(|e| {
+                matches!(
+                    e.value().name(),
+                    "div" | "p" | "li" | "section" | "td" | "h1" | "h2" | "h3"
+                )
+            });
+            if block != parent {
+                acc.push(' ');
+                block = parent;
             }
-            if !skip {
-                let piece = normalize_inline_ws(t);
-                if !piece.is_empty() {
-                    if !acc.is_empty() {
-                        acc.push(' ');
-                    }
-                    acc.push_str(&piece);
+            if text.len() > 4096 {
+                *capped = true;
+                acc.extend(text.chars().take(1024));
+                break;
+            }
+            acc.push_str(text);
+        } else {
+            let piece = normalize_inline_ws(text);
+            if !piece.is_empty() {
+                if !acc.is_empty() {
+                    acc.push(' ');
                 }
+                acc.push_str(&piece);
             }
         }
     }
-    acc
+    if contents {
+        normalize_inline_ws(&acc)
+    } else {
+        acc
+    }
 }
 
 fn normalize_inline_ws(s: &str) -> String {
@@ -904,15 +1151,6 @@ fn collapse_blank_lines(input: &str) -> String {
         }
     }
     out
-}
-
-fn resolve_url(base: Option<&Url>, href: &str) -> Option<String> {
-    if let Ok(abs) = Url::parse(href) {
-        return matches!(abs.scheme(), "http" | "https").then(|| abs.to_string());
-    }
-    base.and_then(|b| b.join(href).ok())
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .map(|u| u.to_string())
 }
 
 fn detect_challenge(title: &str, markdown: &str, raw_html: &str) -> Option<String> {
@@ -1249,5 +1487,242 @@ mod tests {
         assert_eq!(prod.review_count.as_deref(), Some("2,314 ratings"));
         assert_eq!(prod.availability.as_deref(), Some("In Stock"));
         assert_eq!(prod.bullets.len(), 2);
+    }
+    #[test]
+    fn reader_prunes_ad_subtrees_before_scoring_and_keeps_editorial_content() {
+        let html = format!(
+            r#"
+        <div id="div-gpt-ad-42"><article>{}<a href="/click">Buy</a>
+          <img src="/ad.jpg"><video src="/ad.m3u8"></video></article></div>
+        <main><div class="download-container">Download records</div>
+        <figure><img src="cover.jpg" alt="Cover"><figcaption class="advertisement-history">History of ads</figcaption></figure>
+        <ul><li>Facts <span data-ad-slot="1">Buy</span></li></ul>
+        <table><tr><td>Source <span class="AD-SLOT">Buy</span></td></tr></table>
+        <pre>let ad = 1;<span class="adsbygoogle">Buy</span></pre>
+        <div aria-label="Advertisement"><a href="bad">Buy</a></div>
+        <div class="ad-container"><div class="ad"><img src="buy.jpg"></div></div>
+        <a href="reference">Advertisement policy</a><a href='#notes'>Notes</a></main>"#,
+            "Buy ".repeat(300)
+        );
+        let page = extract_html(&html, "https://example.org/", 10000);
+        assert!(!page.markdown.contains("Buy"));
+        for text in [
+            "Download records",
+            "History of ads",
+            "Facts",
+            "Source",
+            "let ad = 1;",
+            "Advertisement policy",
+        ] {
+            assert!(
+                page.markdown.contains(text),
+                "{text} missing from {}",
+                page.markdown
+            );
+        }
+        assert!(
+            page.markdown
+                .contains("[Notes](https://example.org/#notes)")
+        );
+        assert_eq!(page.links, ["https://example.org/reference"]);
+        assert_eq!(page.media.len(), 1);
+        assert_eq!(page.media[0].alt.as_deref(), Some("Cover"));
+    }
+
+    #[test]
+    fn reader_discovers_published_streams_and_preserves_labels() {
+        let html = r#"<meta property="og:video" content="/film.mpd">
+        <audio><source data-src="/news.M3U8"></audio><a href="/news.M3U8">Radio</a>
+        <video src="/film.mpd"></video><link rel="alternate" type="application/dash+xml" href="cast">
+        <a href="show.m3u8">Station</a><a href="/report?x=1">Report</a>
+        <script>let stream = 'no.m3u8'</script><video src="file.mp4"></video>"#;
+        let page = extract_html(html, "https://example.org/a/", 5000);
+        let media = serde_json::to_value(page.media).unwrap();
+        assert_eq!(media.as_array().unwrap().len(), 5);
+        for (path, kind, protocol) in [
+            ("/film.mpd", "video", "dash"),
+            ("/news.M3U8", "audio", "hls"),
+            ("/a/cast", "stream", "dash"),
+            ("/a/show.m3u8", "stream", "hls"),
+        ] {
+            assert!(
+                media
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["url"] == format!("https://example.org{path}")
+                        && v["kind"] == kind
+                        && v["protocol"] == protocol),
+                "{media}"
+            );
+        }
+        assert!(
+            media.as_array().unwrap().iter().any(
+                |v| v["url"] == "https://example.org/a/file.mp4" && v.get("protocol").is_none()
+            )
+        );
+        assert_eq!(page.links, ["https://example.org/report?x=1"]);
+        assert!(page.markdown.contains("Station"));
+        assert!(
+            media
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["alt"] == "Station")
+        );
+    }
+
+    #[test]
+    fn reader_excludes_sensitive_or_inert_manifests() {
+        let html = r#"<a href="stream.m3u8?sig=private">Listen</a>
+        <video src="https://user:secret@example.org/x.mpd"></video>
+        <audio src="http://127.0.0.1/radio.m3u8"></audio>
+        <a href="https://localhost/x.mpd">Local</a>
+        <div hidden><video src="hidden.mpd"></video><a href="/hidden">Hidden</a></div>
+        <template><a href="no.m3u8">X</a></template>
+        <video src="/stream?key=secret" type="application/x-mpegurl"></video>
+        <a href="/stream?key=secret">Other</a><a href="/x.mpd#part">Part</a>"#;
+        let page = extract_html(html, "https://example.org", 4000);
+        assert!(page.media.is_empty() && page.links.is_empty(), "{page:?}");
+        assert!(page.markdown.contains("Listen") && !page.markdown.contains("https:"));
+    }
+
+    #[test]
+    fn reader_manifest_aliases_stay_out_of_links_even_past_the_media_cap() {
+        let a = "<a href='/live'>Watch</a>";
+        let b =
+            "<video><source src='/live' type='Application/Vnd.Apple.MpegURL; codecs=avc1'></video>";
+        for order in [format!("{a}{b}"), format!("{b}{a}")] {
+            for prefix in [
+                String::new(),
+                (0..120).map(|i| format!("<img src='/{i}.jpg'>")).collect(),
+                (0..120)
+                    .map(|i| format!("<video src='/{i}.mpd'></video>"))
+                    .collect(),
+            ] {
+                let page = extract_html(&format!("{prefix}{order}"), "https://example.org", 4000);
+                assert!(page.links.is_empty());
+                assert!(page.media.len() <= 100);
+                if !prefix.contains(".mpd") {
+                    let live = page
+                        .media
+                        .iter()
+                        .find(|m| m.url.ends_with("/live"))
+                        .unwrap();
+                    assert_eq!(live.kind, "video");
+                    assert_eq!(serde_json::to_value(live).unwrap()["protocol"], "hls");
+                }
+            }
+        }
+    }
+    #[test]
+    fn reader_preserves_advertising_topics_and_challenge_signals() {
+        let page = extract_html(
+            r##"<section id="ads"><h2>Ads</h2><p>How advertising works</p>
+            <a class="ad" href="/policy">Policy</a><a href="#ads">Ads</a>
+            <div class="advertisement">Buy now</div><div class="ad-slot">Enter the <b>characters</b> you see below</div></section>"##,
+            "https://example.org/",
+            1000,
+        );
+        assert!(page.markdown.contains("How advertising works"));
+        assert!(!page.markdown.contains("characters") && !page.markdown.contains("Buy now"));
+        assert_eq!(page.links, ["https://example.org/policy"]);
+        assert_eq!(page.challenge_detected.as_deref(), Some("captcha_gate"));
+    }
+
+    #[test]
+    fn reader_resolves_bases_and_groups_open_graph_declarations() {
+        let page = extract_html(
+            r#"<base href="https://cdn.example.org/media/">
+            <meta property="og:video" content="signed?sig=private">
+            <meta property="og:video:secure_url" content="safe">
+            <meta property="og:video:type" content="application/dash+xml">
+            <meta property="og:video" content="clip.mp4">
+            <meta property="og:audio:secure_url" content="listen">
+            <meta property="og:audio:type" content="application/vnd.apple.mpegurl">
+            <a href="signed?sig=private">Watch</a>
+            <video src="live.m3u8"></video><audio src="radio" type="audio/mpegurl"></audio>
+            <a href="https://cdn.example.org/media/radio">Radio</a><a href="guide">Guide</a>"#,
+            "https://example.org/news/",
+            5000,
+        );
+        assert_eq!(page.links, ["https://cdn.example.org/media/guide"]);
+        assert!(
+            page.markdown
+                .contains("[Guide](https://cdn.example.org/media/guide)")
+        );
+        assert!(!format!("{page:?}").contains("sig=private"));
+        let media: Vec<_> = page
+            .media
+            .iter()
+            .map(|m| (m.url.as_str(), m.protocol.as_deref()))
+            .collect();
+        assert_eq!(
+            media,
+            [
+                ("https://cdn.example.org/media/safe", Some("dash")),
+                ("https://cdn.example.org/media/live.m3u8", Some("hls")),
+                ("https://cdn.example.org/media/listen", Some("hls")),
+                ("https://cdn.example.org/media/radio", Some("hls")),
+                ("https://cdn.example.org/media/clip.mp4", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_hidden_mime_and_exact_caps() {
+        let hidden = "<div aria-hidden='true'><a type='application/dash+xml' href='/x?sig=private'>Watch</a></div>";
+        for extra in [0, 1] {
+            let mut html = hidden.to_string();
+            for i in 0..250 + extra {
+                html.push_str(&format!("<a href='/a{i}'>Item</a>"));
+            }
+            for i in 0..100 + extra {
+                html.push_str(&format!("<img src='/i{i}.jpg'>"));
+            }
+            let page = extract_html(&html, "https://example.org", 5000);
+            assert!(!format!("{page:?}").contains("sig=private"));
+            assert_eq!((page.links.len(), page.media.len()), (250, 100));
+        }
+    }
+    #[test]
+    fn reader_rejects_unsafe_bases_without_inventing_relative_targets() {
+        for base in ["http://127.0.0.1/media/", "https://user:pass@example.org/"] {
+            let html = format!(
+                r#"<base href="{base}"><video src="live.m3u8"></video>
+                <a href="station" type="audio/mpegurl">Station</a>
+                <audio src="https://cdn.example.org/radio.m3u8"></audio>"#
+            );
+            let page = extract_html(&html, "https://example.org/news/", 5000);
+            assert_eq!(page.media.len(), 1);
+            assert_eq!(page.media[0].url, "https://cdn.example.org/radio.m3u8");
+            assert!(page.links.is_empty());
+        }
+    }
+
+    #[test]
+    fn reader_distinguishes_editorial_links_from_placements() {
+        let page = extract_html(
+            r#"<main><div id="advertisement"><a href="/buy">Buy now</a>
+            <video src="/ad.m3u8"></video></div>
+            <div id="advertisement-history"><a aria-label="Advertisement" href="/glossary/advertisement">Advertisement</a></div>
+            <p>Operating instructions</p></main>"#,
+            "https://example.org/",
+            5000,
+        );
+        assert!(page.markdown.contains("[Advertisement]") && !page.markdown.contains("Buy now"));
+        assert_eq!(page.links, ["https://example.org/glossary/advertisement"]);
+        assert!(page.media.is_empty());
+    }
+
+    #[test]
+    fn reader_skips_inert_challenges_and_typed_fragment_destinations() {
+        let html = "<main><p>Operating instructions</p><a type='application/dash+xml' href='#part'>Watch</a></main>
+            <template><div class='ad-slot'>Enter the characters you see below</div></template>
+            <div aria-hidden='true'><div class='ad-slot'>Enter the characters you see below</div></div>";
+        let page = extract_html(html, "https://example.org/watch?sig=private", 5000);
+        assert!(page.challenge_detected.is_none());
+        assert!(page.markdown.contains("Watch") && !page.markdown.contains("sig="));
+        assert!(page.links.is_empty() && page.media.is_empty());
     }
 }

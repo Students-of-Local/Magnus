@@ -87,17 +87,90 @@ pub fn parse_wikileaks_html(html: &str, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
+// Only expose known renditions. Catalogs also list thumbnails, processing logs
+// and restricted derivatives. Never infer a plain PDF from an encrypted label.
+pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
+    let Some(raw) = doc.get("format") else {
+        return;
+    };
+    let labels = raw
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(raw));
+    let mut formats = Vec::new();
+    for label in labels.iter().filter_map(Value::as_str) {
+        if label.len() > 48 {
+            continue;
+        }
+        let ext = match label.trim().to_ascii_lowercase().as_str() {
+            "pdf" | "text pdf" | "image pdf" | "additional text pdf" => "pdf",
+            "epub" => "epub",
+            "mobi" => "mobi",
+            "text" | "djvutxt" => "txt",
+            "mp3" | "vbr mp3" | "64kbps mp3" | "128kbps mp3" => "mp3",
+            "mpeg-4 audio" => "m4a",
+            "ogg vorbis" => "ogg",
+            "flac" => "flac",
+            "wave" | "wav" => "wav",
+            "mpeg4" | "512kb mpeg4" | "mp4" => "mp4",
+            "webm" => "webm",
+            "quicktime" => "mov",
+            "subrip" => "srt",
+            "web video text tracks" => "vtt",
+            _ => continue,
+        };
+        if !formats.contains(&ext) {
+            formats.push(ext);
+        }
+    }
+    if !formats.is_empty() {
+        meta.insert("file_formats".into(), serde_json::json!(formats));
+    }
+}
+
+pub(super) fn catalog_url(query: &str, limit: usize, media: bool) -> String {
+    let (license, max) = if media {
+        ("&fl[]=licenseurl", 25)
+    } else {
+        ("", 30)
+    };
+    format!(
+        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator{license}&fl[]=format&rows={}&page=1&output=json",
+        urlencoding_component(query),
+        limit.clamp(1, max)
+    )
+}
+
+#[test]
+fn file_formats_requested_by_both_catalog_searches() {
+    for (media, rows) in [(false, "30"), (true, "25")] {
+        let url = url::Url::parse(&catalog_url("map&rows=90", 100, media)).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(k, v)| k == "q" && v == "map&rows=90")
+        );
+        assert!(url.query_pairs().any(|(k, v)| k == "rows" && v == rows));
+        let fields = url
+            .query_pairs()
+            .filter(|(k, _)| k == "fl[]")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let license = if media { " licenseurl" } else { "" };
+        assert_eq!(
+            fields,
+            format!("identifier title description mediatype date creator{license} format")
+        );
+    }
+}
+
 /// Internet Archive full-text & media catalog search (books, PDFs, audio, video, datasets, leaks).
 pub async fn search_internet_archive(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&rows={}&page=1&output=json",
-        urlencoding_component(query),
-        limit.clamp(1, 30)
-    );
+    let url = catalog_url(query, limit, false);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -117,6 +190,10 @@ pub async fn search_internet_archive(
         source_name: "archive.org".to_string(),
         message: e.to_string(),
     })?;
+    Ok(parse_catalog(&val, limit))
+}
+
+fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(docs) = val
         .get("response")
@@ -134,6 +211,7 @@ pub async fn search_internet_archive(
                 .and_then(|v| v.as_str())
                 .unwrap_or("texts");
             let mut meta = BTreeMap::new();
+            add_formats(doc, &mut meta);
             meta.insert("mediatype".to_string(), Value::from(mediatype));
             meta.insert(
                 "download_index".to_string(),
@@ -153,7 +231,31 @@ pub async fn search_internet_archive(
             });
         }
     }
-    Ok(hits)
+    hits
+}
+
+#[test]
+fn file_formats_match_books_by_catalog_evidence() {
+    for count in [127, 128] {
+        let mut formats = vec!["Metadata"; count];
+        formats.push("EPUB");
+        let mut meta = BTreeMap::new();
+        add_formats(&serde_json::json!({"format":formats}), &mut meta);
+        assert_eq!(meta["file_formats"], serde_json::json!(["epub"]));
+    }
+    let page = serde_json::json!({"response":{"docs":[
+        {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index"]},
+        {"identifier":"manual.pdf", "format":["ACS Encrypted PDF","Item Tile"]},
+    ]}});
+    let hits = parse_catalog(&page, 2);
+    let q = super::operators::ParsedQuery::parse("atlas filetype:pdf", &[], &[], None);
+    assert_eq!(
+        hits[0].meta["file_formats"],
+        serde_json::json!(["pdf", "epub"])
+    );
+    assert_eq!(hits[0].url, "https://archive.org/details/atlas");
+    assert!(q.matches_hit(&hits[0]));
+    assert!(!q.matches_hit(&hits[1]));
 }
 
 /// Wayback Machine CDX lookup for historical or deleted snapshots of a URL or domain.
@@ -217,82 +319,15 @@ pub async fn search_wayback_cdx(
     Ok(hits)
 }
 
-/// arXiv Atom XML API for primary research papers & PDFs.
+pub(super) mod papers;
+
+/// arXiv Atom XML API for primary research papers and publisher-linked PDFs.
 pub async fn search_arxiv(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "arxiv".to_string(),
-            message: e.to_string(),
-        })?;
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "arxiv".to_string(),
-            message: format!("HTTP {}", resp.status()),
-        });
-    }
-    let xml = resp.text().await.map_err(|e| LssError::Upstream {
-        provider: "arxiv".to_string(),
-        message: e.to_string(),
-    })?;
-    Ok(parse_arxiv_atom(&xml, limit))
+    papers::search(client, query, limit).await
 }
 
 pub fn parse_arxiv_atom(xml: &str, limit: usize) -> Vec<SearchHit> {
-    let mut hits = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<entry>") {
-        if hits.len() >= limit {
-            break;
-        }
-        let after = &rest[start + 7..];
-        let Some(end) = after.find("</entry>") else {
-            break;
-        };
-        let entry = &after[..end];
-        rest = &after[end + 8..];
-
-        let id = extract_xml_tag(entry, "id").unwrap_or_default();
-        let title = extract_xml_tag(entry, "title")
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let summary = extract_xml_tag(entry, "summary")
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let published = extract_xml_tag(entry, "published");
-        let author = extract_xml_tag(entry, "name");
-        if id.is_empty() || title.is_empty() {
-            continue;
-        }
-        let mut meta = BTreeMap::new();
-        if let Some(pdf_url) = id.replace("/abs/", "/pdf/").into() {
-            meta.insert("pdf_url".to_string(), Value::from(pdf_url));
-        }
-        hits.push(SearchHit {
-            title: sanitize_external_text(&title, 240),
-            url: id,
-            snippet: sanitize_external_text(&summary, 500),
-            source: "arxiv".to_string(),
-            category: "paper".to_string(),
-            published_at: published,
-            author,
-            score: 0.0,
-            decisions: BTreeMap::new(),
-            meta,
-        });
-    }
-    hits
+    papers::parse(xml, limit, None).unwrap_or_default()
 }
 
 /// DocumentCloud public API — investigative journalism, FOIA releases, primary government PDFs.
@@ -431,14 +466,6 @@ pub async fn search_courtlistener(
         }
     }
     Ok(hits)
-}
-
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
 }
 
 fn value_to_string(v: Option<&Value>) -> Option<String> {
