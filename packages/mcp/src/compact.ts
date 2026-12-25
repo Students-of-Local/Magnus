@@ -75,6 +75,7 @@ function jobBoard(query: string, url: string) {
 }
 
 const sources = {
+  law: [], licenses: ["builtin:licenses"],
   us_help: ["builtin:us_help"],
   grants: ["builtin:grants"], scholarships: ["builtin:scholarships"], jobs: ["builtin:jobs"], courses: ["builtin:courses"],
   standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
@@ -185,8 +186,104 @@ async function captions(client: LssClient, url: string, language: string, find: 
   }
 }
 
+// Match the code directory in law_sites.rs. A US section is served by GovInfo.
+const jurisdictions: Record<string, [string, string]> = {
+  al: ["Alabama", "alison.legislature.state.al.us"],
+  ak: ["Alaska", "www.akleg.gov"],
+  az: ["Arizona", "www.azleg.gov"],
+  ar: ["Arkansas", "www.arkleg.state.ar.us"],
+  ca: ["California", "leginfo.legislature.ca.gov"],
+  co: ["Colorado", "leg.colorado.gov"],
+  ct: ["Connecticut", "www.cga.ct.gov"],
+  de: ["Delaware", "delcode.delaware.gov"],
+  dc: ["District of Columbia", "code.dccouncil.gov"],
+  fl: ["Florida", "www.leg.state.fl.us"],
+  ga: ["Georgia", "law.georgia.gov"],
+  hi: ["Hawaii", "www.capitol.hawaii.gov"],
+  id: ["Idaho", "legislature.idaho.gov"],
+  il: ["Illinois", "www.ilga.gov"],
+  in: ["Indiana", "iga.in.gov"],
+  ia: ["Iowa", "www.legis.iowa.gov"],
+  ks: ["Kansas", "www.kslegislature.gov"],
+  ky: ["Kentucky", "apps.legislature.ky.gov"],
+  la: ["Louisiana", "legis.la.gov"],
+  me: ["Maine", "legislature.maine.gov"],
+  md: ["Maryland", "mgaleg.maryland.gov"],
+  ma: ["Massachusetts", "malegislature.gov"],
+  mi: ["Michigan", "www.legislature.mi.gov"],
+  mn: ["Minnesota", "www.revisor.mn.gov"],
+  ms: ["Mississippi", "www.sos.ms.gov"],
+  mo: ["Missouri", "revisor.mo.gov"],
+  mt: ["Montana", "www.legmt.gov"],
+  ne: ["Nebraska", "nebraskalegislature.gov"],
+  nv: ["Nevada", "www.leg.state.nv.us"],
+  nh: ["New Hampshire", "www.gencourt.state.nh.us"],
+  nj: ["New Jersey", "lis.njleg.state.nj.us"],
+  nm: ["New Mexico", "nmonesource.com"],
+  ny: ["New York", "www.nysenate.gov"],
+  nc: ["North Carolina", "www.ncleg.gov"],
+  nd: ["North Dakota", "ndlegis.gov"],
+  oh: ["Ohio", "codes.ohio.gov"],
+  ok: ["Oklahoma", "www.oklegislature.gov"],
+  or: ["Oregon", "www.oregonlegislature.gov"],
+  pa: ["Pennsylvania", "www.palegis.us"],
+  ri: ["Rhode Island", "webserver.rilegislature.gov"],
+  sc: ["South Carolina", "www.scstatehouse.gov"],
+  sd: ["South Dakota", "sdlegislature.gov"],
+  tn: ["Tennessee", "wapp.capitol.tn.gov"],
+  tx: ["Texas", "statutes.capitol.texas.gov"],
+  ut: ["Utah", "le.utah.gov"],
+  vt: ["Vermont", "legislature.vermont.gov"],
+  va: ["Virginia", "law.lis.virginia.gov"],
+  wa: ["Washington", "app.leg.wa.gov"],
+  wv: ["West Virginia", "code.wvlegislature.gov"],
+  wi: ["Wisconsin", "docs.legis.wisconsin.gov"],
+  wy: ["Wyoming", "www.wyoleg.gov"],
+  us: ["United States", "uscode.house.gov"],
+};
+
+async function legal(client: LssClient, kind: "law" | "licenses", query: string) {
+  let source = "builtin:licenses";
+  if (kind === "law") {
+    const parts = /^([a-zA-Z]{2})\s+([^\s-].*)$/u.exec(query);
+    const code = parts?.[1]?.toLowerCase();
+    if (!code || !parts?.[2]?.trim() ||
+      !Object.hasOwn(jurisdictions, code))
+      return failure("Use a US state, DC or US code followed by a citation, directory or topic.");
+    query = parts[2].trim();
+    source = "law:" + code;
+  }
+  const res = await client.search({ query, sources: [source], noCache: true, limit: 5, timeoutMs: 10000 });
+  const hits = [];
+  for (const h of res.hits.slice(0, 5)) {
+    if (h.source !== source || !readUrl.safeParse(h.url).success) continue;
+    let evidence;
+    if (kind === "law") {
+      const jurisdiction = h.meta?.jurisdiction;
+      const code = source.slice(4), site = jurisdictions[code], url = new URL(h.url);
+      if (!site || jurisdiction !== site[0] || url.protocol !== "https:" || url.username || url.password || url.port ||
+        (url.hostname !== site[1] && !(code === "us" && url.hostname === "www.govinfo.gov" && url.pathname.startsWith("/link/uscode/"))) ||
+        h.meta?.verified_in_force !== false
+        || !["legal_locator","legal_lead"].includes(h.category)) continue;
+      evidence = { jurisdiction, category: h.category, verified_in_force: false };
+    } else {
+      const { license_id, list_version, deprecated } = h.meta ?? {};
+      if (typeof license_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9.+-]{0,99}$/.test(license_id)
+        || h.url !== "https://spdx.org/licenses/" + license_id + ".html"
+        || typeof list_version !== "string" || typeof deprecated !== "boolean") continue;
+      evidence = { license_id, list_version, deprecated };
+    }
+    const lead = { title: short(h.title, 200), source, url: h.url, snippet: short(h.snippet, 240),
+      source_check: sourceCheck.safeParse(h.meta?.source_check).data, ...evidence };
+    if (fits(result({ hits: [...hits, lead], omitted: res.hits.length }))) hits.push(lead);
+  }
+  if (!res.diagnostics.some(d => d.source === source && d.ok) || (!hits.length && res.hits.length))
+    return failure("Could not verify the requested source. Check the original record.");
+  return result({ hits, omitted: res.hits.length - hits.length });
+}
+
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Public leads. Pick kind, editions or siteLanguage. Verify.",
+  server.tool("search", "law: US 17 USC 107. licenses: SPDX ID/name. Verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
@@ -198,6 +295,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
+        if (kind === "law" || kind === "licenses") return await legal(client, kind, query);
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
         if (repo !== undefined) {
