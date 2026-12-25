@@ -50,7 +50,7 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-On Linux, get the [v0.4.0 release](https://github.com/Students-of-Local/magnus/releases/tag/v0.4.0). Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+On Linux, open **Releases** in this repository and choose **v0.4.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
 archive="magnus-0.4.0-linux-$(uname -m)"
