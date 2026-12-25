@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Look up a public record or locate a filing. No accounts or transactional APIs."""
+
+import argparse
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+from urllib.parse import urlencode
+
+scout = runpy.run_path(str(Path(__file__).with_name("lss-scout")))
+require, normalize = scout["require"], scout["normalize"]
+REG = "https://www.federalregister.gov"
+CITY = "https://data.cityofnewyork.us/resource/usep-8jbt.json"
+BTC = "https://blockstream.info"
+FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+
+def unique(pairs):
+    record = dict(pairs)
+    require(len(record) == len(pairs))
+    return record
+
+
+def string(value, size=140):
+    require(isinstance(value, str) and 0 < len(value) <= size and value.strip())
+    return normalize(value)
+
+
+def read(call, url, csv=False):
+    doc = call("scrape", "--no-archive", "--raw-html", url)
+    require(doc["status"] == 200 and doc["url"] == doc["final_url"] == url)
+    require(doc["used_archive_fallback"] is False and doc["used_browser_fallback"] is False)
+    if csv:
+        require(doc["fetch_tier"] == "rust_ingest_csv")
+        return doc["markdown"]
+    require(
+        doc["fetch_tier"] == "rust_http_direct" and doc["content_type"].split(";")[0] == "application/json"
+    )
+    return json.loads(doc["raw_html"], object_pairs_hook=unique)
+
+
+def sales(q, call, today):
+    zipcode, _, street = q.partition(" ")
+    require(re.fullmatch("[0-9]{5}", zipcode))
+    args = {"zip_code": zipcode, "$order": "sale_date DESC,block,lot,address,sale_price", "$limit": 11}
+    if street:
+        require(re.fullmatch(r"[a-zA-Z0-9 .,'#/-]{1,100}", street))
+        args["address"] = street.upper()
+    url = CITY + "?" + urlencode(args)
+    rows = read(call, url)
+    require(isinstance(rows, list) and len(rows) <= 11)
+    items = []
+    for row in rows:
+        day = datetime.fromisoformat(row["sale_date"]).date()
+        require(
+            day <= today and row["zip_code"] == zipcode and (not street or row["address"] == args["address"])
+        )
+        require(re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,2})?", row["sale_price"]))
+        items.append(
+            dict(
+                day=day.isoformat(),
+                street=string(row["address"]),
+                zip=zipcode,
+                block=string(row["block"]),
+                lot=string(row["lot"]),
+                unit=string(row.get("apartment_number", "unspecified")),
+                usd=row["sale_price"],
+            )
+        )
+    require(items == sorted(items, key=lambda r: r["day"], reverse=True))
+    return dict(
+        source=url,
+        records=items[:10],
+        more=len(items) > 10,
+        scope="NYC rolling sales. A recorded transfer, including $0, is not an appraisal.",
+    )
+
+
+def notices(q, call, today):
+    url = (
+        REG + "/api/v1/documents.json?" + urlencode({"conditions[term]": q, "per_page": 5, "order": "newest"})
+    )
+    data = read(call, url)
+    rows = data["results"]
+    require(isinstance(rows, list) and len(rows) == min(5, number(data["count"])))
+    hits = []
+    seen = set()
+    for row in rows:
+        day = date.fromisoformat(row["publication_date"])
+        num = row["document_number"]
+        require(re.fullmatch(r"[A-Za-z0-9-]{1,32}", num))
+        require(num not in seen and (not hits or day.isoformat() <= hits[-1]["publication_date"]))
+        seen.add(num)
+        prefix = f"{REG}/documents/{day:%Y/%m/%d}/{num}/"
+        link = row["html_url"]
+        require(link.startswith(prefix) and re.fullmatch("[a-z0-9-]{1,400}", link[len(prefix) :]))
+        hits.append(
+            dict(
+                number=num,
+                title=string(row["title"], 1200)[:320],
+                url=link,
+                publication_date=day.isoformat(),
+                scheduled=day > today,
+            )
+        )
+    return dict(
+        source=url,
+        records=hits,
+        more=data["count"] > 5,
+        scope="Federal Register term matches. Read the document for legal effect.",
+    )
+
+
+def indices(q, call, today):
+    symbol, _, when = q.upper().partition(" ")
+    require(symbol in {"SP500", "NASDAQCOM"})
+    end = date.fromisoformat(when) if when else today
+    require(end <= today and (not when or end.isoformat() == when))
+    start = end if when else end - timedelta(days=18)
+    url = FRED + "?" + urlencode({"id": symbol, "cosd": start, "coed": end})
+    lines = read(call, url, True).strip().splitlines()
+    require(lines[:2] == [f"| observation_date | {symbol} |", "| --- | --- |"] and len(lines) <= 21)
+    items = {}
+    for line in lines[2:]:
+        fields = [part.strip() for part in line.split("|")]
+        require(len(fields) == 4 and fields[0] == fields[3] == "")
+        day, value = fields[1:3]
+        require(
+            start <= date.fromisoformat(day) <= end
+            and day not in items
+            and day == date.fromisoformat(day).isoformat()
+        )
+        require(re.fullmatch(r"(?:[0-9]{1,9}(?:\.[0-9]{1,9})?|\.?)", value))
+        items[day] = value or "."
+    return dict(
+        source=url,
+        series=symbol,
+        scope="Reported index points. No quote or forecast.",
+        records=[dict(day=d, points=items[d]) for d in sorted(items, reverse=True) if items[d] != "."],
+    )
+
+
+def number(value):
+    require(type(value) is int and 0 <= value < 2**63)
+    return value
+
+
+def bitcoin(q, call, today):
+    path = "tx" if re.fullmatch("[a-f0-9]{64}", q) else "address"
+    if path == "address":
+        require(re.fullmatch("[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,87}", q))
+    url = BTC + "/api/" + path + "/" + q
+    data = read(call, url)
+    require(data["txid" if path == "tx" else "address"] == q)
+    if path == "tx":
+        status = data["status"]
+        require(type(status["confirmed"]) is bool and isinstance(data["vout"], list) and data["vout"])
+        row = dict(
+            txid=q,
+            confirmed=status["confirmed"],
+            fee_sats=number(data["fee"]),
+            total_output_sats=sum(number(v["value"]) for v in data["vout"]),
+        )
+        require(row["total_output_sats"] <= 21_000_000 * 100_000_000)
+        if status["confirmed"]:
+            row["height"] = number(status["block_height"])
+            stamp = datetime.fromtimestamp(number(status["block_time"]), timezone.utc)
+            require(date(2009, 1, 3) <= stamp.date() <= today)
+            row["block_time_utc"] = stamp.isoformat()
+    else:
+        stats = data["chain_stats"]
+        received, spent = number(stats["funded_txo_sum"]), number(stats["spent_txo_sum"])
+        require(received >= spent)
+        row = dict(
+            address=q,
+            confirmed_tx_count=number(stats["tx_count"]),
+            confirmed_unspent_sats=received - spent,
+            confirmed_received_sats=received,
+            confirmed_spent_sats=spent,
+        )
+    return dict(
+        source=url,
+        records=[row],
+        explorer=BTC + "/" + path + "/" + q,
+        scope="Bitcoin mainnet explorer report. No inference of owner or finality. Outputs can include change.",
+    )
+
+
+def filings(q, call, today):
+    form, _, name = q.partition(" ")
+    require(form in {"S-1", "S-1/A", "424B4", "10-K", "10-Q", "8-K", "20-F", "13F-HR"} and name.strip())
+    url = "https://www.sec.gov/edgar/search/#/" + urlencode({"q": name, "dateRange": "all", "forms": form})
+    return dict(
+        source=url,
+        records=[],
+        locator_only=True,
+        scope="SEC filing search link. Check issuer, form, filing date and amendments. A proposal can change or be withdrawn.",
+    )
+
+
+def stock(q, call, today):
+    require(re.fullmatch("[A-Za-z]{1,5}", q))
+    page = "https://www.nasdaq.com/market-activity/stocks/" + q.lower()
+    return dict(
+        source=page,
+        records=[],
+        locator_only=True,
+        history_url=page + "/historical",
+        research_url=page + "/analyst-research",
+        scope="Nasdaq page links. Check listing, issuer, dates and adjustments. No quote or forecast retrieved.",
+    )
+
+
+routes = {
+    "stock": stock,
+    "sales": sales,
+    "notices": notices,
+    "index": indices,
+    "bitcoin": bitcoin,
+    "filings": filings,
+}
+
+
+def execute(kind, q, call, today):
+    require(
+        0 < len(q) <= 140
+        and not any(t in q.lower() for t in ("private key", "seed phrase"))
+        and q == q.strip()
+        and q.isprintable()
+        and normalize(q) == q
+    )
+    result = routes[kind](q, call, today)
+    data = json.dumps(
+        dict(safety_notice=scout["NOTICE"], checked_utc=today.isoformat(), **result),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    data = re.sub(r"\[(?=(?:BEGIN|END) UNTRUSTED EXTERNAL DATA)", r"\\u005b", data, flags=re.I)
+    require(len(data.encode()) <= 8192)
+    return data
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=routes)
+    parser.add_argument("query", help="Public terms only. External providers see the lookup.")
+    parser.add_argument("--lss", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        require(os.name == "posix")
+        print(
+            execute(
+                args.kind,
+                args.query,
+                lambda *a: scout["run"](str(args.lss.resolve()), *a, no_redirects=True),
+                datetime.now(timezone.utc).date(),
+            )
+        )
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
+        sys.exit("Lookup failed. Check the public input, local binary and provider response.")
