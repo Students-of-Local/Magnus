@@ -125,7 +125,11 @@ test("printed paths keep the selected executable when the agent changes director
     ...input, LSS_PRIVATE_TOR_PORT: "9150"
   }, ["--private-search"]).env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
   assert.deepEqual(printEntry(script, folder, { LSS_BIN: "ms" }).env, { LSS_BIN: "ms" });
-  if (process.platform !== "win32") {
+  if (process.platform === "win32") {
+    for (const absolute of [binary.replaceAll("\\", "/"), "//server.invalid/share/ms.exe"]) {
+      assert.deepEqual(printEntry(script, folder, { LSS_BIN: absolute }).env, { LSS_BIN: absolute });
+    }
+  } else {
     for (const suffix of ["/", "/."]) {
       const invalid = printEntry(script, folder, { LSS_BIN: "./ms" + suffix }).env.LSS_BIN;
       assert.equal(invalid, binary + suffix);

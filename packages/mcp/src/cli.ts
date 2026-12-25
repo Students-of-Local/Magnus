@@ -40,6 +40,9 @@ function configBinary(): string {
   if (binaryPath) {
     // Preserve bare command names for hosts with their own PATH.
     if (process.platform === "win32") {
+      // Keep drive-qualified and UNC paths verbatim, including Git Bash slashes.
+      // A single leading separator still needs the current drive.
+      if (/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(binaryPath)) return binaryPath;
       return /[\\/]|^[a-z]:/i.test(binaryPath) ? resolve(binaryPath) : binaryPath;
     }
     if (!binaryPath.includes("/") || isAbsolute(binaryPath)) return binaryPath;
