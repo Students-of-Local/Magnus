@@ -6,7 +6,7 @@ For **using** the search tools, read the [agent skill](skills/local-studio-searc
 
 | Task | Start here | Check the result |
 | --- | --- | --- |
-| CLI arguments and JSON | `crates/lss-cli/src/main.rs` | Run the built binary with `--help` and the affected subcommand. |
+| CLI arguments and JSON | `crates/lss-cli/src/lib.rs` serves both names in `src/bin/` | Run `cargo test -p lss-cli --test commands` and the affected subcommand. |
 | Search, source selection, ranking and partial results | `crates/lss-core/src/search/mod.rs`, starting at `meta_search` | Test source diagnostics, ordering, duplicates and incomplete responses. |
 | Crawl, extraction and citations | `crates/lss-core/src/crawl/` and `answer.rs` | Use a loopback fixture in `crates/lss-core/tests/integration.rs`. Check the exact passage and URL. |
 | HTTP and privacy | `crates/lss-core/src/http.rs`, `security.rs`, `cache.rs` and `crates/lss-cli/src/private_search.rs` | Test blocked destinations, redirects and failure without a direct retry. |
