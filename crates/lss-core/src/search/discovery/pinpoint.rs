@@ -39,6 +39,80 @@ pub(super) fn github_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+fn slash_idiom(id: &str) -> bool {
+    const IDIOMS: &str = "search/replace find/replace encode/decode encrypt/decrypt upload/download login/logout open/close start/stop before/after on/off true/false yes/no up/down import/export request/response push/pull build/test dev/prod http/https ui/ux ci/cd i/o tcp/ip client/server and/or train/test input/output read/write";
+    IDIOMS
+        .split_ascii_whitespace()
+        .any(|term| id.eq_ignore_ascii_case(term))
+}
+
+// A plain two-word topic is not an owner/name pair. Accept explicit attribution,
+// a GitHub handle, or a mixed-case owner with an internal capital (BurntSushi).
+fn repository_request(words: &[&str]) -> Option<String> {
+    let words = match words {
+        [verb, rest @ ..]
+            if verb.eq_ignore_ascii_case("find") || verb.eq_ignore_ascii_case("show") =>
+        {
+            rest
+        }
+        _ => words,
+    };
+    let [host, kind, rest @ ..] = words else {
+        return None;
+    };
+    if !host.eq_ignore_ascii_case("github")
+        || !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "repo" | "repository" | "project"
+        )
+    {
+        return None;
+    }
+    let rest = match rest {
+        [prep, rest @ ..] if prep.eq_ignore_ascii_case("for") => rest,
+        _ => rest,
+    };
+    // Keep the explicit @ spelling available for accounts named like topics.
+    let keyword = |word: &str, terms: &str| {
+        terms
+            .split_ascii_whitespace()
+            .any(|t| word.eq_ignore_ascii_case(t))
+    };
+    const OPERATIONS: &str =
+        "sort filter group order rank search find list browse sorted grouped ranked filtered";
+    const TOPICS: &str = "api apis extension extensions plugins plugin code snippets label license labels licenses example examples sample samples guide guides docs tutorial tutorials migration projects repositories alternatives libraries tools template templates integration support issues stars language";
+    const HOSTS_AND_LANGUAGES: &str = "github gitlab bitbucket codeberg sourceforge huggingface javascript typescript powershell html css python webassembly";
+    // An internal lower-to-upper-to-lower transition distinguishes a compound
+    // handle from an initialism or a product ending in one (VSCode, OpenAI).
+    let compound = |owner: &str| {
+        owner.as_bytes().windows(3).any(|w| {
+            w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+        })
+    };
+    let id = match rest {
+        [id] => id.to_string(),
+        [name, by, owner]
+            if by.eq_ignore_ascii_case("by")
+                && (owner.starts_with('@')
+                    || (!keyword(name, OPERATIONS)
+                        && !keyword(name, TOPICS)
+                        && !keyword(owner, TOPICS))) =>
+        {
+            format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
+        }
+        [owner, name]
+            if owner.starts_with('@')
+                || (compound(owner)
+                    && !keyword(owner, HOSTS_AND_LANGUAGES)
+                    && !keyword(name, TOPICS)) =>
+        {
+            format!("{}/{name}", owner.strip_prefix('@').unwrap_or(owner))
+        }
+        _ => return None,
+    };
+    (github_id(&id) && !slash_idiom(&id)).then_some(id)
+}
+
 pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     if q.len() > 512 || q.contains(char::is_control) {
         return None;
@@ -99,20 +173,9 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     if github && hub {
         return None;
     }
+    let repository = github.then(|| repository_request(&words)).flatten();
     if let [id] = ids.as_slice() {
-        if [
-            "ci/cd",
-            "i/o",
-            "tcp/ip",
-            "client/server",
-            "and/or",
-            "train/test",
-            "input/output",
-            "read/write",
-        ]
-        .iter()
-        .any(|w| id.eq_ignore_ascii_case(w))
-        {
+        if slash_idiom(id) {
             return None;
         }
         let adjacent = |hints: &[&str]| {
@@ -125,14 +188,15 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
         };
         if github
             && github_id(id)
-            && adjacent(&[
-                "github",
-                "repository",
-                "repo",
-                "python",
-                "rust",
-                "typescript",
-            ])
+            && (repository.as_deref() == Some(**id)
+                || adjacent(&[
+                    "github",
+                    "repository",
+                    "repo",
+                    "python",
+                    "rust",
+                    "typescript",
+                ]))
         {
             add(GITHUB, id.to_string());
         }
@@ -165,6 +229,11 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
                 add("builtin:hf:models", id.to_string());
             }
         }
+    }
+    if ids.is_empty()
+        && let Some(id) = repository
+    {
+        add(GITHUB, id);
     }
     if candidates.len() != 1 {
         return None;
@@ -250,6 +319,75 @@ pub(in crate::search) fn is_lookup(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn natural_repository_requests_use_one_confirmed_public_record() {
+        let q = "GitHub repository for BurntSushi ripgrep";
+        let sources = crate::search::frontier::plan(&["builtin:frontier".into()], q).unwrap();
+        assert_eq!(sources.len(), 6);
+        assert_eq!(sources.iter().filter(|s| s.as_str() == "hn").count(), 1);
+        let lookup = plan(q).unwrap();
+        assert_eq!(lookup.source, GITHUB);
+        let mut calls = 0;
+        let rows=lookup.search(async |url|{
+            calls+=1;
+            assert_eq!(url,"https://api.github.com/repos/BurntSushi/ripgrep");
+            Ok(body(url,serde_json::json!({"full_name":"BurntSushi/ripgrep","private":false,"visibility":"public"})))
+        }).await.unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(rows[0].url, "https://github.com/BurntSushi/ripgrep");
+        assert!(lookup.search(async |url| Ok(body(url,serde_json::json!({"full_name":"other/ripgrep","private":false,"visibility":"public"})))).await.is_err());
+        for q in [
+            "find GitHub repo for tokio-rs/tokio",
+            "GitHub project tokio by tokio-rs",
+            "Show GitHub repository for @tokio-rs tokio",
+        ] {
+            assert_eq!(plan(q).unwrap().query, "tokio-rs/tokio");
+        }
+        for q in [
+            "GitHub repo for JavaScript examples",
+            "GitHub repo for GitLab migration",
+            "GitHub repo for before/after",
+            "GitHub project for on/off",
+            "GitHub repo for CD by CI",
+            "GitHub repo for sort by stars",
+            "GitHub project for filter by language",
+            "GitHub repository for machine learning",
+            "GitHub repo for Rust examples",
+            "GitHub repo for CI/CD",
+            "GitHub repo for @owner ..",
+            "GitHub repo for @owner @name",
+            "GitHub repository for BurntSushi ripgrep or alternatives",
+            "GitHub repo for OpenAI model Hugging Face",
+            "GitHub repo for @owner a/b",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn attributed_accounts_override_topic_words_but_grouping_stays_broad() {
+        for query in [
+            "GitHub project for search by @owner",
+            "GitHub project for @owner search",
+        ] {
+            let lookup = plan(query).unwrap();
+            assert_eq!(lookup.source, GITHUB);
+            assert_eq!(lookup.query, "owner/search");
+        }
+        for query in [
+            "GitHub repo for VSCode extensions",
+            "GitHub repo for OpenAI API",
+            "GitHub repo for search/replace",
+            "GitHub project for encode/decode",
+            "GitHub repo for issues by label",
+            "GitHub repository for repositories by license",
+            "GitHub repo for TypeScript starter",
+            "GitHub repo for OpenAI starter",
+        ] {
+            assert!(plan(query).is_none(), "{query}");
+        }
+    }
 
     #[test]
     fn separates_repository_intent_from_slash_phrases_and_hosts() {
