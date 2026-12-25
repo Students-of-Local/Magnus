@@ -56,14 +56,19 @@ fn unique<'a>(node: ElementRef<'a>, s: &str) -> Option<ElementRef<'a>> {
     matches.next().is_none().then_some(first)
 }
 // Keep inline price digits adjacent. Use block boundaries to separate plan clauses.
-fn text(n: ElementRef<'_>, shared: bool) -> Option<String> {
-    fn visit(n: ElementRef<'_>, shared: bool, depth: u8, out: &mut String) -> Option<()> {
+fn text(n: ElementRef<'_>, skip: &[ElementRef<'_>]) -> Option<String> {
+    fn visit(
+        n: ElementRef<'_>,
+        skip: &[ElementRef<'_>],
+        depth: u8,
+        out: &mut String,
+    ) -> Option<()> {
         let tag = n.value().name();
-        if matches!(tag, "style" | "script" | "template" | "noscript")
-            || (shared
-                && n.value()
-                    .classes()
-                    .any(|c| c == "app-details-pricing-plan-card"))
+        // Removed prices and terms must not be read as current offers.
+        if matches!(
+            tag,
+            "style" | "script" | "template" | "noscript" | "del" | "s" | "strike"
+        ) || skip.contains(&n)
         {
             return Some(());
         }
@@ -91,7 +96,7 @@ fn text(n: ElementRef<'_>, shared: bool) -> Option<String> {
             if let Some(t) = child.value().as_text() {
                 out.push_str(t);
             } else if let Some(el) = ElementRef::wrap(child) {
-                visit(el, shared, depth.checked_sub(1)?, out)?;
+                visit(el, skip, depth.checked_sub(1)?, out)?;
             }
         }
         if block {
@@ -100,11 +105,11 @@ fn text(n: ElementRef<'_>, shared: bool) -> Option<String> {
         Some(())
     }
     let mut out = String::new();
-    visit(n, shared, 64, &mut out)?;
+    visit(n, skip, 64, &mut out)?;
     Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 fn field(n: ElementRef<'_>, max: usize) -> Option<String> {
-    let s = text(n, false)?;
+    let s = text(n, &[])?;
     let value = clean(&s, max);
     (!value.is_empty() && s.chars().count() <= max).then_some(value)
 }
@@ -113,13 +118,55 @@ fn plans(root: ElementRef<'_>, url: &str, slug: &str) -> Option<Vec<SearchHit>> 
     let name = field(unique(root, "h1")?, 140)?;
     let section = unique(root, "[data-controller=pricing-component]")?;
     let mut hits = Vec::new();
-    let notes = text(section, true)?;
-    if notes.chars().count() > 500 {
+    let cards = section
+        .select(&select(".app-details-pricing-plan-card"))
+        .take(13)
+        .collect::<Vec<_>>();
+    if cards.is_empty() || cards.len() > 12 {
         return None;
     }
-    for card in section.select(&select(".app-details-pricing-plan-card")) {
+    for &card in &cards {
+        // Keep shared clauses and this tier's wrapper. Drop the sibling branch
+        // leading to each other tier, including terms outside its card.
+        let path = card
+            .ancestors()
+            .take(65)
+            .filter_map(ElementRef::wrap)
+            .collect::<Vec<_>>();
+        if !path.contains(&section) {
+            return None;
+        }
+        let mut skip = vec![card];
+        for &other in &cards {
+            if other == card {
+                continue;
+            }
+            if path.contains(&other) {
+                return None;
+            }
+            let sibling = other
+                .ancestors()
+                .take(65)
+                .filter_map(ElementRef::wrap)
+                .take_while(|a| !path.contains(a))
+                .last()
+                .unwrap_or(other);
+            skip.push(sibling);
+        }
+        let notes = text(section, &skip)?;
+        if notes.chars().count() > 500 {
+            return None;
+        }
         let plan = field(unique(card, "[data-test-id=name]")?, 100)?;
         let price = field(unique(card, "h3.app-details-pricing-format-group")?, 140)?;
+        if !price.bytes().any(|b| b.is_ascii_digit())
+            && !matches!(
+                price.to_ascii_lowercase().as_str(),
+                "free" | "free to install" | "free plan available"
+            )
+        {
+            return None;
+        }
         let terms = field(card, 1200)?;
         let mut lead = hit(
             SOURCE,
@@ -135,7 +182,7 @@ fn plans(root: ElementRef<'_>, url: &str, slug: &str) -> Option<Vec<SearchHit>> 
             .insert("pricing_notes".into(), json!(clean(&notes, 500)));
         hits.push(lead);
     }
-    (!hits.is_empty() && hits.len() <= 12).then_some(hits)
+    Some(hits)
 }
 
 pub(super) fn parse(q: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
@@ -156,23 +203,28 @@ pub(super) fn parse(q: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
     let mut hits = Vec::new();
     let words = q.to_lowercase();
     let mut valid = false;
-    for card in root.select(&select("[data-controller=app-card]")).take(80) {
+    // Only the first category grid contains the full listings. Later recommendation
+    // grids and editorial callouts use the same card markup without descriptions.
+    let cards = select("[data-controller=app-card]");
+    let first = root.select(&cards).next()?;
+    let grid = first.parent()?;
+    for card in grid
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|n| n.attr("data-controller") == Some("app-card"))
+        .take(80)
+    {
         let Some(id) = card
             .attr("data-app-card-handle-value")
             .filter(|id| handle(id))
         else {
             continue;
         };
-        let Some(name) = card.attr("data-app-card-name-value") else {
-            continue;
-        };
-        let Some(summary) = card
-            .select(&select("bdi"))
-            .next()
-            .and_then(|n| field(n, 260))
-        else {
-            continue;
-        };
+        let name = card.attr("data-app-card-name-value")?;
+        if name.trim().is_empty() || name.chars().count() > 400 {
+            return None;
+        }
+        let summary = field(card.select(&select("bdi")).next()?, 260)?;
         let url = format!("{HOST}/{id}");
         if card
             .attr("data-app-card-app-link-value")?
@@ -236,6 +288,22 @@ mod tests {
             ),
         );
         assert!(parse("missing", html.as_bytes()).unwrap().is_empty());
+        assert!(
+            parse(
+                "print",
+                html.replace("<bdi>Print on demand</bdi>", "").as_bytes()
+            )
+            .is_none()
+        );
+        let grouped = page(
+            LIST,
+            &format!(
+                "<section>{}</section><aside>{}</aside>",
+                card("good", "Print on demand"),
+                card("other", "")
+            ),
+        );
+        assert_eq!(parse("print", grouped.as_bytes()).unwrap().len(), 1);
         let wrong = html.replace("/good?tracking", "/wrong?tracking");
         assert!(parse("print", wrong.as_bytes()).is_none());
         assert!(parse("browse", page(LIST, &card("search", "test")).as_bytes()).is_none());
@@ -276,6 +344,43 @@ mod tests {
             assert!(request(bad).is_none())
         }
     }
+    #[test]
+    fn tier_conditions_and_current_charges() {
+        let wrap = |tier: &str, price: &str, note: &str| {
+            format!(
+                r#"<div><div class="app-details-pricing-plan-card"><p data-test-id="name">{tier}</p><h3 class="app-details-pricing-format-group">{price}</h3></div><p>{note}</p></div>"#
+            )
+        };
+        let read = |price: &str| {
+            parse("fees shirts",page("https://apps.shopify.com/shirts",&format!(
+          "<h1>Shirts</h1><section data-controller=pricing-component><p>USD</p>{}{}</section>",
+          wrap("Base",price,"Requires annual prepayment"),wrap("Plus","Free","Cancel monthly")
+        )).as_bytes())
+        };
+        for price in [
+            "<del>$29/month</del> <ins>$19/month</ins>",
+            "<s>$29</s>$19/month",
+        ] {
+            let result = read(price).unwrap();
+            assert_eq!(
+                result[0].meta["pricing_notes"],
+                "USD Requires annual prepayment"
+            );
+            assert_eq!(result[1].meta["pricing_notes"], "USD Cancel monthly");
+            assert_eq!(result[0].meta["advertised_price"], "$19/month");
+            let terms = result[0].meta["plan_terms"].as_str().unwrap();
+            assert!(terms.contains("$19/month") && !terms.contains("$29"));
+        }
+        for bad in [
+            "Loading...",
+            "Unavailable",
+            "<del>$29</del>",
+            "<s>$19</s> / month",
+        ] {
+            assert!(read(bad).is_none());
+        }
+    }
+
     #[test]
     fn discounts_and_extra_costs_stay_with_their_tier() {
         let card = |name: &str, price: &str, terms: &str| {

@@ -197,6 +197,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
+          ...(kind === "suppliers" && query.startsWith("fees ") ? { limit: 12 } : {}),
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
