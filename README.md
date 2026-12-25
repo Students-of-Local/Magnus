@@ -526,6 +526,10 @@ lss search "open weights" --sources bluesky --json
 
 `lss scrape`, `lss extract`, `lss crawl`, `lss map`, `lss ingest`, and `lss ocr` convert HTML (Readability prose-density scoring, boilerplate pruning, Markdown tables, optional `--raw-html`), PDFs, standalone document images (PNG/JPG/WEBP), EPUBs, DOCX/PPTX/ODT office files, CSV/TSV tables, RSS/Atom/XML feeds, JSON/JSONL, and raw text into clean Markdown, structured JSON (`lss extract`), and BM25 query-ranked agent chunks. `lss map` probes `/llms.txt`, `/sitemap.xml`, `/robots.txt` Sitemaps, and root links concurrently.
 
+**Read a page and find streams.** Run `lss scrape URL --json`. The reader removes marked ad slots before it chooses the article, renders Markdown or collects links and media. It keeps captions and ordinary references to advertising. Unmarked promotions can remain. Explicit `--raw-html` still returns the original markup.
+
+Look for `media[].protocol` set to `hls` or `dash`. `lss scrape` checks publisher markup for playlist links, video and audio sources, alternate links and Open Graph media. The results are unverified leads. A playlist can be live or recorded. The crawler leaves recognized playlists out of the page crawl and skips manifest URLs with credentials, queries or fragments. Page text, opaque URL paths and structured data can still contain sensitive information.
+
 - **Document OCR (`lss ocr` and auto-OCR in `lss ingest`):** Point `LSS_OCR_URL` at any OpenAI-compatible local VLM server (vLLM, `llama-server`, SGLang, or Ollama) running `lightonai/LightOnOCR-3-4B` or `zai-org/GLM-OCR` (`ggml-org/GLM-OCR-GGUF`). Falls back to local `tesseract` when no VLM server is running.
 - **Search a PDF with a readable cover and scanned pages.** Run `lss --json ingest report.pdf --query "weighing scale"` on a file or public PDF URL. When Poppler finds both readable and empty pages, `lss ingest` keeps that text and tries local English OCR on the first eight pages that Poppler reads as empty, even late in the document. This uses `pdftotext`, `pdftoppm` and `tesseract`, with two pages at a time and a shared 30-second OCR budget. These pages stay local. A page number or watermark in the text layer can prevent recovery. If Poppler fails, ingestion stays local and reports `pdf_page_map_unavailable`. Use `lss ocr` to explicitly run the configured OCR engine.
 - Check `metadata.pdf_ocr` for one-based `recovered_pages`, `unread_pages` (including blank pages, tool failures and text excluded by the size limit), and a count of `skipped_pages` beyond the budget. After scan recovery, ranking also tries joining alphabetic words split by a hyphen at a line ending. The original spelling stays in the excerpt. Check it before citing. On Unix, test a known scan with `python3 -I scripts/check-mixed-pdf.py cover.pdf scan.pdf "weighing scale"`. Supply one page per file.
@@ -594,6 +598,43 @@ Limits per book are 96 MiB and 800 pages or images. EPUB uses one UTF-8 package 
 Use stored or deflated archives with up to 4,096 entries and 256 MiB total image data.
 Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages render at
 1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
+
+### Search local photos by time, place and relationships
+
+Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
+files are read. Pick a private directory and use paths without symlinks or parent traversal.
+
+```bash
+mkdir -m 700 photo-index
+printf '%s\n' '[{"id":"river","path":"bank.jpg","relations":[["otter","beside","canoe"]]},{"id":"dock","path":"dock.png"}]' |
+  python3 -I scripts/lss-photos --db photo-index/photos.db add
+python3 -I scripts/lss-photos --db photo-index/photos.db find --relation otter beside canoe
+python3 -I scripts/lss-photos --db photo-index/photos.db find --near 45 10 2 --since 2024-09-04T12:00Z
+python3 -I scripts/lss-photos --db photo-index/photos.db find --around river 90 0.5
+python3 -I scripts/lss-photos --db photo-index/photos.db find --review
+```
+
+`--around` finds other photos within the given seconds and kilometers of a reference photo.
+Use nonnegative seconds with up to six decimal places. IDs and observation terms cannot begin with a hyphen.
+Time filters use the original capture time with an explicit offset. `--since` is inclusive and
+`--until` exclusive. Unzoned camera times stay local. GPS fix time is separate. Add search
+words after `find` to match ID, SHA-256, camera, format, capture date, flags or observations.
+A full YYYY-MM-DD matches only the original local capture date. Camera text is restricted to
+recognized makers and model formats. Other values are withheld and flagged as `suspicious_text`
+even when genuine. Relationships match a complete, directional triple supplied by the caller, ignoring case.
+The tool does no visual identification. Reusing an ID replaces the record and its observations.
+
+Add a trusted `sha256` to an input record to flag different bytes. `--review` also finds unusual
+endings, format mismatches, suspicious descriptive tags, invalid times or coordinates and GPS
+clocks over five minutes from capture. Metadata can be edited or missing. A stale GPS fix can
+explain a clock discrepancy. Verify the originals independently before drawing conclusions.
+Use an up-to-date decoder on trusted inputs. These checks cannot certify safety or detect every forgery.
+
+The private, unencrypted index retains exact locations. `--coordinates` reveals them in hits.
+Distances, queries and supplied labels can also reveal location. Keep the database, shell history
+and results private. Input limits are 1 MiB of JSON, 512 photos, 512 MiB total, 24 MiB and
+16 megapixels per still JPEG, PNG or WebP. Return up to 50 hits with `--limit` (default 10).
+Narrow the search if the 128 KiB hit budget sets `truncated`. Test with `python3 -I scripts/test_photos.py`.
 
 ### Find an edit in local media
 

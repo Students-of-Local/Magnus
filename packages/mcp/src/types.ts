@@ -54,7 +54,7 @@ export interface ScrapeResult {
   description?: string;
   markdown: string;
   links: string[];
-  media: Array<{ kind: string; url: string; alt?: string }>;
+  media: Array<{ kind: string; url: string; alt?: string; protocol?: "hls" | "dash" }>;
   json_ld?: unknown[];
   product?: ProductMetadata;
   fetch_tier: string;
