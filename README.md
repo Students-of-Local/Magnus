@@ -8,7 +8,29 @@
 
 Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
-[Download for Linux or build from source](#connect-an-agent)
+**[Install and connect](#connect-an-agent)** · [Agent skill](skills/local-studio-search/SKILL.md) · [TypeScript SDK](packages/mcp/README.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+## Try it offline
+
+In the extracted Linux folder, find a file by name and locate a section of the US Code. The first command searches the bundled documentation. The second builds an official link without opening it. Neither needs an account or network connection.
+
+```sh
+./lss files ./docs events --limit 3 --json
+./lss search --sources law:us --no-cache --json "17 USC 107"
+```
+
+Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
+
+## Jump to a task
+
+| Goal | Guides |
+| --- | --- |
+| Find the original | [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
+| Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
+| Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
+| Search your own material | [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
+| Reuse a result | [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
+| Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
 ## Choose a starting point
 
@@ -65,7 +87,7 @@ On Linux, open **Releases** in this repository and choose **v0.4.0**. Download `
 )
 ```
 
-To build from source on any supported platform, use Rust stable and Node.js 20 or later. Both routes print a configuration with local paths and leave the agent's settings alone.
+To build from source, use Rust stable. For the agent server, also install Node.js 20 or later. Run these commands in Bash, including Git Bash on Windows. Both routes print a configuration with local paths and leave the agent's settings alone.
 
 ```sh
 git clone https://github.com/Students-of-Local/magnus
@@ -75,7 +97,9 @@ cargo build --locked --release --bin lss
 node packages/mcp/dist/cli.js --compact --print-config
 ```
 
-Merge the entry into your agent’s `mcpServers` settings. For clients with separate fields, copy `command`, `args` and `env`. Regenerate it after moving the checkout. Omit `--compact` for the full 19 tools, including crawl, research and custom sources. No global npm link is needed.
+Merge the printed entry into your agent’s `mcpServers` settings, then restart the agent. For clients with separate fields, copy `command`, `args` and `env`. Regenerate it after moving the installation. Omit `--compact` for the full profile, including crawl and research. No global npm link is needed.
+
+**Check the connection offline.** With the compact profile and the local CLI, call `search` with `{"kind":"law","query":"US 17 USC 107"}`. Expect a `law:us` result ending in `/17/107`. The current text and effective date still need verification. If the client cannot launch the server, check the absolute `LSS_BIN` path, the Node version and the [profile guide](packages/mcp/README.md).
 
 For a small context window, start with two tools.
 
@@ -423,7 +447,7 @@ The CLI returns links and access in `meta`. An unknown access value means the Hu
 
 ## Find a passage for an agent
 
-On macOS or Linux with Python 3.11+, use a local build with the YouTube and community search routes (#35 and #34). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
+On macOS or Linux with Python 3.11+, use a local debug build (`cargo build --locked --bin lss`). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
 
 ```sh
 python3 scripts/lss-scout --lss target/debug/lss --youtube --reddit rust --read async "async Rust"
@@ -869,7 +893,7 @@ lss serve --bind 127.0.0.1:8787
 
 The TypeScript package (`packages/mcp`) exports `LssClient` and exposes 19 stdio MCP tools: `search`, `answer`, `similar`, `research`, `scrape`, `extract`, `crawl`, `ingest`, `ocr`, `vector_memory`, `source_manage`, `x_search`, `reddit`, `media_find`, `download`, `scan`, `decide`, `debrid_resolve`, and `doctor`.
 
-When binding `lss serve` to a non-loopback interface, `LSS_SERVER_TOKEN` is required (constant-time Bearer auth, 2 MB body cap, strict `no-store`/`nosniff`/`no-referrer` headers).
+Keep the server on loopback for local use. Before binding to any other interface, configure `LSS_SERVER_TOKEN` and restrict network access. The stdio server works without a running HTTP service.
 
 An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studio-search/SKILL.md).
 
@@ -1003,11 +1027,13 @@ The import reports `pages` and `indexed`. Empty pages count toward the physical 
 
 ## Checks and CI
 
+Follow the [contributor setup](CONTRIBUTING.md) first. For a map of the code and the invariants to preserve, read [AGENTS.md](AGENTS.md).
+
 ```bash
 ./check.sh
 ```
 
-`./check.sh` runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --bin lss`, and `packages/mcp` `npm run typecheck && npm test`. GitHub Actions runs this suite on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+CI runs formatting, linting, Rust tests, the CLI build, SDK checks and documented agent examples on Linux, macOS and Windows. The offline evidence suite runs on Linux and macOS.
 
 ## Look up US monthly prices and indicators
 

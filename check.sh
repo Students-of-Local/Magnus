@@ -24,6 +24,9 @@ fi
 echo "==> TypeScript MCP typecheck, build & integration tests"
 (cd packages/mcp && LSS_BIN="$LSS_BIN_PATH" npm run typecheck && LSS_BIN="$LSS_BIN_PATH" npm test)
 
+echo "==> Agent quickstart examples"
+LSS_BIN="$LSS_BIN_PATH" node --test packages/mcp/test/agent-docs.test.mjs
+
 if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* && "$OSTYPE" != win32* ]]; then
   echo "==> Offline evidence imports and search"
   python3 -I scripts/check-evidence.py
