@@ -717,12 +717,29 @@ image or audio input. Search sends the query and decoded JPEG or WAV samples onl
 Use the d1-Omni-2B name or its GGUF ID or filename (Q8_0, BF16 or F16). No keys, redirects
 or proxies are used. If scoring fails or skips files, text matches keep their slots.
 
-The first eight files share eight decisions and 15 seconds after the probe. Search takes up to
+Without a frame offset, the first eight files share eight decisions and 15 seconds after the probe.
+Search takes up to
 three frames at the start, scene changes or two-second gaps, or up to three audio windows of
 at most two seconds each near the start. Video frame 1 stays local to the decoder, and
 single-frame videos are skipped. Scores of 0.70 or higher rank before text hits.
 Check `d1_probability` and `warnings`. Times locate samples and can miss the rest of an event.
 `python3 scripts/check-omni.py` uses a loopback test double after `./check.sh`.
+
+**Find a moment in a local video.** With the same local model, start at frame zero or
+jump to a later frame. Supply one video and a short description.
+
+```sh
+lss --json media find --d1 --start-frame 0 "a loose panel falling away" flight.mp4
+```
+
+For MCP, call `media_find` with `d1: true`, `startFrame: 0`, `paths: ["flight.mp4"]`
+and the description in `queryOrUrl`. Repeat with `video_window.next_frame` until it is null.
+Each call checks up to 1,800 small 16 by 16 images for visual changes and spreads up to
+eight JPEG samples across the window. Frame 1 stays out of model requests.
+Compare `selected_frames` with `scored_frames` and check warnings for incomplete coverage.
+Each hit gives the original zero-based `frame` and presentation time in microseconds (`pts_us`).
+This mode ignores filenames and captions. A brief event can fall between samples.
+Later windows decode earlier frames again and can hit the 15-second budget.
 
 ### 5. Media, archives, privacy-first downloads, and SIMD threat scanner
 

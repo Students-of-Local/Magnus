@@ -341,7 +341,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
     {
       queryOrUrl: z.string().min(1).describe("Search query or direct media URL"),
       d1: z.boolean().optional().describe("Opt in to local d1-Omni decisions on sampled images and sound. Requires paths."),
-      startFrame: z.number().int().min(0).max(2147483647).optional().describe("First video frame, zero-based. Use with like and a still."),
+      startFrame: z.number().int().min(0).max(2147483647).optional().describe("First video frame, zero-based. With d1 and one video, inspect 1800 frames and score up to 8 samples. Continue at video_window.next_frame. Also works with like and a still."),
       startMs: z.number().int().min(0).max(2147483647).optional().describe("First audio millisecond. Use with like and an audio excerpt. Overlap windows by 5000 ms."),
       like: z.boolean().optional().describe("Use queryOrUrl as a reference still for photos or video frames, or an excerpt for audio recordings."),
       paths: z.array(z.string().min(1)).min(1).max(64).optional().describe("Explicit local files. Implies local mode."),
@@ -360,8 +360,11 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
     async (args) => {
       const { startFrame, startMs } = args;
       if (startFrame !== undefined || startMs !== undefined) {
-        if (!args.like || args.d1 || (startFrame !== undefined && startMs !== undefined))
-          throw new Error("Use one local offset with like");
+        if (args.d1 && !args.like && startFrame !== undefined && startMs === undefined) {
+          if (args.paths?.length !== 1) throw new Error("A video window requires one local path");
+        } else if (!args.like || args.d1 || (startFrame !== undefined && startMs !== undefined)) {
+          throw new Error("Use one local offset with like or startFrame with d1 and one video");
+        }
       }
       if (args.paths || args.like || args.d1 || args.mode === "local") {
         if (!args.paths || (args.mode && args.mode !== "local")) throw new Error("Local mode requires paths and no remote mode");
