@@ -464,6 +464,26 @@ Each matching row keeps its kelvin value, method, reference and comment together
 
 Use this source alone. Each lookup reads one page, with a five-second gap between requests in the same process. Space separate CLI calls at least five seconds apart.
 
+## Compare analysts on resolved questions
+
+With Python 3.11 or later, pipe reviewed JSON Lines into the checkout helper. It works offline. Supply one public forecast from each analyst on each question. Use a shared cutoff and the same resolution source for each question.
+
+~~~sh
+python3 -I scripts/lss-forecasts < forecasts.jsonl
+python3 -I scripts/lss-forecasts ada < forecasts.jsonl
+~~~
+
+Try these two fictional records in `forecasts.jsonl`.
+
+~~~jsonl
+{"analyst":"ada","event":"rain","p":0.8,"outcome":1,"issued":"2025-01-01T00:00:00Z","deadline":"2025-01-02T00:00:00Z","resolved":"2025-01-03T00:00:00Z","forecast_url":"https://example.org/ada","result_url":"https://example.org/rain"}
+{"analyst":"bea","event":"rain","p":0.6,"outcome":1,"issued":"2025-01-01T00:00:00Z","deadline":"2025-01-02T00:00:00Z","resolved":"2025-01-03T00:00:00Z","forecast_url":"https://example.org/bea","result_url":"https://example.org/rain"}
+~~~
+
+Use lowercase ASCII IDs and UTC times as shown. Write probabilities from 0 to 1 with up to six decimal places and outcomes as 0 or 1. The [Brier score](https://confluence.ecmwf.int/spaces/FUG/pages/673551875/) averages squared errors. Lower is better on these questions. Always predicting 0.5 scores 0.25. Ada scores 0.04 here. Check how questions were selected and how much lead time each analyst had before drawing conclusions.
+
+The optional analyst ID includes evidence for every scored question. Only simple HTTPS hostname links are accepted. The helper never resolves hosts, visits links or verifies provenance. Check the original dates and outcomes independently. It rejects duplicates, missing coverage, late submissions and conflicting evidence. Limits are 1 MiB, 2,048 rows, 64 analysts, 128 questions and 256 KiB of output.
+
 ## Check what research actually read
 
 ```sh
