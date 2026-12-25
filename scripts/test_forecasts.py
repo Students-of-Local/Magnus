@@ -54,6 +54,12 @@ class Compare(unittest.TestCase):
         close = run(archive([row("b", p=1), row("a", p=0.999999)]))
         self.assertEqual([r["rank"] for r in close["analysts"]], [1, 2])
         self.assertEqual(close["analysts"][1]["squared_error_sum"], 1)
+        no = run(archive([row("a", p=0.9, outcome=0), row("b", p=0.2, outcome=0)]))
+        self.assertEqual(no["denominator"], 10**12)
+        self.assertEqual(
+            [(h["analyst"], h["squared_error_sum"]) for h in no["analysts"]],
+            [("b", 4 * 10**10), ("a", 81 * 10**10)],
+        )
 
     def test_mismatch(self):
         rows = [row(), row("b")]
@@ -83,9 +89,13 @@ class Compare(unittest.TestCase):
             return run(archive(row(a, issued=issued, deadline=deadline, resolved=resolved) for a in "ab"))
 
         self.assertEqual(evaluate()["events"], 1)
+        self.assertEqual(
+            evaluate(issued="2025-01-02T00:00:00Z", deadline="2025-01-02T00:00:00Z")["events"], 1
+        )
         for bad in [
             dict(issued="2025-01-03T00:00:00Z"),
             dict(issued="2025-01-03T00:00:01Z"),
+            dict(issued="2025-01-01T00:00:00Z", deadline="2025-01-04T00:00:00Z"),
             dict(issued="2025-01-03T00:00:01Z", deadline="2025-01-04T00:00:00Z"),
             dict(issued="2025-01-01"),
             dict(resolved="2025-01-06T00:00:00Z"),
@@ -110,6 +120,10 @@ class Compare(unittest.TestCase):
         for bad in bad_rows + [row(outcome=True), row(outcome=1.0), row(event=0.3)]:
             with self.assertRaises(ValueError):
                 run(archive([bad, row("b")]))
+        for suffix in ("test", "example"):
+            for key in ("forecast_url", "result_url"):
+                with self.assertRaises(ValueError):
+                    run(archive(row(a, **{key: "https://archive." + suffix + "/page"}) for a in ("a", "b")))
         for invalid in [b"{", b"\xff", archive([row(), row("b")]).replace(b'"p":', b'"p":0,"p":')]:
             with self.assertRaises(ValueError):
                 run(invalid)
@@ -123,7 +137,7 @@ class Compare(unittest.TestCase):
         self.assertEqual(len(run(panel(64, 1))["analysts"]), 64)
         padded = panel(2, 1).rstrip().ljust(lib["LIMIT"])
         self.assertEqual(run(padded)["events"], 1)
-        for extra in [raw + archive([row()]), panel(2, 129), panel(65, 1), padded + b" "]:
+        for extra in [raw + archive([row()]), panel(2, 129), panel(65, 1), panel(41, 50), padded + b" "]:
             with self.assertRaises(ValueError):
                 run(extra)
         limit = lib["OUTPUT"]
