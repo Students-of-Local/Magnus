@@ -278,6 +278,32 @@ def instant(value):
     return micros(dt)
 
 
+def newest_matches(db, pattern, limit):
+    """Return exact candidates or None to use the full search in the same snapshot."""
+    sample = [i for i, in db.execute(
+        "SELECT rowid FROM words WHERE words MATCH ? ORDER BY rowid LIMIT 65", (pattern,))]
+    if len(sample) < 65:
+        return sample
+
+    recent = [i for i, in db.execute(
+        "SELECT seq FROM photos ORDER BY utc DESC,id LIMIT ?", (4 * limit,))]
+    if not recent:
+        return []
+    low, high = min(recent), max(recent)
+    if high - low <= 4096:
+        rows = db.execute("SELECT rowid FROM words WHERE words MATCH ? AND rowid BETWEEN ? AND ?",
+                          (pattern, low, high))
+    else:
+        slots = ",".join("?" for _ in recent)
+        rows = db.execute(f"SELECT rowid FROM words WHERE words MATCH ? AND rowid IN ({slots})",
+                          [pattern, *recent])
+    matched = {i for i, in rows}
+    # Import order can differ from capture order. Only count hits in the
+    # actual newest prefix. Everything outside it sorts behind these hits.
+    result = [i for i in recent if i in matched][:limit]
+    return result if len(result) == limit else None
+
+
 def find(db, args):
     where, params, distance = [], [], "NULL"
     if args.text is not None:
@@ -335,6 +361,13 @@ def find(db, args):
         where.append("km(lat,lon)<=?")
         params.append(km)
     require(1 <= args.limit <= 50)
+    if args.text is not None and len(terms) == 1 and len(where) == 1 and db.in_transaction:
+        candidates = newest_matches(db, params[0], args.limit)
+        if candidates is not None:
+            if not candidates:
+                return dict(hits=[])
+            slots = ",".join("?" for _ in candidates)
+            where, params = [f"seq IN ({slots})"], candidates
     sql = f"SELECT info,lat,lon,{distance} AS distance FROM photos"
     if where:
         sql += " WHERE " + " AND ".join(where)
