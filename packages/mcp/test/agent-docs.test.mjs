@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -125,6 +125,12 @@ test("printed paths keep the selected executable when the agent changes director
     ...input, LSS_PRIVATE_TOR_PORT: "9150"
   }, ["--private-search"]).env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
   assert.deepEqual(printEntry(script, folder, { LSS_BIN: "ms" }).env, { LSS_BIN: "ms" });
+  if (process.platform !== "win32") {
+    for (const suffix of ["/", "/."]) {
+      const invalid = printEntry(script, folder, { LSS_BIN: "./ms" + suffix }).env.LSS_BIN;
+      assert.equal(invalid, binary + suffix);
+    }
+  }
   await checkCitation(entry, folder);
 });
 
@@ -142,11 +148,11 @@ test("Linux bundle detection stays within the distribution", {
   cpSync(path.join(root, "packages/mcp/dist"), path.join(pkg, "dist"), { recursive: true });
   copyFileSync(path.join(root, "packages/mcp/package.json"), path.join(pkg, "package.json"));
   symlinkSync(path.join(root, "packages/mcp/node_modules"), path.join(pkg, "node_modules"), "dir");
-  writeFileSync(binary, "This file must never run.", { mode: 0o700 });
+  writeFileSync(binary, '#!/bin/sh\n: > "$0.ran"\nexit 1\n', { mode: 0o700 });
   writeFileSync(guide, "Unrelated guide");
   assert.equal(printed(), "lss");
   const other = path.join(folder, "other.md");
-  writeFileSync(other, marker + "\n");
+  writeFileSync(other, "preface\n".repeat(1200) + marker + "\n");
   rmSync(guide);
   symlinkSync(other, guide);
   assert.equal(printed(), "lss");
@@ -159,6 +165,7 @@ test("Linux bundle detection stays within the distribution", {
   renameSync(unrelated, pkg);
   assert.equal(printed({ LSS_BIN: "lss" }), "lss");
   assert.equal(printed({ LSS_BIN: cli }), cli);
+  assert.equal(existsSync(binary + ".ran"), false);
   chmodSync(binary, 0o600);
   assert.equal(printed(), "lss");
   rmSync(binary);

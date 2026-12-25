@@ -23,10 +23,11 @@ function bundledBinary(): string | undefined {
     accessSync(binary, constants.X_OK);
     const fd = openSync(guide, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!fstatSync(fd).isFile()) return;
-      const buf = Buffer.alloc(8192);
-      const bytes = readSync(fd, buf);
-      if (buf.toString("utf8", 0, bytes).split(/\r?\n/).includes(marker)) return binary;
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size > 64 * 1024) return;
+      const buf = Buffer.alloc(info.size);
+      if (readSync(fd, buf) !== buf.length) return;
+      if (buf.toString("utf8").split(/\r?\n/).includes(marker)) return binary;
     } finally {
       closeSync(fd);
     }
@@ -42,8 +43,9 @@ function configBinary(): string {
       return /[\\/]|^[a-z]:/i.test(binaryPath) ? resolve(binaryPath) : binaryPath;
     }
     if (!binaryPath.includes("/") || isAbsolute(binaryPath)) return binaryPath;
-    // Keep ".." after symlinks meaningful to the OS.
-    return binaryPath.split("/").includes("..") ? process.cwd() + "/" + binaryPath : resolve(binaryPath);
+    // Lexical normalization can erase a required directory or cross a symlink.
+    const cwd = process.cwd();
+    return (cwd === "/" ? cwd : cwd + "/") + binaryPath.replace(/^\.\//, "");
   }
   const selected = resolveLssBinary();
   return selected === "lss" ? bundledBinary() ?? selected : selected;
