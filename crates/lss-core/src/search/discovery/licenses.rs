@@ -4,9 +4,9 @@ pub(crate) const SOURCE: &str = "builtin:licenses";
 pub(super) const URL: &str = "https://spdx.org/licenses/licenses.json";
 
 pub(super) fn valid(q: &str) -> bool {
-    q.len() <= 120
+    q.len() <= 256
         && q.chars().any(char::is_alphanumeric)
-        && q.chars().all(|c| c.is_alphanumeric() || " .-+".contains(c))
+        && !q.chars().any(char::is_control)
         && !q
             .split_whitespace()
             .any(|w| matches!(w, "OR" | "AND" | "WITH"))
@@ -45,11 +45,12 @@ pub(super) fn parse(q: &str, data: &Value) -> Option<Vec<SearchHit>> {
         let matched = id.eq_ignore_ascii_case(q);
         if !matched {
             let label = format!("{id} {name}").to_lowercase();
-            if !words.split_whitespace().all(|part| {
-                label
-                    .split(|c: char| !c.is_alphanumeric() && !".+".contains(c))
-                    .any(|word| word == part)
-            }) {
+            let split = |c: char| !c.is_alphanumeric() && !".+".contains(c);
+            if !words
+                .split(split)
+                .filter(|t| !t.is_empty())
+                .all(|part| label.split(split).any(|word| word == part))
+            {
                 continue;
             }
         }
@@ -119,12 +120,27 @@ mod tests {
         assert!(parse("MIT", &data).is_none());
     }
 
+    #[test]
+    fn full_name_punctuation_is_searchable() {
+        for name in [
+            r#"BSD 3-Clause Clear License"#,
+            r#"BSD 3-Clause "New" or "Revised" License"#,
+            "Open License (v1.0)",
+        ] {
+            let mut data = list();
+            data["licenses"][0]["name"] = json!(name);
+            assert!(valid(name));
+            assert_eq!(parse(name, &data).unwrap()[0].meta["license_id"], "MIT-0");
+        }
+    }
+
     #[tokio::test]
     async fn pinned_catalog_only() {
         for (location, status, size, ok) in [
             (URL, 200, 0, true),
             ("https://example.org", 200, 0, false),
             (URL, 302, 0, false),
+            (URL, 200, 1_000_000, true),
             (URL, 200, 1_000_001, false),
         ] {
             let hits = search(SOURCE, "MIT", 1, async |url| {
@@ -134,7 +150,9 @@ mod tests {
                     status,
                     content_type: "application/json".into(),
                     bytes: if size > 0 {
-                        vec![b' '; size]
+                        let mut bytes = list().to_string().into_bytes();
+                        bytes.resize(size, b' ');
+                        bytes
                     } else {
                         list().to_string().into_bytes()
                     },

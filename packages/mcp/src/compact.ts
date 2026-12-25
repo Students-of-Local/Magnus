@@ -170,13 +170,69 @@ async function captions(client: LssClient, url: string, language: string, find: 
   }
 }
 
+// Match the code directory in law_sites.rs. A US section is served by GovInfo.
+const jurisdictions: Record<string, [string, string]> = {
+  al: ["Alabama", "alison.legislature.state.al.us"],
+  ak: ["Alaska", "www.akleg.gov"],
+  az: ["Arizona", "www.azleg.gov"],
+  ar: ["Arkansas", "www.arkleg.state.ar.us"],
+  ca: ["California", "leginfo.legislature.ca.gov"],
+  co: ["Colorado", "leg.colorado.gov"],
+  ct: ["Connecticut", "www.cga.ct.gov"],
+  de: ["Delaware", "delcode.delaware.gov"],
+  dc: ["District of Columbia", "code.dccouncil.gov"],
+  fl: ["Florida", "www.leg.state.fl.us"],
+  ga: ["Georgia", "law.georgia.gov"],
+  hi: ["Hawaii", "www.capitol.hawaii.gov"],
+  id: ["Idaho", "legislature.idaho.gov"],
+  il: ["Illinois", "www.ilga.gov"],
+  in: ["Indiana", "iga.in.gov"],
+  ia: ["Iowa", "www.legis.iowa.gov"],
+  ks: ["Kansas", "www.kslegislature.gov"],
+  ky: ["Kentucky", "apps.legislature.ky.gov"],
+  la: ["Louisiana", "legis.la.gov"],
+  me: ["Maine", "legislature.maine.gov"],
+  md: ["Maryland", "mgaleg.maryland.gov"],
+  ma: ["Massachusetts", "malegislature.gov"],
+  mi: ["Michigan", "www.legislature.mi.gov"],
+  mn: ["Minnesota", "www.revisor.mn.gov"],
+  ms: ["Mississippi", "www.sos.ms.gov"],
+  mo: ["Missouri", "revisor.mo.gov"],
+  mt: ["Montana", "www.legmt.gov"],
+  ne: ["Nebraska", "nebraskalegislature.gov"],
+  nv: ["Nevada", "www.leg.state.nv.us"],
+  nh: ["New Hampshire", "www.gencourt.state.nh.us"],
+  nj: ["New Jersey", "lis.njleg.state.nj.us"],
+  nm: ["New Mexico", "nmonesource.com"],
+  ny: ["New York", "www.nysenate.gov"],
+  nc: ["North Carolina", "www.ncleg.gov"],
+  nd: ["North Dakota", "ndlegis.gov"],
+  oh: ["Ohio", "codes.ohio.gov"],
+  ok: ["Oklahoma", "www.oklegislature.gov"],
+  or: ["Oregon", "www.oregonlegislature.gov"],
+  pa: ["Pennsylvania", "www.palegis.us"],
+  ri: ["Rhode Island", "webserver.rilegislature.gov"],
+  sc: ["South Carolina", "www.scstatehouse.gov"],
+  sd: ["South Dakota", "sdlegislature.gov"],
+  tn: ["Tennessee", "wapp.capitol.tn.gov"],
+  tx: ["Texas", "statutes.capitol.texas.gov"],
+  ut: ["Utah", "le.utah.gov"],
+  vt: ["Vermont", "legislature.vermont.gov"],
+  va: ["Virginia", "law.lis.virginia.gov"],
+  wa: ["Washington", "app.leg.wa.gov"],
+  wv: ["West Virginia", "code.wvlegislature.gov"],
+  wi: ["Wisconsin", "docs.legis.wisconsin.gov"],
+  wy: ["Wyoming", "www.wyoleg.gov"],
+  us: ["United States", "uscode.house.gov"],
+};
+
 async function legal(client: LssClient, kind: "law" | "licenses", query: string) {
   let source = "builtin:licenses";
   if (kind === "law") {
     const parts = /^([a-zA-Z]{2})\s+([^\s-].*)$/u.exec(query);
     const code = parts?.[1]?.toLowerCase();
     if (!code || !parts?.[2]?.trim() ||
-      !"al ak az ar ca co ct de dc fl ga hi id il in ia ks ky la me md ma mi mn ms mo mt ne nv nh nj nm ny nc nd oh ok or pa ri sc sd tn tx ut vt va wa wv wi wy us".split(" ").includes(code))
+      !Object.hasOwn(jurisdictions, code))
       return failure("Use a US state, DC or US code followed by a citation, directory or topic.");
     query = parts[2].trim();
     source = "law:" + code;
@@ -188,7 +244,10 @@ async function legal(client: LssClient, kind: "law" | "licenses", query: string)
     let evidence;
     if (kind === "law") {
       const jurisdiction = h.meta?.jurisdiction;
-      if (typeof jurisdiction !== "string" || !jurisdiction || h.meta?.verified_in_force !== false
+      const code = source.slice(4), site = jurisdictions[code], url = new URL(h.url);
+      if (!site || jurisdiction !== site[0] || url.protocol !== "https:" || url.username || url.password || url.port ||
+        (url.hostname !== site[1] && !(code === "us" && url.hostname === "www.govinfo.gov" && url.pathname.startsWith("/link/uscode/"))) ||
+        h.meta?.verified_in_force !== false
         || !["legal_locator","legal_lead"].includes(h.category)) continue;
       evidence = { jurisdiction, category: h.category, verified_in_force: false };
     } else {

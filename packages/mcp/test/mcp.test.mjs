@@ -598,7 +598,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           url: law ? "https://www.govinfo.gov/link/uscode/17/107" : "https://spdx.org/licenses/MIT.html",
           meta: law ? { jurisdiction:"United States", verified_in_force:false } :
             { license_id:"MIT", list_version:"3.29.0", deprecated:false } };
-        res.end(JSON.stringify({ diagnostics:[{source,ok:true}], hits:[row, { ...row, source:"wrong" },
+        res.end(JSON.stringify({ diagnostics:[{source,ok:true}], hits:[row, { ...row, source:"wrong" }, { ...row, url:"https://example.org/" },
+          { ...row,meta:law ? {...row.meta,jurisdiction:"Ohio"} : {...row.meta,license_id:"OTHER"} },
           { ...row, url:"https://example.com/",meta:{ ...row.meta, verified_in_force:true } }] }));
         return;
       }
