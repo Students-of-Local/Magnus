@@ -40,6 +40,20 @@ const catalogs = {
   workflows: /^https:\/\/github\.com\/actions\/starter-workflows\/blob\/[a-f0-9]{40}\/(?:automation|ci|code-scanning|deployments|pages)\/[A-Za-z0-9][\w.-]{0,99}\.yml$/,
 };
 
+function priceRequest(query: string) {
+  const [, key, month] = /^(.+?)(?: (\d{4}-(?:0[1-9]|1[0-2])))?$/.exec(query.toLowerCase()) ?? [];
+  const base = "US city average, not seasonally adjusted";
+  const entry = [
+    ["eggs", "APU0000708111", "USD/dozen"],
+    ["milk", "APU0000709112", "USD/gallon"],
+    ["bread", "APU0000702111", "USD/lb"],
+    ["gasoline|gas", "APU000074714", "USD/gallon"],
+    ["cpi|cpi-u|consumer price index", "CUUR0000SA0", "index (1982-84=100)"],
+    ["unemployment|unemployment rate", "LNS14000000", "percent", "US, seasonally adjusted"],
+  ].find(([keys]) => key && keys?.split("|").includes(key));
+  return entry && { id: entry[1], unit: entry[2], basis: entry[3] ?? base, month };
+}
+
 function standardMatches(query: string, url: string) {
   const q = query.trim();
   const rfc = /^rfc\s*([1-9]\d{0,4})$/i.exec(q);
@@ -192,6 +206,9 @@ export function compactTools(server: McpServer, client: LssClient) {
               || (terms && !terms.split(/\s+/).every(s => /^[\p{L}\p{N}_.-]+$/u.test(s) && /[\p{L}\p{N}]/u.test(s)
                   && !/^(?:-|(?:AND|OR|NOT)$)/i.test(s)))) return failure("Use owner/repo with optional plain words.");
         }
+        const price = kind === "prices" ? priceRequest(query) : undefined;
+        if (kind === "prices" && !price)
+          return failure("Choose eggs, milk, bread, gasoline, CPI or unemployment, optionally followed by YYYY-MM.");
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
@@ -206,10 +223,16 @@ export function compactTools(server: McpServer, client: LssClient) {
           const matches = (title: string) => Number(normalize(title).includes(phrase));
           res.hits.sort((a, b) => matches(b.title) - matches(a.title));
         }
+        const seenMonths = new Set<string>();
+        if (price) {
+          const period = (h: typeof res.hits[number]) => typeof h.meta?.period === "string" ? h.meta.period : "";
+          if (res.hits.length > 12) return failure("Too many price observations.");
+          res.hits.sort((a, b) => period(b).localeCompare(period(a)));
+        }
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
         for (const h of res.hits.slice(0, 12)) {
-          if (hits.length === 5) break;
+          if (!price && hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
@@ -278,27 +301,23 @@ export function compactTools(server: McpServer, client: LssClient) {
                 return [[key, value]];
               }),
           ) : {};
-          if (kind === "prices") {
+          if (price) {
             const data = z.object({
-              series_id: z.string().regex(/^(?:APU0000(?:708111|709112|702111|74714)|CUUR0000SA0|LNS14000000)$/),
-              period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), value: z.string().regex(/^\d+(?:\.\d+)?$/).max(24),
-              unit: z.string().max(40), basis: z.string().max(100), footnotes: z.array(z.string().max(240)).max(10),
+              series_id: z.string(), period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+              value: z.string().regex(/^\d+(?:\.\d+)?$/).max(24),
+              unit: z.string(), basis: z.string(), footnotes: z.array(z.string().max(240)).max(10),
               data_url: z.string(),
             }).safeParse(h.meta);
             if (h.source !== selected[0] || !data.success) continue;
-            const [, term, requested] = /^(.+?)(?: (\d{4}-\d{2}))?$/.exec(query.trim().toLowerCase()) ?? [];
-            const series = new Map([
-              ["eggs","APU0000708111"], ["milk","APU0000709112"], ["bread","APU0000702111"],
-              ["gasoline","APU000074714"], ["gas","APU000074714"], ["cpi","CUUR0000SA0"],
-              ["cpi-u","CUUR0000SA0"], ["consumer price index","CUUR0000SA0"],
-              ["unemployment","LNS14000000"], ["unemployment rate","LNS14000000"],
-            ]);
-            const {series_id, period, data_url} = data.data;
+            const {series_id, period, data_url, unit, basis} = data.data;
             const [year, month] = period.split("-");
-            if (!term || series.get(term) !== series_id || (requested && requested !== period) ||
-                period > new Date().toISOString().slice(0,7) ||
+            if (series_id !== price.id || unit !== price.unit || basis !== price.basis ||
+                (price.month && price.month !== period) || period > new Date().toISOString().slice(0,7) ||
                 data_url !== "https://api.bls.gov/publicAPI/v1/timeseries/data/" + series_id ||
                 h.url !== data_url + `#:~:text=%22year%22%3A%22${year}%22%2C%22period%22%3A%22M${month}%22`) continue;
+            if (seenMonths.has(period)) return failure("Duplicate price observations. Check the source.");
+            seenMonths.add(period);
+            if (hits.length === 5) continue;
             Object.assign(details, data.data);
           }
           const hub = kind?.startsWith("hf_");
