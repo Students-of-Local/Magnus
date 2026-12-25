@@ -60,6 +60,7 @@ const sources = {
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
   goodreads: ["builtin:goodreads"],
+  prs: ["builtin:prs"], tests: ["builtin:tests"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
@@ -161,24 +162,32 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Public leads. Choose kind, editions or siteLanguage. Verify sources.",
+  server.tool("search", "Public leads. Pick kind, editions or siteLanguage. Verify.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site language (ja)"),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics (en:ja)") },
+        .describe("prs/tests: owner/repo words. us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
       if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
+        if (repo !== undefined) {
+          const terms = query.slice(repo.length + 1).trim();
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[\w.-]{1,100}$/.test(repo) || /-\/|\/\.{1,2}$/.test(repo)
+              || Buffer.byteLength(terms) > 200 || /[\uFEFF]/.test(query)
+              || (terms && !terms.split(/\s+/).every(s => /^[\p{L}\p{N}_.-]+$/u.test(s) && /[\p{L}\p{N}]/u.test(s)
+                  && !/^(?:-|(?:AND|OR|NOT)$)/i.test(s)))) return failure("Use owner/repo with optional plain words.");
+        }
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast && !kind ? 1200 : catalog || kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -209,6 +218,18 @@ export function compactTools(server: McpServer, client: LssClient) {
                 /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
           }
           const blob = h.meta?.blob_sha;
+          if (repo) {
+            const prefix = "https://github.com/" + repo + "/";
+            if (h.source !== selected[0] || !h.url.startsWith(prefix)) continue;
+            const suffix = h.url.slice(prefix.length);
+            if (kind === "tests") {
+              if (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob) || !/^blob\/[a-f0-9]{40}\/[^?#\\\s]+$/.test(suffix)
+                  || new URL(h.url).href !== h.url || /%2f|%5c/i.test(suffix)
+                  || /[\u0000-\u001f\u007f\\]/.test(h.title) || h.title.split("/").some(s => !s || s === "." || s === "..")) continue;
+              try { if (decodeURIComponent(suffix.slice(46)) !== h.title) continue; } catch { continue; }
+            } else if (!/^pull\/[1-9]\d*$/.test(suffix) || suffix !== "pull/" + h.meta?.number ||
+              !Number.isSafeInteger(h.meta?.number) || !z.enum(["open", "merged", "closed"]).safeParse(h.meta?.state).success) continue;
+          }
           if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
             (kind === "standards" && !standardMatches(query, h.url)) ||
             (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
@@ -225,7 +246,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = kind === "us_help" ? {} : opportunity ? {
+          const details = kind === "tests" ? { path: h.title, blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -276,11 +297,11 @@ export function compactTools(server: McpServer, client: LssClient) {
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
   let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
-  server.tool("read", "Public URL. manual: vehicle topic. find: text (+captions on YouTube). links: words or *. cursor: next.",
+  server.tool("read", "Public URL. manual: car topic. find: text or captions. links: words or *. cursor: next.",
     { url: readUrl, cursor: z.string().max(60).optional(),
       links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
       find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
-      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language (en)") },
+      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("en") },
     async ({ url, cursor, links, find, manual: topic, captions: language }) => {
       if (topic) return cursor !== undefined || links || find || language ? failure("Use manual alone with the URL.") : manual(client, url, topic);
       if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");
