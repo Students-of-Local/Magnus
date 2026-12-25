@@ -1745,6 +1745,96 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
   }
 });
 
+test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const audit = path.join(dir, "audit");
+  writeFileSync(audit, `#!/bin/sh
+exec "$AUDIT_PYTHON" -I -c '
+import os, sys
+def reject(event, args):
+    if event.startswith(("socket.", "subprocess.", "os.system")):
+        os._exit(67)
+sys.addaudithook(reject)
+assert sys.argv[1:3] == ["-I", "-c"]
+start = sys.argv[3]
+del sys.argv[1:4]
+exec(start)
+' "$@"
+`, { mode: 0o700 });
+  const env = { ...process.env, AUDIT_PYTHON: process.env.LSS_LOCAL_PYTHON || "python3", LSS_LOCAL_PYTHON: audit };
+  assert.equal(spawnSync(audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
+  const run = (obj, ok = true) => {
+    const input = typeof obj === "string" ? obj : JSON.stringify(obj);
+    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
+    assert.equal(p.signal, null);
+    assert.equal(p.status, ok ? 0 : 2);
+    assert.equal(p.stderr, "");
+    assert.ok(Buffer.byteLength(p.stdout) <= 32768);
+    assert.doesNotMatch(p.stdout, /PRIVATE|https?:|script>/i);
+    const report = JSON.parse(p.stdout);
+    if (ok) assert.match(report.safety_notice, /UNTRUSTED/);
+    else assert.deepEqual(Object.keys(report), ["error"]);
+    return report;
+  };
+  const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
+  const a = { url: "https://A.pages.dev./PRIVATE?k=PRIVATE", schema: org("News", "https://b.pages.dev/"),
+    expected_host: "other.example", package_json: { dependencies: { "@org/demo": "PRIVATE", rust: "git+https://PRIVATE" },
+      scripts: { test: "PRIVATE" }, devDependencies: { PRIVATE: "*" } } };
+  const b = { url: "https://b.pages.dev", schema: org("news") };
+  const c = { url: "https://a.pages.dev/PRIVATE?k=PRIVATE", schema: org("Other") };
+  const result = run({ sites: [a, b, c, { url: "https://pages.dev.example" }] });
+  assert.deepEqual(result.sites[0].declared_dependencies, ["@org/demo", "rust"]);
+  assert.equal(result.sites[0].host, "a.pages.dev");
+  assert.equal(result.sites[0].platform_hint, "Cloudflare Pages");
+  assert.deepEqual(result.sites[0].review, ["unexpected_host"]);
+  assert.equal(result.sites[3].platform_hint, null);
+  assert.deepEqual(result.comparisons[0], { records: [1, 2], evidence: ["same_claimed_publisher", "same_claimed_parent", "same_as_first_to_second"] });
+  assert.deepEqual(result.comparisons[1], { records: [1, 3], evidence: ["conflicting_claimed_publisher"] });
+  assert.deepEqual(run({ sites: [{ ...a, schema: { publisher: { name: "News", url: b.url } } }, b] }).comparisons[0].evidence,
+    ["same_claimed_publisher", "publisher_link_first_to_second"]);
+  const sample = { url: "https://alpha.pages.dev", schema: { publisher: { name: "Example News",
+    parentOrganization: { name: "Example Group" }, url: "https://news.example", sameAs: [b.url] } } };
+  const reasons = expected_host => run({ sites: [{ ...sample, expected_host }] }).sites[0].review;
+  assert.deepEqual(reasons("NEWS.example."), ["unexpected_host", "external_publisher_host"]);
+  assert.deepEqual(reasons("other.example"), ["unexpected_host", "external_publisher_host", "unexpected_publisher_host"]);
+  assert.deepEqual(reasons("alpha.pages.dev"), ["external_publisher_host", "unexpected_publisher_host"]);
+  const profile = { url: "https://news.example", schema: { publisher: { name: "News",
+    url: "https://github.com/PRIVATE", sameAs: "https://GITHUB.com./PRIVATE" } } };
+  for (const variant of ["/other", "/private", "/PRIVATE?another", "/PRIVATE#another", ""]) {
+    assert.deepEqual(run({ sites: [profile, { url: "https://github.com" + variant }] }).comparisons, []);
+  }
+  assert.deepEqual(run({ sites: [profile, { url: "https://github.com/PRIVATE" }] }).comparisons,
+    [{ records: [1, 2], evidence: ["same_as_first_to_second", "publisher_link_first_to_second"] }]);
+  const [root, misleading] = run({ sites: [{ url: "https://pages.dev" }, { url: "https://notpages.dev" }] }).sites;
+  assert.equal(root.platform_hint, "Cloudflare Pages");
+  assert.equal(misleading.platform_hint, null);
+  assert.deepEqual(misleading.review, ["publisher_missing"]);
+  assert.equal(misleading.claimed_publisher, undefined);
+  const cafe = { url: b.url, schema: org("Café") };
+  assert.deepEqual(run({ sites: [cafe, { ...cafe, schema: org("Cafe\u0301") }] }).comparisons, []);
+  assert.ok(run({ sites: [cafe, { url: a.url, schema: org("Cafe\u0301") }] }).comparisons[0].evidence.includes("same_claimed_publisher"));
+  const row = { url: b.url };
+  for (const extra of [{ ["\ud800"]: 1 }, { note: "\ud800" }]) run({ sites: [{ ...row, schema: extra }] }, false);
+  assert.deepEqual(run({ sites: [row, { url: c.url }] }).comparisons, []);
+  assert.deepEqual(run({ sites: [row, { ...row, url: "https://B.pages.dev." }] }).comparisons, []);
+  const valid = JSON.stringify({ sites: [row] });
+  run(valid.padEnd(262144));
+  const pkg = n => ({ ...row, package_json: { dependencies: Object.fromEntries(Array.from({ length: n }, (_, i) => ["long-library-package" + i, "*"])) } });
+  run({ sites: [pkg(128)] });
+  run({ sites: Array(12).fill(row) });
+  const nested = n => ({ sites: [{ ...row, schema: { extra: JSON.parse("[".repeat(n) + "]".repeat(n)) } }] });
+  run(nested(12));
+  run(nested(13), false);
+  for (const site of [{ url: "https://PRIVATE@a.example" }, { url: "https://PRIVATE%40a.example" },
+    { ...row, package_json: { dependencies: { "https://PRIVATE": "*" } } }, pkg(129),
+    { ...row, schema: org("<script>PRIVATE</script>") }, { ...row, schema: org("News", "file:///PRIVATE") }])
+    run({ sites: [site] }, false);
+  for (const bad of [valid.padEnd(262145), '{"sites":[],"sites":[{"url":"https://PRIVATE.example"}]}',
+    { sites: Array(13).fill(row) }, { sites: Array(12).fill(pkg(128)) }]) run(bad, false);
+});
+
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
