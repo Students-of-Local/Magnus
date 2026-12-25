@@ -4,6 +4,7 @@ pub(super) mod books;
 pub(super) mod catalogs;
 mod hub;
 pub(super) mod inventory;
+pub(super) mod licenses;
 pub(super) mod opportunities;
 pub(super) mod phase;
 pub(super) mod pinpoint;
@@ -31,6 +32,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
     raw.iter().any(|s| {
         let source = s.trim().to_ascii_lowercase();
         matches!(source.as_str(), RECENT | NEWS | PLACES)
+            || source.starts_with(licenses::SOURCE)
             || catalogs::selected(&source)
             || opportunities::selected(&source)
             || source.starts_with(phase::SOURCE)
@@ -51,6 +53,14 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if source.starts_with(licenses::SOURCE)
+        && (source != licenses::SOURCE || !licenses::valid(query))
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use one SPDX ID or plain license name.".into(),
+        });
+    }
     if opportunities::selected(&source) && opportunities::request(&source, query).is_none() {
         return Err(LssError::InvalidArgument { field: "query".into(),
             message: "Use a public topic up to 160 bytes. For an Ashby board use its slug | job keywords.".into() });
@@ -187,6 +197,16 @@ pub(super) async fn search_with_index(
         provider: source.into(),
         message: "Unavailable or inconsistent public records.".into(),
     };
+    if source == licenses::SOURCE {
+        let body = fetch(licenses::URL.into()).await.map_err(|_| invalid())?;
+        if body.status != 200 || body.final_url != licenses::URL || body.bytes.len() > 1_000_000 {
+            return Err(invalid());
+        }
+        let data: Value = serde_json::from_slice(&body.bytes).map_err(|_| invalid())?;
+        let mut hits = licenses::parse(query, &data).ok_or_else(invalid)?;
+        hits.truncate(limit);
+        return Ok(hits);
+    }
     if source == symbols::SOURCE {
         return inventory::lookup(query, limit, reuse, fetch).await;
     }

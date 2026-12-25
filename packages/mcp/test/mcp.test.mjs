@@ -600,6 +600,19 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           hits: [...Array(6).fill(other), { ...other, title: "APOLLO  11 liftoff" }] }));
         return;
       }
+      if (body.query === "17 USC 107" || body.query === "MIT") {
+        const law = body.query === "17 USC 107";
+        const source = law ? "law:us" : "builtin:licenses";
+        assert.deepEqual(body.sources, [source]);
+        const row = { source, title: body.query, snippet: "Check", category: law ? "legal_locator" : "license_record",
+          url: law ? "https://www.govinfo.gov/link/uscode/17/107" : "https://spdx.org/licenses/MIT.html",
+          meta: law ? { jurisdiction:"United States", verified_in_force:false } :
+            { license_id:"MIT", list_version:"3.29.0", deprecated:false } };
+        res.end(JSON.stringify({ diagnostics:[{source,ok:true}], hits:[row, { ...row, source:"wrong" }, { ...row, url:"https://example.org/" },
+          { ...row,meta:law ? {...row.meta,jurisdiction:"Ohio"} : {...row.meta,license_id:"OTHER"} },
+          { ...row, url:"https://example.com/",meta:{ ...row.meta, verified_in_force:true } }] }));
+        return;
+      }
       if (body.query === "lecture") {
         assert.deepEqual(body.sources, ["builtin:youtube-fast"]);
         assert.equal(body.source_timeout_ms, 3000);
@@ -767,6 +780,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(site.omitted, 3);
     assert.equal(site.hits[0].title.length, 130);
     assert.equal(budgets.length, 4);
+    const beforeLaw = requests;
+    for (const query of ["XX directory","17 USC 107","OH"]) await call("search",{kind:"law",query},true);
+    assert.equal(requests,beforeLaw);
+    const law = (await call("search",{kind:"law",query:"US 17 USC 107"})).hits;
+    assert.equal(law.length,1);
+    assert.equal(law[0].verified_in_force,false);
+    const license = (await call("search",{kind:"licenses",query:"MIT"})).hits;
+    assert.equal(license.length,1);
+    assert.equal(license[0].license_id,"MIT");
     const quick = await call("search", { query: "lecture", kind: "video", fast: true });
     assert.equal(quick.hits[0].duration_secs, 3601);
     assert.equal(quick.hits[0].author, "Teacher");
