@@ -79,6 +79,7 @@ const sources = {
   archives: ["archive", "loc", "documentcloud"],
   uk_records: ["builtin:uk-records"],
   scans: ["builtin:scans"],
+  prices: ["builtin:prices"],
 };
 const sampleLimit = 160000;
 
@@ -277,6 +278,17 @@ export function compactTools(server: McpServer, client: LssClient) {
                 return [[key, value]];
               }),
           ) : {};
+          if (kind === "prices") {
+            const data = z.object({
+              series_id: z.string().regex(/^(?:APU0000(?:708111|709112|702111|74714)|CUUR0000SA0|LNS14000000)$/),
+              period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), value: z.string().regex(/^\d+(?:\.\d+)?$/).max(24),
+              unit: z.string().max(40), basis: z.string().max(100), footnotes: z.array(z.string().max(240)).max(10),
+              data_url: z.string(),
+            }).safeParse(h.meta);
+            if (h.source !== selected[0] || !data.success || h.url !== "https://data.bls.gov/timeseries/" + data.data.series_id ||
+                data.data.data_url !== "https://api.bls.gov/publicAPI/v1/timeseries/data/" + data.data.series_id) continue;
+            Object.assign(details, data.data);
+          }
           const hub = kind?.startsWith("hf_");
           const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
             typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
