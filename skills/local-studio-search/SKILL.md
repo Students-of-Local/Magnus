@@ -17,7 +17,7 @@ Check which tools the host exposes. Keep private queries, paths and file content
 - **Private MCP** offers only `private_search`. Use the operator's trusted Tor listener. Stop on route failure. Never retry over a public connection or promise anonymity.
 - **Local** uses only approved resources. For `local_find` use the assigned resource ID. Without a grant, ask for the specific file or index. Never send local results to a provider as a fallback.
 
-No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. See the repository README for agent setup. No global npm command is required.
+No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. Use the repository README’s `--compact --print-config` command for bundles and source builds. The older `lss setup --mcp` expects a global entry point.
 
 ## Search, narrow, verify
 

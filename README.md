@@ -19,7 +19,7 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 ./lss search --sources law:us --no-cache --json "17 USC 107"
 ```
 
-Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `.\target\release\lss.exe` for `./lss`. The reference below uses `lss` for the same executable.
+Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
 ## Jump to a task
 

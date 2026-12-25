@@ -25,9 +25,23 @@ function example(text) {
   return args;
 }
 
-test("agent guides agree on one offline request and link to existing sections", () => {
-  for (const text of [readme, skill, sdk]) example(text);
-  assert.throws(() => example('`{"kind":"law","query":"US 17 USC 107","extra":true}`'));
+function preflight(guides) {
+  for (const text of guides) {
+    assert.doesNotMatch(text, /\bmcp\s+add\b[^\n]*\blocal-studio-search-mcp\b/i, "Stale global registration");
+  }
+  return guides.map(example)[0];
+}
+const guides = [readme, skill, sdk];
+const request = preflight(guides);
+test("all three guides reject stale registration and extra fields before launch", () => {
+  for (const guide of guides) {
+    const replace = updated => guides.map(text => text === guide ? updated : text);
+    assert.throws(() => preflight(replace(guide + "\nhost mcp add search -- local-studio-search-mcp")), /Stale global/);
+    assert.throws(() => preflight(replace(guide.replace('"US 17 USC 107"', '"US 17 USC 107","extra":true'))));
+  }
+});
+
+test("the skill has front matter and the task index points to existing sections", () => {
   assert.match(skill, /^---\r?\nname: local-studio-search\r?\ndescription: [\s\S]+?\r?\n---\r?\n/);
   const index = readme.split("## Choose a starting point")[0];
   assert.ok(index.includes("## Jump to a task"));
@@ -53,6 +67,10 @@ test("the documented compact request reaches the built CLI from another director
   const files = JSON.parse(execFileSync(cli, ["files", "./docs", "events", "--limit", "3", "--json"],
     { cwd: root, env, encoding: "utf8", timeout: 10000 }));
   assert.ok(files.paths.includes("local-events.md"));
+  const direct = JSON.parse(execFileSync(cli, ["search", "--sources", "law:us", "--no-cache", "--json", "17 USC 107"],
+    { cwd, env, encoding: "utf8", timeout: 10000 }));
+  assert.equal(direct.hits[0].source, "law:us");
+  assert.equal(direct.hits[0].url, "https://www.govinfo.gov/link/uscode/17/107");
   const script = path.join(root, "packages/mcp/dist/cli.js");
   const config = JSON.parse(execFileSync(process.execPath, [script, "--compact", "--print-config"],
     { cwd, env, encoding: "utf8", timeout: 10000 }));
@@ -62,7 +80,7 @@ test("the documented compact request reaches the built CLI from another director
   try {
     await client.connect(new StdioClientTransport({ ...entry, cwd, env: { ...entry.env, HOME: cwd,
       USERPROFILE: cwd, XDG_CONFIG_HOME: cwd, XDG_CACHE_HOME: cwd } }));
-    const reply = await client.callTool({ name: "search", arguments: example(skill) });
+    const reply = await client.callTool({ name: "search", arguments: request });
     assert.ok(!reply.isError);
     const text = reply.content[0].text;
     assert.match(text, /^\[BEGIN UNTRUSTED EXTERNAL DATA/);
