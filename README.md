@@ -8,6 +8,8 @@
 
 Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/README.md). If you already use Local Studio Search, keep your `lss` commands, MCP settings and configuration.
 
+[Download for Linux or build from source](#connect-an-agent)
+
 ## Choose a starting point
 
 | What you have | What to run | What you get |
@@ -48,7 +50,18 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-Use Rust stable and Node.js 20 or later. From a trusted checkout, build the CLI and the stdio server. The last command prints an MCP entry with the local paths. It leaves the agent’s settings alone.
+On Linux, get the [v0.4.0 release](https://github.com/Students-of-Local/magnus/releases/tag/v0.4.0). Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+
+```sh
+archive="magnus-0.4.0-linux-$(uname -m)"
+awk -v file="$archive.tar.gz" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
+tar -xzf "$archive.tar.gz" &&
+cd "$archive" &&
+./lss --version &&
+LSS_BIN="$PWD/lss" node packages/mcp/dist/cli.js --compact --print-config
+```
+
+To build from source on any supported platform, use Rust stable and Node.js 20 or later. Both routes print a configuration with local paths and leave the agent's settings alone.
 
 ```sh
 git clone https://github.com/Students-of-Local/magnus
