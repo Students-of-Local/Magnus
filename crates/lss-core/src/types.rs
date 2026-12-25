@@ -56,6 +56,8 @@ fn default_transport_label() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaEmbed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     pub kind: String,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
