@@ -21,6 +21,17 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 
 Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
+**Prefer a shorter command?** Source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
+
+```sh
+cargo build --locked --release -p lss-cli --bins
+./target/release/ms files ./docs events --limit 3 --json
+```
+
+Use `ms.exe` on Windows. If another program uses `ms`, keep using the explicit path or `lss`. Existing scripts and MCP settings still work.
+
+**Already downloaded v0.4.0?** The Linux archives ship `lss` alone. In the extracted directory, `ln -sT lss ms` creates a shortcut without replacing an existing file. Run `./ms --help` to try it. The shortcut reports `lss` for `--version`.
+
 ## Jump to a task
 
 | Goal | Guides |

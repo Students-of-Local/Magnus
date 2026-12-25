@@ -19,6 +19,8 @@ Check which tools the host exposes. Keep private queries, paths and file content
 
 No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. Use the repository README’s `--compact --print-config` command for bundles and source builds. The older `lss setup --mcp` expects a global entry point.
 
+If the host supplies `ms` from this project, it accepts the same arguments as `lss`. Use the trusted executable path. Other programs can have the same short name.
+
 ## Search, narrow, verify
 
 For public terms, start with a short compact `search` request. Choose the smallest relevant source.
