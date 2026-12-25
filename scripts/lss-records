@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ require, normalize = scout["require"], scout["normalize"]
 REG = "https://www.federalregister.gov"
 CITY = "https://data.cityofnewyork.us/resource/usep-8jbt.json"
 BTC = "https://blockstream.info"
+MAX_SATS = 21_000_000 * 100_000_000
 FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 
 
@@ -83,7 +85,9 @@ def sales(q, call, today):
 
 def notices(q, call, today):
     url = (
-        REG + "/api/v1/documents.json?" + urlencode({"conditions[term]": q, "per_page": 5, "order": "newest"})
+        REG
+        + "/api/v1/documents.json?"
+        + urlencode({"conditions[term]": q, "conditions[type][]": "NOTICE", "per_page": 5, "order": "newest"})
     )
     data = read(call, url)
     rows = data["results"]
@@ -91,6 +95,7 @@ def notices(q, call, today):
     hits = []
     seen = set()
     for row in rows:
+        require(row["type"] == "Notice")
         day = date.fromisoformat(row["publication_date"])
         num = row["document_number"]
         require(re.fullmatch(r"[A-Za-z0-9-]{1,32}", num))
@@ -150,10 +155,41 @@ def number(value):
     return value
 
 
+def mainnet(s):
+    """Check Base58Check and SegWit mainnet addresses before disclosing a lookup."""
+    if s.startswith(("1", "3")):
+        require(26 <= len(s) <= 35)
+        n = 0
+        for char in s:
+            n = n * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(char)
+        raw = bytes(len(s) - len(s.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+        require(len(raw) == 25 and raw[0] in (0, 5))
+        require(sha256(sha256(raw[:-4]).digest()).digest()[:4] == raw[-4:])
+        return s
+    # BIP 173 and 350. The expanded human-readable prefix is always "bc".
+    require(s.isascii() and (s.islower() or s.isupper()))
+    s = s.lower()
+    require(14 <= len(s) <= 74 and s.startswith("bc1"))
+    words = ["qpzry9x8gf2tvdw0s3jn54khce6mua7l".index(c) for c in s[3:]]
+    version = words[0]
+    require(version <= 16)
+    checksum = 1
+    for digit in [3, 3, 0, 2, 3, *words]:
+        high = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ digit
+        for bit, mask in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            if high & (1 << bit):
+                checksum ^= mask
+    require(checksum == (1 if version == 0 else 0x2BC830A3))
+    size, padding = divmod(5 * (len(words) - 7), 8)
+    require(padding <= 4 and not words[-7] & ((1 << padding) - 1))
+    require(2 <= size <= 40 and (version != 0 or size in (20, 32)))
+    return s
+
+
 def bitcoin(q, call, today):
-    path = "tx" if re.fullmatch("[a-f0-9]{64}", q) else "address"
-    if path == "address":
-        require(re.fullmatch("[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,87}", q))
+    path = "tx" if re.fullmatch("[a-fA-F0-9]{64}", q) else "address"
+    q = mainnet(q) if path == "address" else q.lower()
     url = BTC + "/api/" + path + "/" + q
     data = read(call, url)
     require(data["txid" if path == "tx" else "address"] == q)
@@ -166,7 +202,7 @@ def bitcoin(q, call, today):
             fee_sats=number(data["fee"]),
             total_output_sats=sum(number(v["value"]) for v in data["vout"]),
         )
-        require(row["total_output_sats"] <= 21_000_000 * 100_000_000)
+        require(row["total_output_sats"] + row["fee_sats"] <= MAX_SATS)
         if status["confirmed"]:
             row["height"] = number(status["block_height"])
             stamp = datetime.fromtimestamp(number(status["block_time"]), timezone.utc)
@@ -175,7 +211,7 @@ def bitcoin(q, call, today):
     else:
         stats = data["chain_stats"]
         received, spent = number(stats["funded_txo_sum"]), number(stats["spent_txo_sum"])
-        require(received >= spent)
+        require(0 <= received - spent <= MAX_SATS)
         row = dict(
             address=q,
             confirmed_tx_count=number(stats["tx_count"]),
