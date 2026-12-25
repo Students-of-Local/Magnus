@@ -266,6 +266,25 @@ LSS checks up to ten matching pages, most recently edited first. Edit time says 
 
 Each link pins a specific revision. Compare the passage to the image on the [scan page](https://en.wikisource.org/wiki/Help:Page_scans) before citing it. A suffix such as `/43` identifies a scan in a file. The printed page number may differ.
 
+## Look up a public record
+
+From the checkout on macOS or Linux, use Python 3.11+ and a trusted local build. Each command returns JSON. Use public search terms only. The selected public service sees the query and network address. Your shell may keep arguments. Never supply wallet credentials, secrets or recovery words.
+
+~~~sh
+python3 -I scripts/lss-records --lss target/release/lss sales "10001"
+python3 -I scripts/lss-records --lss target/release/lss notices "event contracts"
+python3 -I scripts/lss-records --lss target/release/lss index "SP500 2025-01-02"
+python3 -I scripts/lss-records --lss target/release/lss stock AAPL
+python3 -I scripts/lss-records --lss target/release/lss filings "S-1 Example"
+python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b
+~~~
+
+- Sales returns up to ten recorded transfers in the [NYC rolling sales file](https://data.cityofnewyork.us/resource/usep-8jbt). Add an exact street address after the ZIP to filter before limiting. Check block, lot and unit. Zero-dollar transfers are possible.
+- Notices checks the five newest [Federal Register](https://www.federalregister.gov/) matches and flags scheduled publication dates. Filings builds an [SEC EDGAR](https://www.sec.gov/edgar/search/) search link for the requested form. Open it and check the issuer and amendments. A registration statement can precede an offering that never happens.
+- Stock builds [Nasdaq](https://www.nasdaq.com/market-activity/quotes/historical) quote, history and analyst research links for one to five letters. Verify listing and issuer before using the links. The helper does not retrieve individual stock prices or predictions.
+- Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
+- Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
+
 ## Find a dated archival record
 
 Use compact search with `{"kind":"uk_records","query":"1200-1299 Waleton Botle"}` or the CLI.
