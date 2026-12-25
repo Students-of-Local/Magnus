@@ -67,6 +67,7 @@ const sources = {
   music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
+  suppliers: ["builtin:suppliers"],
   goodreads: ["builtin:goodreads"],
   prs: ["builtin:prs"], tests: ["builtin:tests"],
   github: ["github"],
@@ -286,6 +287,18 @@ export function compactTools(server: McpServer, client: LssClient) {
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
+          if (kind === "suppliers") {
+            const handle = h.meta?.handle;
+            if (h.source !== selected[0] || typeof handle !== "string" || handle.length > 100
+                || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(handle) || h.url !== "https://apps.shopify.com/" + handle) continue;
+            if (query.startsWith("fees ")) {
+              const plan = z.object({ advertised_price:z.string().min(1).max(280),
+                plan_terms:z.string().min(1).max(2400), pricing_notes:z.string().max(1000) }).safeParse(h.meta);
+              if (!plan.success || query.slice(5) !== handle || h.category !== "advertised_plan") continue;
+              Object.assign(details,plan.data);
+            } else if (h.category !== "supplier_lead") continue;
+            Object.assign(details, {handle});
+          }
           const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,

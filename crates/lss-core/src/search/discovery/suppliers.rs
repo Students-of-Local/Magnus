@@ -1,0 +1,264 @@
+//! Search one public category page locally or inspect one listing's advertised terms.
+use super::{SearchHit, clean, hit, json};
+use scraper::{ElementRef, Html, Selector};
+pub(crate) const SOURCE: &str = "builtin:suppliers";
+const HOST: &str = "https://apps.shopify.com";
+const LIST: &str =
+    "https://apps.shopify.com/categories/finding-products-sourcing-options-dropshipping";
+const NOTICE: &str =
+    "Listing only. Check product, shipping, tax and destination charges separately.";
+
+fn handle(s: &str) -> bool {
+    (1..=100).contains(&s.len())
+        && s.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+pub(super) fn request(q: &str) -> Option<String> {
+    if let Some(slug) = q.strip_prefix("fees ") {
+        return handle(slug).then(|| format!("{HOST}/{slug}"));
+    }
+    (q != "fees"
+        && q.len() <= 120
+        && q.chars().any(char::is_alphanumeric)
+        && q.chars().all(|c| c.is_alphanumeric() || c == ' '))
+    .then(|| LIST.into())
+}
+fn select(s: &str) -> Selector {
+    Selector::parse(s).expect("static CSS")
+}
+fn unique<'a>(node: ElementRef<'a>, s: &str) -> Option<ElementRef<'a>> {
+    let selector = select(s);
+    let mut matches = node.select(&selector);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+fn text(n: ElementRef<'_>) -> String {
+    n.text()
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn field(n: ElementRef<'_>, max: usize) -> Option<String> {
+    let s = text(n);
+    let value = clean(&s, max);
+    (!value.is_empty() && s.chars().count() <= max).then_some(value)
+}
+
+fn plans(root: ElementRef<'_>, url: &str, slug: &str) -> Option<Vec<SearchHit>> {
+    let name = field(unique(root, "h1")?, 140)?;
+    let section = unique(root, "[data-controller=pricing-component]")?;
+    let mut hits = Vec::new();
+    let notes = section
+        .select(&select("p"))
+        .filter(|p| {
+            !p.ancestors().filter_map(ElementRef::wrap).any(|n| {
+                n.value()
+                    .classes()
+                    .any(|c| c == "app-details-pricing-plan-card")
+            })
+        })
+        .map(text)
+        .filter(|line| !line.to_ascii_lowercase().contains("free trial"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if notes.chars().count() > 500 {
+        return None;
+    }
+    for card in section.select(&select(".app-details-pricing-plan-card")) {
+        let plan = field(unique(card, "[data-test-id=name]")?, 100)?;
+        let price = field(unique(card, "h3.app-details-pricing-format-group")?, 140)?;
+        let terms = field(card, 1200)?;
+        let mut lead = hit(
+            SOURCE,
+            "advertised_plan",
+            &format!("{name} | {plan}"),
+            url.into(),
+            &format!("{price}. {NOTICE}"),
+        )?;
+        lead.meta.insert("handle".into(), json!(slug));
+        lead.meta.insert("advertised_price".into(), json!(price));
+        lead.meta.insert("plan_terms".into(), json!(terms));
+        lead.meta
+            .insert("pricing_notes".into(), json!(clean(&notes, 500)));
+        hits.push(lead);
+    }
+    (!hits.is_empty() && hits.len() <= 12).then_some(hits)
+}
+
+pub(super) fn parse(q: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
+    let body = std::str::from_utf8(bytes).ok()?;
+    if !body.trim_end().ends_with("</html>") {
+        return None;
+    }
+    let doc = Html::parse_document(body);
+    let root = doc.root_element();
+    let expected = request(q)?;
+    if unique(root, "link[rel=canonical]")?.attr("href")? != expected {
+        return None;
+    }
+    if let Some(slug) = q.strip_prefix("fees ") {
+        return plans(root, &expected, slug);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut hits = Vec::new();
+    let words = q.to_lowercase();
+    let mut valid = false;
+    for card in root.select(&select("[data-controller=app-card]")).take(80) {
+        let Some(id) = card
+            .attr("data-app-card-handle-value")
+            .filter(|id| handle(id))
+        else {
+            continue;
+        };
+        let Some(name) = card.attr("data-app-card-name-value") else {
+            continue;
+        };
+        let Some(summary) = card
+            .select(&select("bdi"))
+            .next()
+            .and_then(|n| field(n, 260))
+        else {
+            continue;
+        };
+        let url = format!("{HOST}/{id}");
+        if card
+            .attr("data-app-card-app-link-value")?
+            .split('?')
+            .next()?
+            != url
+        {
+            continue;
+        }
+        valid = true;
+        let label = format!("{name} {summary}").to_lowercase();
+        if words != "browse"
+            && !words
+                .split_whitespace()
+                .all(|w| label.split(|c: char| !c.is_alphanumeric()).any(|v| v == w))
+        {
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut lead = hit(
+            SOURCE,
+            "supplier_lead",
+            name,
+            url,
+            &format!("{summary} | First category page. {NOTICE}"),
+        )?;
+        lead.meta.insert("handle".into(), json!(id));
+        hits.push(lead);
+    }
+    if !valid {
+        return None;
+    }
+    Some(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FetchedBody, search};
+    use super::*;
+    fn page(url: &str, body: &str) -> String {
+        format!(
+            r#"<html><head><link rel="canonical" href="{url}"></head><body>{body}</body></html>"#
+        )
+    }
+    #[tokio::test]
+    async fn local_filter_no_tracking_or_redirect() {
+        let card = |id: &str, desc: &str| {
+            format!(
+                r#"<div data-controller="app-card" data-app-card-handle-value="{id}" data-app-card-name-value="Vendor" data-app-card-app-link-value="{HOST}/{id}?tracking=yes"><bdi>{desc}</bdi></div>"#
+            )
+        };
+        let html = page(
+            LIST,
+            &format!(
+                "{}{}{}",
+                card("other", "printer"),
+                card("../bad", "print"),
+                card("good", "Print on demand")
+            ),
+        );
+        assert!(parse("missing", html.as_bytes()).unwrap().is_empty());
+        let hits = search(SOURCE, "print", 1, async |url| {
+            assert_eq!(url, LIST);
+            Ok(FetchedBody {
+                final_url: url,
+                status: 200,
+                content_type: "text/html".into(),
+                bytes: html.into_bytes(),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits[0].url, "https://apps.shopify.com/good");
+        assert!(
+            search(SOURCE, "browse", 5, async |url| Ok(FetchedBody {
+                final_url: url,
+                status: 302,
+                content_type: "text/html".into(),
+                bytes: vec![]
+            }))
+            .await
+            .is_err()
+        );
+        for bad in [
+            "fees",
+            "fees @a",
+            "fees a?b",
+            "fees a/b",
+            "fees ..",
+            "fees -foo",
+        ] {
+            assert!(request(bad).is_none())
+        }
+    }
+    #[test]
+    fn discounts_and_extra_costs_stay_with_their_tier() {
+        let card = |name: &str, price: &str, terms: &str| {
+            format!(
+                r#"<div class="app-details-pricing-plan-card"><p data-test-id="name">{name}</p><h3 class="app-details-pricing-format-group">{price}</h3><p>{terms}</p></div>"#
+            )
+        };
+        let html = page(
+            "https://apps.shopify.com/shirts",
+            &format!(
+                "<h1>Shirts</h1><div data-controller=pricing-component><p>USD only</p><p>14-day free trial</p>{}{}</div>",
+                card("Base", "Free to install", "Shipping extra"),
+                card("Plus", "$8 / month", "Up to 20% off on 50+")
+            ),
+        );
+        let hits = parse("fees shirts", html.as_bytes()).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits[0].meta["plan_terms"]
+                .as_str()
+                .unwrap()
+                .contains("Shipping extra")
+        );
+        assert_eq!(hits[1].meta["advertised_price"], "$8 / month");
+        assert_eq!(hits[1].meta["pricing_notes"], "USD only");
+        assert!(
+            hits[1].meta["plan_terms"]
+                .as_str()
+                .unwrap()
+                .contains("Up to 20% off on 50+")
+        );
+        assert!(parse("fees other", html.as_bytes()).is_none());
+        assert!(parse("fees shirts", html.trim_end_matches("</html>").as_bytes()).is_none());
+        assert!(
+            parse(
+                "fees shirts",
+                html.replace("pricing-component", "removed").as_bytes()
+            )
+            .is_none()
+        );
+    }
+}
