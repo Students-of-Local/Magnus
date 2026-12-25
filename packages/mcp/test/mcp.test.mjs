@@ -434,6 +434,18 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
+        const source = body.sources[0], pr = source === "builtin:prs";
+        assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
+        const prefix = "https://github.com/serde-rs/json/";
+        const title = pr ? "Numbers" : "tests/number.rs";
+        const url = prefix + (pr ? "pull/42" : "blob/" + "a".repeat(40) + "/" + title);
+        const meta = pr ? { state: "merged", number: 42 } : { blob_sha: "b".repeat(40) };
+        const hit = { source, url, title, meta, snippet: "Number test" };
+        res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [hit, { ...hit, meta: {} },
+          { ...hit, url: url.replace("serde-rs", "unrelated") }, { ...hit, url: url + "?other" }] }));
+        return;
+      }
       if (body.query === "tag:scanner | US" || body.query === "Blue in Green | Miles Davis") {
         const music = body.query.startsWith("Blue");
         const source = music ? "builtin:music" : "builtin:radio";
@@ -728,6 +740,22 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(quick.hits[0].duration_secs, 3601);
     assert.equal(quick.hits[0].author, "Teacher");
     assert.equal(quick.hits[0].channel_id, "UC1234567890123456789012");
+    const beforeRepository = requests;
+    for (const kind of ["prs", "tests"])
+      for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67), "a/b  " + "x".repeat(201)])
+        await call("search", { kind, query }, true);
+    assert.equal(requests, beforeRepository);
+    assert.equal((await call("search", { kind:"tests", query:"serde-rs/json  " + "x".repeat(200) })).hits.length, 1);
+    for (const kind of ["prs", "tests"]) {
+      const repo = await call("search", { kind, query: "serde-rs/json number" });
+      assert.equal(repo.hits.length, 1);
+      assert.equal(repo.omitted, 3);
+      if (kind === "tests") {
+        assert.equal(repo.hits[0].path, "tests/number.rs");
+        assert.equal(repo.hits[0].blob_sha, "b".repeat(40));
+      }
+      else assert.equal(repo.hits[0].state, "merged");
+    }
     for (const kind of Object.keys(kinds)) {
       const { hits: [hit] } = await call("search", { kind, query: kind });
       assert.equal(hit.author, "Author");
