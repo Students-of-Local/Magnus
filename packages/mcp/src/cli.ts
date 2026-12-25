@@ -1,11 +1,53 @@
 #!/usr/bin/env node
-import { resolve } from "node:path";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { resolveLssBinary } from "./client.js";
 import { runStdioMcpServer } from "./mcp.js";
 
 const serverUrl = process.env.LSS_SERVER_URL;
 const binaryPath = process.env.LSS_BIN;
 const configPath = process.env.LSS_CONFIG;
+
+// Only recognize the release layout relative to this script. A host can print
+// the configuration from an unrelated, untrusted working directory.
+function bundledBinary(): string | undefined {
+  const script = fileURLToPath(import.meta.url);
+  if (process.platform !== "linux" || !script.endsWith("/packages/mcp/dist/cli.js")) return;
+  const root = resolve(dirname(script), "../../..");
+  const binary = join(root, "lss");
+  const guide = join(root, "QUICKSTART.md");
+  const marker = 'LSS_BIN="$PWD/lss" node packages/mcp/dist/cli.js --compact --print-config';
+  try {
+    if (!lstatSync(binary).isFile()) return;
+    accessSync(binary, constants.X_OK);
+    const fd = openSync(guide, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(fd).isFile()) return;
+      const buf = Buffer.alloc(8192);
+      const bytes = readSync(fd, buf);
+      if (buf.toString("utf8", 0, bytes).split(/\r?\n/).includes(marker)) return binary;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Standalone SDK installs and source checkouts need no release guide.
+  }
+}
+
+function configBinary(): string {
+  if (binaryPath) {
+    // Preserve bare command names for hosts with their own PATH.
+    if (process.platform === "win32") {
+      return /[\\/]|^[a-z]:/i.test(binaryPath) ? resolve(binaryPath) : binaryPath;
+    }
+    if (!binaryPath.includes("/") || isAbsolute(binaryPath)) return binaryPath;
+    // Keep ".." after symlinks meaningful to the OS.
+    return binaryPath.split("/").includes("..") ? process.cwd() + "/" + binaryPath : resolve(binaryPath);
+  }
+  const selected = resolveLssBinary();
+  return selected === "lss" ? bundledBinary() ?? selected : selected;
+}
 
 const compact = process.argv.includes("--compact");
 const flags = process.argv.slice(2);
@@ -20,7 +62,7 @@ if (flags.includes("--print-config")) {
   const args = [resolve(process.argv[1]!)];
   if (compact) args.push("--compact");
   if (privateSearch) args.push("--private-search");
-  const env = { LSS_BIN: resolveLssBinary(binaryPath), ...(privateSearch && port ? { LSS_PRIVATE_TOR_PORT: port } : {}) };
+  const env = { LSS_BIN: configBinary(), ...(privateSearch && port ? { LSS_PRIVATE_TOR_PORT: port } : {}) };
   const entry = { command: process.execPath, args, env };
   console.log(JSON.stringify({ mcpServers: { "local-studio-search": entry } }, null, 2));
 } else if (privateSearch) {
