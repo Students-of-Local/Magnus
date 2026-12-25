@@ -15,6 +15,7 @@ Magnus takes its name from Albertus Magnus and [a very good mastiff](docs/brand/
 | A topic | `lss search --sources builtin:frontier "solar eclipse"` | Ranked links from several public sources |
 | A question | `lss answer "How is a leap second announced?"` | Passages with numbered citations |
 | A page | `lss scrape https://www.rust-lang.org/` | Markdown, links and metadata |
+| A questionable link | [`lss check-source`](#check-a-suspicious-link-offline) | Offline warning signs and next steps |
 | A link to keep | [`lss save --direct URL`](#save-a-web-page-or-download-a-file) | A new Markdown file or a download |
 | A document on disk | `lss ingest ./report.pdf` | Text for searching or indexing |
 | A scan, picture or recording | [`lss local --help`](docs/local.md) | Page regions, searchable PDFs, tables and time-coded clips |
@@ -28,6 +29,22 @@ lss search --sources builtin:news --json -- "human rights"
 ```
 
 The Rust CLI runs on Linux, macOS and Windows. Public searches send terms to selected services unless the source filters a public feed locally. Check each result against the original source. Before processing sensitive files, check which local tools and remote services are configured.
+
+## Check a suspicious link offline
+
+Pipe one JSON object (up to 32 KiB) to `lss check-source`. This command skips config, ignores the network and returns only fixed labels. Use a pipe from a trusted program for private links to keep them out of shell history.
+
+```sh
+printf '%s\n' '{"url":"https://www.irs.gov.example/claim","expected_host":"www.irs.gov","snippet":"Pay a fee to claim your prize."}' | lss check-source
+```
+
+Only `url` is required. Get `expected_host` independently and use the exact DNS name, including any subdomain. The check examines the supplied link and up to 4096 UTF-8 bytes each of `title` and `snippet`. Look for `text_truncated` or `url_only` when evidence is limited. Ordinary search also includes `meta.source_check` on each hit, or `source_check` in compact results.
+
+- **stop** means pause before following the link or acting on a request. Check the reasons, such as a different host, a disguised address or a demand for payment. Contact the organization through a channel you already know.
+- **verify_independently** means the source is unfamiliar or needs more context. An international name alone is no reason to infer fraud.
+- **check_claim** means compare the statement with primary evidence. The role describes a short list of exact HTTPS hosts. An index can list disputed research, a preprint may lack peer review and a community platform hosts many authors.
+
+No result establishes safety, ownership or truth. This check cannot see redirects, downloaded files or the rest of the page. Its English request patterns can miss scams or flag quoted examples. See the [FTC guide to recognizing scams](https://consumer.ftc.gov/articles/how-avoid-scam).
 
 ## Connect an agent
 

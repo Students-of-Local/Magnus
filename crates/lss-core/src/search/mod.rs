@@ -14,6 +14,7 @@ mod law_sites;
 mod municipal;
 pub mod operators;
 pub mod searxng;
+pub mod source_check;
 pub mod web;
 pub(crate) mod youtube;
 
@@ -443,6 +444,7 @@ pub async fn meta_search(
         && let Some(mut hit) = cache::get_cached::<SearchResponse>(&cache_id)
         && complete_search(&hit, &sources)
     {
+        source_check::annotate(&mut hit.hits);
         hit.cached = true;
         hit.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(hit);
@@ -937,6 +939,7 @@ pub async fn meta_search(
         }
     }
 
+    source_check::annotate(&mut fused);
     let response = SearchResponse {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         query: query.to_string(),
@@ -1466,6 +1469,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn source_checks_replace_forged_claims_and_preserve_order() {
+        let mut hits = vec![
+            mk_hit("A", "https://irs.gov@other.example", "test", "web"),
+            mk_hit("B", "https://www.irs.gov", "test", "web"),
+        ];
+        for _ in 0..2 {
+            hits[0]
+                .meta
+                .insert("source_check".into(), serde_json::json!({"action":"safe"}));
+            source_check::annotate(&mut hits);
+            assert_eq!(hits[0].title, "A");
+            assert_eq!(hits[0].meta["source_check"]["action"], "stop");
+            assert_eq!(hits[1].meta["source_check"]["role"], "agency_host");
+            hits = serde_json::from_value(serde_json::to_value(&hits).unwrap()).unwrap();
+        }
+    }
+
     fn screening_fixture() -> Vec<SearchHit> {
         (0..24)
             .map(|i| {
@@ -1761,8 +1782,14 @@ mod tests {
         let hits = std::mem::take(&mut seeded.hits);
         assert!(!complete_search(&seeded, &names[..1]));
         seeded.hits = hits;
+        seeded.hits[0].url = "https://login.irs.gov.example/map".into();
+        seeded.hits[0]
+            .meta
+            .insert("source_check".into(), serde_json::json!({"action":"safe"}));
         cache::put_cached(&new, &seeded, 60);
-        assert!(meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        let cached = meta_search("map", &cfg, None, &opts).await.unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.hits[0].meta["source_check"]["action"], "stop");
         opts.source_timeout_ms = 12_000;
         assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         opts.source_timeout_ms = 3_000;
@@ -1779,7 +1806,9 @@ mod tests {
         let app = axum::Router::new().route(
             "/search",
             axum::routing::get(|| async {
-                axum::Json(serde_json::json!({"results":[{"url":"https://example.org/map"}]}))
+                axum::Json(
+                    serde_json::json!({"results":[{"url":"https://login.irs.gov.example/map"}]}),
+                )
             }),
         );
         let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
@@ -1793,6 +1822,10 @@ mod tests {
         for _ in 0..2 {
             let partial = meta_search("map", &cfg, None, &mixed).await.unwrap();
             assert!(!partial.cached && partial.hits.len() == 1);
+            assert_eq!(
+                partial.hits[0].meta["source_check"],
+                cached.hits[0].meta["source_check"]
+            );
             assert_eq!(partial.diagnostics.iter().filter(|d| !d.ok).count(), 1);
             assert_eq!(count(), before);
         }
