@@ -168,6 +168,17 @@ Agent catalogs match names and paths in [OpenAI curated skills](https://github.c
 
 Catalog lookups contact the publisher or GitHub through the configured transport. Names and topics are matched locally. The RFC number is sent to the RFC Editor. Your agent host can see the query. Check failed sources before treating an empty response as a miss.
 
+## Find dropshipping services and inspect costs
+
+Try compact search with {"kind":"suppliers","query":"print"} or use browse to see the first page of the [Shopify dropshipping category](https://apps.shopify.com/categories/finding-products-sourcing-options-dropshipping). Search words are matched locally against names and descriptions on that page. A listing may be an integration service. Check the underlying supplier separately.
+
+~~~sh
+lss search --sources builtin:suppliers --json "print"
+lss search --sources builtin:suppliers --json "fees printful"
+~~~
+
+Use fees followed by a listing handle to see its advertised plans. Read plan_terms and pricing_notes together for discount conditions, recurring billing and extra charges. A free installation can still carry fulfillment costs. Confirm the destination, product, shipping, returns and taxes with the supplier before comparing totals.
+
 ## Find files on this machine
 
 ```sh

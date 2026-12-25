@@ -435,6 +435,25 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const body = JSON.parse(raw);
     if (req.url === "/v1/search") {
       budgets.push(body.source_timeout_ms);
+      if (body.query === "fees five" || body.query === "fees six") {
+        assert.equal(body.limit,12);
+        const source=body.sources[0], handle=body.query.slice(5);
+        const hits=Array.from({ length:handle==="six"?6:5 },(_,i)=>({
+          title:"Plan "+i,url:"https://apps.shopify.com/"+handle,source,category:"advertised_plan",
+          snippet:"Terms",meta:{handle,advertised_price:"Free",plan_terms:"Free",pricing_notes:"USD"}
+        }));
+        res.end(JSON.stringify({diagnostics:[{source,ok:true}],hits}));
+        return;
+      }
+      if (body.query === "fees shirts") {
+        assert.deepEqual(body.sources,["builtin:suppliers"]);
+        const source=body.sources[0];
+        const lead = { title:"X".repeat(120)+" | Plus", url:"https://apps.shopify.com/shirts",source,category:"advertised_plan",
+          snippet:"Y".repeat(250)+" Check costs.",meta:{ handle:"shirts", asset_url:"https://example.org/a?ref=ads", advertised_price:"Free to install",
+          plan_terms:"Shipping extra. Up to 20% off on 50+.",pricing_notes:"USD" } };
+        res.end(JSON.stringify({diagnostics:[{source,ok:true}],hits:[lead,{...lead,url:lead.url+"?ref=bad"}]}));
+        return;
+      }
       if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
@@ -832,6 +851,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     }
     await call("search", { query: "ignored", kind: "papers", editions: "en:ja" }, true);
     const papers = (await call("search", { query: "arxiv:1706.03762" })).hits;
+    for (const [query,omitted] of [["fees five",0],["fees six",1]]) {
+      const plans=await call("search",{kind:"suppliers",query});
+      assert.equal(plans.hits.length,5);
+      assert.equal(plans.omitted,omitted);
+    }
+    const fees = (await call("search",{kind:"suppliers",query:"fees shirts"})).hits;
+    assert.equal(fees.length,1);
+    assert.equal(fees[0].asset_url,undefined);
+    assert.match(fees[0].title,/Plus$/);
+    assert.match(fees[0].snippet,/Check costs[.]$/);
+    assert.equal(fees[0].plan_terms,"Shipping extra. Up to 20% off on 50+.");
     const legacy = (await call("search", { query: "legacy" })).hits;
     assert.equal(legacy.length, 5);
     assert.equal(legacy[0].pdf_url, "https://arxiv.org/pdf/hep-th/9901001v1");

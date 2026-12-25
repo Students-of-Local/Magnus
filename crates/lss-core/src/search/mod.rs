@@ -458,6 +458,18 @@ pub async fn meta_search(
     }
 
     let mut network = cfg.network.clone();
+    if discovery && sources[0] == discovery::suppliers::SOURCE {
+        if opts.with_highlights || parsed_q.has_filters() {
+            return Err(crate::error::LssError::InvalidArgument {
+                field: "query".into(),
+                message: "Use plain supplier terms without highlights or search operators.".into(),
+            });
+        }
+        network.allow_private_urls = false;
+        network.max_redirects = 0;
+        network.max_body_bytes = network.max_body_bytes.min(2_000_000);
+        network.user_agent = "Local Studio Search/1.0".into();
+    }
     if discovery && discovery::audio::selected(&sources[0]) {
         network.allow_private_urls = false;
         network.max_redirects = 0;

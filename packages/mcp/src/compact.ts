@@ -82,6 +82,7 @@ const sources = {
   music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
   docs: ["builtin:docs"], nist: ["builtin:nist"],
+  suppliers: ["builtin:suppliers"],
   goodreads: ["builtin:goodreads"],
   prs: ["builtin:prs"], tests: ["builtin:tests"],
   github: ["github"],
@@ -313,6 +314,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const res = await client.search({
           query, sources: selected, noCache: kind === "public_domain", limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
+          ...(kind === "suppliers" && query.startsWith("fees ") ? { limit: 12 } : {}),
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -404,7 +406,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
             codec: z.string().regex(/^[A-Za-z0-9+]{1,16}$/).safeParse(h.meta?.codec).data,
             checked_at: z.string().datetime().safeParse(h.meta?.checked_at).data,
-          } : book ? { scope, goodreads_url } : kind ? Object.fromEntries(
+          } : book ? { scope, goodreads_url } : kind === "suppliers" ? {} : kind ? Object.fromEntries(
             [...(nist ? ["matching_rows"] : []), "stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
               ...(kind === "news" ? ["publisher"] : kind === "recent" ? ["journal", "pmid", "first_indexed", "publication_types"] : []),
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
@@ -444,14 +446,27 @@ export function compactTools(server: McpServer, client: LssClient) {
             ? { pdf_url: h.meta.pdf_url }
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
-          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          if (kind === "suppliers") {
+            const handle = h.meta?.handle;
+            if (h.source !== selected[0] || typeof handle !== "string" || handle.length > 100
+                || /^(?:search|categories|collections|partners|login|signup|admin|accounts?|checkout|cart|install|auth|api|reviews|developers|help)$/.test(handle)
+                || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(handle) || h.url !== "https://apps.shopify.com/" + handle) continue;
+            if (query.startsWith("fees ")) {
+              const plan = z.object({ advertised_price:z.string().min(1).max(280),
+                plan_terms:z.string().min(1).max(2400), pricing_notes:z.string().max(1000) }).safeParse(h.meta);
+              if (!plan.success || query.slice(5) !== handle || h.category !== "advertised_plan") continue;
+              Object.assign(details,plan.data);
+            } else if (h.category !== "supplier_lead") continue;
+            Object.assign(details, {handle});
+          }
+          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: h.published_at, snippet: nist || catalog ? h.snippet : short(h.snippet, 240) };
+            date: h.published_at, snippet: nist || catalog || kind === "suppliers" ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },

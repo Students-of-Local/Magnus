@@ -14,6 +14,7 @@ mod records;
 pub(super) mod rights;
 pub(super) mod scans;
 mod sites;
+pub(super) mod suppliers;
 mod symbols;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
@@ -40,6 +41,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || source.starts_with(rights::SOURCE)
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
+            || source.starts_with(suppliers::SOURCE)
             || source.starts_with(hub::PREFIX)
             || audio::selected(&source)
             || source.starts_with(books::SOURCE)
@@ -113,6 +115,14 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
                     .into(),
         });
     }
+    if source.starts_with(suppliers::SOURCE)
+        && (source != suppliers::SOURCE || suppliers::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use browse, plain topic words or fees and one Shopify app handle.".into(),
+        });
+    }
     if raw.len() != 1
         || (audio::selected(&source) && audio::request(&source, query).is_none())
         || source
@@ -148,6 +158,9 @@ fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String 
     }
     if source == records::SOURCE {
         return records::request(query).expect("validated record query");
+    }
+    if source == suppliers::SOURCE {
+        return suppliers::request(query).expect("validated supplier request");
     }
     let mut url = match source {
         books::SOURCE => return books::request(query),
@@ -274,6 +287,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if source == NEWS {
         return news(std::str::from_utf8(body).ok()?, query, now);
+    }
+    if source == suppliers::SOURCE {
+        return suppliers::parse(query, body);
     }
     let data: Value = serde_json::from_slice(body).ok()?;
     if !data["error"].is_null() {
