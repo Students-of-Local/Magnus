@@ -124,6 +124,43 @@ fn record(row: &Value, direct: bool) -> Option<SearchHit> {
     Some(lead)
 }
 
+// Derived structs reject repeated keys, including escaped spellings, before
+// the JSON value parser could silently replace an earlier declaration.
+#[derive(serde::Deserialize)]
+struct Claims {
+    #[serde(rename = "licenseurl", default)]
+    _license: Value,
+    #[serde(rename = "identifier")]
+    _id: String,
+    #[serde(rename = "title")]
+    _title: String,
+    #[serde(rename = "mediatype")]
+    _medium: String,
+}
+#[derive(serde::Deserialize)]
+struct Envelope {
+    result: Option<Claims>,
+    response: Option<Page>,
+}
+#[derive(serde::Deserialize)]
+struct Page {
+    docs: Vec<Claims>,
+}
+
+pub(super) fn decode(query: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
+    let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
+    match (envelope.result, envelope.response) {
+        (Some(_), None) if query.starts_with("verify ") => {}
+        (None, Some(p)) if !query.starts_with("verify ") && p.docs.len() <= 50 => {}
+        _ => return None,
+    }
+    let data: Value = serde_json::from_slice(bytes).ok()?;
+    if !data["error"].is_null() {
+        return None;
+    }
+    parse(query, &data)
+}
+
 pub(super) fn parse(query: &str, data: &Value) -> Option<Vec<SearchHit>> {
     let (mode, topic) = query.split_once(' ')?;
     if mode == "verify" {
@@ -150,7 +187,7 @@ pub(super) fn parse(query: &str, data: &Value) -> Option<Vec<SearchHit>> {
         let Some(lead) = record(row, false) else {
             continue;
         };
-        let title = lead.title.to_lowercase();
+        let title = row["title"].as_str()?.to_lowercase();
         if terms
             .split_whitespace()
             .all(|w| title.split(|c: char| !c.is_alphanumeric()).any(|v| v == w))
@@ -165,6 +202,30 @@ pub(super) fn parse(query: &str, data: &Value) -> Option<Vec<SearchHit>> {
 mod tests {
     use super::super::{FetchedBody, plan, search};
     use super::*;
+
+    #[test]
+    fn never_overwrite_an_earlier_declaration() {
+        for (a, b) in [(ZERO, "other"), ("other", ZERO)] {
+            let item = format!(
+                r#"{{"identifier":"moon","mediatype":"movies","title":"Moon","licenseurl":"https://{a}","license\u0075rl":"https://{b}"}}"#
+            );
+            let direct = format!(r#"{{"result":{item}}}"#);
+            let page = format!(
+                r#"{{"responseHeader":{{"status":0}},"response":{{"numFound":1,"start":0,"docs":[{item}]}}}}"#
+            );
+            assert!(decode("verify moon", direct.as_bytes()).is_none());
+            assert!(decode("video moon", page.as_bytes()).is_none());
+        }
+        let mut d =
+            json!({"responseHeader":{"status":0},"response":{"numFound":0,"start":0,"docs":[]}});
+        assert!(
+            decode("video moon", d.to_string().as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        d["response"] = json!({"numFound":1,"start":0,"docs":[{"identifier":"moon"}]});
+        assert!(decode("video moon", d.to_string().as_bytes()).is_none());
+    }
 
     #[tokio::test]
     async fn check_media_before_limiting() {

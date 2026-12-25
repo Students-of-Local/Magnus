@@ -234,6 +234,9 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if source == rights::SOURCE {
+        return rights::decode(query, body);
+    }
     if source == NEWS {
         return news(std::str::from_utf8(body).ok()?, query, now);
     }
@@ -255,9 +258,6 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if source == books::SOURCE {
         return books::parse(&data);
-    }
-    if source == rights::SOURCE {
-        return rights::parse(query, &data);
     }
     if source == PLACES {
         if data.get("results").is_none() && data["generationtime_ms"].is_number() {

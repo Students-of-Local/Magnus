@@ -129,10 +129,10 @@ For a narrower search, use `{"kind":"public_domain","query":"video Apollo 11"}`.
 
 ~~~sh
 lss search --sources builtin:public_domain --json "image ocean"
-lss search --sources builtin:public_domain --json "verify gov.archives.arc.45017"
+lss search --no-cache --sources builtin:public_domain --json "verify gov.archives.arc.45017"
 ~~~
 
-Copy the identifier after `archive.org/details/` into `verify ID` to read that item's current metadata separately. Compare `rights_source`, `license`, `license_url`, any `rights` note and creator. Search uses the index. Verification bypasses the search cache and reports unknown or other licenses explicitly. Notes can be shortened.
+Copy the identifier after `archive.org/details/` into `verify ID` to read that item's current metadata separately. Compare `rights_source`, `license`, `license_url`, any `rights` note and creator. Search uses the index. Use --no-cache for explicit verification. This source also bypasses the search cache automatically and reports unknown or other licenses explicitly. Notes can be shortened.
 
 A [Public Domain Mark](https://creativecommons.org/publicdomain/mark/1.0/) records a claim about copyright status. [CC0](https://creativecommons.org/publicdomain/zero/1.0/) is a dedication. Neither proves the uploader had authority or clears each clip, soundtrack, person or jurisdiction. Review the original record and component rights before reuse.
 
