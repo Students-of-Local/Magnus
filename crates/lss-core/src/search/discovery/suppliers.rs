@@ -9,7 +9,26 @@ const NOTICE: &str =
     "Listing only. Check product, shipping, tax and destination charges separately.";
 
 fn handle(s: &str) -> bool {
-    (1..=100).contains(&s.len())
+    !matches!(
+        s,
+        "search"
+            | "categories"
+            | "collections"
+            | "partners"
+            | "login"
+            | "signup"
+            | "admin"
+            | "account"
+            | "accounts"
+            | "checkout"
+            | "cart"
+            | "install"
+            | "auth"
+            | "api"
+            | "reviews"
+            | "developers"
+            | "help"
+    ) && (1..=100).contains(&s.len())
         && s.split('-').all(|part| {
             !part.is_empty()
                 && part
@@ -36,14 +55,56 @@ fn unique<'a>(node: ElementRef<'a>, s: &str) -> Option<ElementRef<'a>> {
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
-fn text(n: ElementRef<'_>) -> String {
-    n.text()
-        .flat_map(str::split_whitespace)
-        .collect::<Vec<_>>()
-        .join(" ")
+// Keep inline price digits adjacent. Use block boundaries to separate plan clauses.
+fn text(n: ElementRef<'_>, shared: bool) -> Option<String> {
+    fn visit(n: ElementRef<'_>, shared: bool, depth: u8, out: &mut String) -> Option<()> {
+        let tag = n.value().name();
+        if matches!(tag, "style" | "script" | "template" | "noscript")
+            || (shared
+                && n.value()
+                    .classes()
+                    .any(|c| c == "app-details-pricing-plan-card"))
+        {
+            return Some(());
+        }
+        let block = matches!(
+            tag,
+            "p" | "li"
+                | "ul"
+                | "div"
+                | "br"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "section"
+                | "tr"
+                | "td"
+                | "th"
+                | "dd"
+                | "dt"
+        );
+        if block {
+            out.push(' ');
+        }
+        for child in n.children() {
+            if let Some(t) = child.value().as_text() {
+                out.push_str(t);
+            } else if let Some(el) = ElementRef::wrap(child) {
+                visit(el, shared, depth.checked_sub(1)?, out)?;
+            }
+        }
+        if block {
+            out.push(' ');
+        }
+        Some(())
+    }
+    let mut out = String::new();
+    visit(n, shared, 64, &mut out)?;
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 fn field(n: ElementRef<'_>, max: usize) -> Option<String> {
-    let s = text(n);
+    let s = text(n, false)?;
     let value = clean(&s, max);
     (!value.is_empty() && s.chars().count() <= max).then_some(value)
 }
@@ -52,19 +113,7 @@ fn plans(root: ElementRef<'_>, url: &str, slug: &str) -> Option<Vec<SearchHit>> 
     let name = field(unique(root, "h1")?, 140)?;
     let section = unique(root, "[data-controller=pricing-component]")?;
     let mut hits = Vec::new();
-    let notes = section
-        .select(&select("p"))
-        .filter(|p| {
-            !p.ancestors().filter_map(ElementRef::wrap).any(|n| {
-                n.value()
-                    .classes()
-                    .any(|c| c == "app-details-pricing-plan-card")
-            })
-        })
-        .map(text)
-        .filter(|line| !line.to_ascii_lowercase().contains("free trial"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let notes = text(section, true)?;
     if notes.chars().count() > 500 {
         return None;
     }
@@ -131,7 +180,7 @@ pub(super) fn parse(q: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
             .next()?
             != url
         {
-            continue;
+            return None;
         }
         valid = true;
         let label = format!("{name} {summary}").to_lowercase();
@@ -187,6 +236,9 @@ mod tests {
             ),
         );
         assert!(parse("missing", html.as_bytes()).unwrap().is_empty());
+        let wrong = html.replace("/good?tracking", "/wrong?tracking");
+        assert!(parse("print", wrong.as_bytes()).is_none());
+        assert!(parse("browse", page(LIST, &card("search", "test")).as_bytes()).is_none());
         let hits = search(SOURCE, "print", 1, async |url| {
             assert_eq!(url, LIST);
             Ok(FetchedBody {
@@ -204,7 +256,7 @@ mod tests {
                 final_url: url,
                 status: 302,
                 content_type: "text/html".into(),
-                bytes: vec![]
+                bytes: page(LIST, &card("good", "shirt")).into_bytes()
             }))
             .await
             .is_err()
@@ -216,6 +268,10 @@ mod tests {
             "fees a/b",
             "fees ..",
             "fees -foo",
+            "fees search",
+            "fees categories",
+            "fees login",
+            "fees checkout",
         ] {
             assert!(request(bad).is_none())
         }
@@ -230,9 +286,13 @@ mod tests {
         let html = page(
             "https://apps.shopify.com/shirts",
             &format!(
-                "<h1>Shirts</h1><div data-controller=pricing-component><p>USD only</p><p>14-day free trial</p>{}{}</div>",
+                "<h1>Shirts</h1><div data-controller=pricing-component><p>USD only</p><p>14-day free trial, then $29/month unless canceled.</p><div>Requires annual prepayment of $96</div>{}{}</div>",
                 card("Base", "Free to install", "Shipping extra"),
-                card("Plus", "$8 / month", "Up to 20% off on 50+")
+                card(
+                    "Plus",
+                    "$1<span>9</span>.99 / month",
+                    "Up to 20% off on 50+"
+                )
             ),
         );
         let hits = parse("fees shirts", html.as_bytes()).unwrap();
@@ -243,8 +303,11 @@ mod tests {
                 .unwrap()
                 .contains("Shipping extra")
         );
-        assert_eq!(hits[1].meta["advertised_price"], "$8 / month");
-        assert_eq!(hits[1].meta["pricing_notes"], "USD only");
+        assert_eq!(hits[1].meta["advertised_price"], "$19.99 / month");
+        assert_eq!(
+            hits[1].meta["pricing_notes"],
+            "USD only 14-day free trial, then $29/month unless canceled. Requires annual prepayment of $96"
+        );
         assert!(
             hits[1].meta["plan_terms"]
                 .as_str()

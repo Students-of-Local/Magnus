@@ -266,7 +266,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
             codec: z.string().regex(/^[A-Za-z0-9+]{1,16}$/).safeParse(h.meta?.codec).data,
             checked_at: z.string().datetime().safeParse(h.meta?.checked_at).data,
-          } : book ? { scope, goodreads_url } : kind ? Object.fromEntries(
+          } : book ? { scope, goodreads_url } : kind === "suppliers" ? {} : kind ? Object.fromEntries(
             [...(nist ? ["matching_rows"] : []), "stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
               ...(kind === "news" ? ["publisher"] : kind === "recent" ? ["journal", "pmid", "first_indexed", "publication_types"] : []),
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
@@ -290,6 +290,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (kind === "suppliers") {
             const handle = h.meta?.handle;
             if (h.source !== selected[0] || typeof handle !== "string" || handle.length > 100
+                || /^(?:search|categories|collections|partners|login|signup|admin|accounts?|checkout|cart|install|auth|api|reviews|developers|help)$/.test(handle)
                 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(handle) || h.url !== "https://apps.shopify.com/" + handle) continue;
             if (query.startsWith("fees ")) {
               const plan = z.object({ advertised_price:z.string().min(1).max(280),
@@ -299,14 +300,14 @@ export function compactTools(server: McpServer, client: LssClient) {
             } else if (h.category !== "supplier_lead") continue;
             Object.assign(details, {handle});
           }
-          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: h.published_at, snippet: nist || catalog ? h.snippet : short(h.snippet, 240) };
+            date: h.published_at, snippet: nist || catalog || kind === "suppliers" ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },

@@ -437,8 +437,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       if (body.query === "fees shirts") {
         assert.deepEqual(body.sources,["builtin:suppliers"]);
         const source=body.sources[0];
-        const lead = { title:"Shirts", url:"https://apps.shopify.com/shirts",source,category:"advertised_plan",
-          snippet:"Check costs.",meta:{ handle:"shirts", advertised_price:"Free to install",
+        const lead = { title:"X".repeat(120)+" | Plus", url:"https://apps.shopify.com/shirts",source,category:"advertised_plan",
+          snippet:"Y".repeat(250)+" Check costs.",meta:{ handle:"shirts", asset_url:"https://example.org/a?ref=ads", advertised_price:"Free to install",
           plan_terms:"Shipping extra. Up to 20% off on 50+.",pricing_notes:"USD" } };
         res.end(JSON.stringify({diagnostics:[{source,ok:true}],hits:[lead,{...lead,url:lead.url+"?ref=bad"}]}));
         return;
@@ -787,6 +787,9 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     const papers = (await call("search", { query: "arxiv:1706.03762" })).hits;
     const fees = (await call("search",{kind:"suppliers",query:"fees shirts"})).hits;
     assert.equal(fees.length,1);
+    assert.equal(fees[0].asset_url,undefined);
+    assert.match(fees[0].title,/Plus$/);
+    assert.match(fees[0].snippet,/Check costs[.]$/);
     assert.equal(fees[0].plan_terms,"Shipping extra. Up to 20% off on 50+.");
     const legacy = (await call("search", { query: "legacy" })).hits;
     assert.equal(legacy.length, 5);
