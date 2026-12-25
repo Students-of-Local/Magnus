@@ -121,6 +121,17 @@ lss search --sources builtin:workflows "rust"
 - Start with NASA and add words or a document number. Results come from [NASA's technical standards table](https://standards.nasa.gov/all-standards), sorted by document date. Look for changes and revalidation separately. Check the linked record before relying on a revision.
 - Use an RFC number to check [RFC Editor](https://www.rfc-editor.org/) status. Follow each replacement by number until you reach the relevant specifications. Updates can amend a document without replacing it.
 
+### Find pull requests and tests in a public GitHub repository
+
+```sh
+lss search --sources builtin:prs --json "serde-rs/json number"
+lss search --sources builtin:tests --json "serde-rs/json test"
+```
+
+Compact agents can use `kind` of `prs` or `tests` with the same query. Start with `owner/repo` and add optional plain words. PR search sends the topic to [GitHub search](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) and shows recently updated matches with their state. For the latest status use `--no-cache`.
+
+For tests, only the repository and the revision lookup go to GitHub. The tool matches all terms against paths in the [default branch tree](https://docs.github.com/en/rest/git/trees#get-a-tree) locally, with filename matches first. Links pin a commit and include the file's Git blob ID in `meta.blob_sha`. Common test directories and filenames are clues. They can include helpers or miss inline tests. No file contents are fetched or executed. Check CI separately. A truncated tree, a response over 2 MB or a rate limit causes a source failure.
+
 Agent catalogs match names and paths in [OpenAI curated skills](https://github.com/openai/skills), [MCP reference servers](https://github.com/modelcontextprotocol/servers) and [GitHub starter workflows](https://github.com/actions/starter-workflows). Links pin the reviewed file to the commit found. Compare `meta.blob_sha` with the Git blob ID before reuse. Inspect code, permissions, dependencies and transitive references separately. A listing carries no security approval. Search never installs or runs the files.
 
 Catalog lookups contact the publisher or GitHub through the configured transport. Names and topics are matched locally. The RFC number is sent to the RFC Editor. Your agent host can see the query. Check failed sources before treating an empty response as a miss.

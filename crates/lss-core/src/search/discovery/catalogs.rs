@@ -1,4 +1,5 @@
 //! Publisher catalogs. Fetch metadata from fixed origins and match names locally.
+mod repository;
 use super::{FetchedBody, LssError, NaiveDate, Result, SearchHit, Value, hit, json};
 use scraper::{Html, Selector};
 
@@ -13,7 +14,10 @@ const REPOS: [(&str, &str); 3] = [
 ];
 
 pub(in crate::search) fn selected(source: &str) -> bool {
-    source.starts_with(STANDARDS) || REPOS.iter().any(|(k, _)| source.starts_with(k))
+    source.starts_with(repository::PRS)
+        || source.starts_with(repository::TESTS)
+        || source.starts_with(STANDARDS)
+        || REPOS.iter().any(|(k, _)| source.starts_with(k))
 }
 
 fn reference(q: &str) -> Option<String> {
@@ -41,7 +45,8 @@ fn reference(q: &str) -> Option<String> {
 }
 
 pub(super) fn valid(source: &str, q: &str) -> bool {
-    (source == STANDARDS && reference(q).is_some())
+    repository::query(source, q).is_some()
+        || (source == STANDARDS && reference(q).is_some())
         || REPOS.iter().any(|(s, _)| source == *s) && !words(q).is_empty()
 }
 
@@ -332,16 +337,45 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
     let data = async |url: &str| -> Result<Value> {
         serde_json::from_str(&get(url).await?).map_err(|_| invalid())
     };
-    let mut hits = if let Some((_, repo)) = REPOS.iter().find(|(s, _)| source == *s) {
+    let repo_query = repository::query(source, q);
+    if (source.starts_with(repository::PRS) || source.starts_with(repository::TESTS))
+        && repo_query.is_none()
+    {
+        return Err(invalid());
+    }
+    let mut hits = if let Some((repo, words)) = repo_query
+        && source == repository::PRS
+    {
+        repository::pulls(
+            repo,
+            &data(&repository::request(repo, words, limit)).await?,
+            limit,
+        )
+    } else if let Some(repo) = repo_query
+        .map(|(r, _)| r)
+        .or_else(|| REPOS.iter().find(|(s, _)| source == *s).map(|(_, r)| *r))
+    {
         let api = format!("https://api.github.com/repos/{repo}");
-        let head = data(&format!("{api}/commits?sha=main&per_page=1")).await?;
+        let branch = if repo_query.is_some() {
+            ""
+        } else {
+            "sha=main&"
+        };
+        let head = data(&format!("{api}/commits?{branch}per_page=1")).await?;
+        if repo_query.is_some() && !head.as_array().is_some_and(|a| a.len() == 1) {
+            return Err(invalid());
+        }
         let commit = sha(&head[0]["sha"]).ok_or_else(invalid)?;
         let id = sha(&head[0]["commit"]["tree"]["sha"]).ok_or_else(invalid)?;
         let tree = data(&format!("{api}/git/trees/{id}?recursive=1")).await?;
         if tree["sha"] != id {
             return Err(invalid());
         }
-        files(source, repo, commit, &tree, q)
+        if let Some((_, terms)) = repo_query {
+            repository::tests(repo, commit, &tree, terms)
+        } else {
+            files(source, repo, commit, &tree, q)
+        }
     } else {
         let url = reference(q).ok_or_else(invalid)?;
         match url.as_str() {
@@ -373,7 +407,7 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
 mod tests {
     use super::*;
 
-    fn body(final_url: String, html: String) -> Result<FetchedBody> {
+    pub(super) fn body(final_url: String, html: String) -> Result<FetchedBody> {
         Ok(FetchedBody {
             status: 200,
             final_url,
