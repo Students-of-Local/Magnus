@@ -285,8 +285,20 @@ export function compactTools(server: McpServer, client: LssClient) {
               unit: z.string().max(40), basis: z.string().max(100), footnotes: z.array(z.string().max(240)).max(10),
               data_url: z.string(),
             }).safeParse(h.meta);
-            if (h.source !== selected[0] || !data.success || h.url !== "https://data.bls.gov/timeseries/" + data.data.series_id ||
-                data.data.data_url !== "https://api.bls.gov/publicAPI/v1/timeseries/data/" + data.data.series_id) continue;
+            if (h.source !== selected[0] || !data.success) continue;
+            const [, term, requested] = /^(.+?)(?: (\d{4}-\d{2}))?$/.exec(query.trim().toLowerCase()) ?? [];
+            const series = new Map([
+              ["eggs","APU0000708111"], ["milk","APU0000709112"], ["bread","APU0000702111"],
+              ["gasoline","APU000074714"], ["gas","APU000074714"], ["cpi","CUUR0000SA0"],
+              ["cpi-u","CUUR0000SA0"], ["consumer price index","CUUR0000SA0"],
+              ["unemployment","LNS14000000"], ["unemployment rate","LNS14000000"],
+            ]);
+            const {series_id, period, data_url} = data.data;
+            const [year, month] = period.split("-");
+            if (!term || series.get(term) !== series_id || (requested && requested !== period) ||
+                period > new Date().toISOString().slice(0,7) ||
+                data_url !== "https://api.bls.gov/publicAPI/v1/timeseries/data/" + series_id ||
+                h.url !== data_url + `#:~:text=%22year%22%3A%22${year}%22%2C%22period%22%3A%22M${month}%22`) continue;
             Object.assign(details, data.data);
           }
           const hub = kind?.startsWith("hf_");

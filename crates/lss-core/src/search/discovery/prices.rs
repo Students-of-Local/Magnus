@@ -34,7 +34,9 @@ fn series(q: &str) -> Option<Series> {
         "milk" => ("APU0000709112", "Fortified fresh whole milk", "USD/gallon"),
         "bread" => ("APU0000702111", "White pan bread", "USD/lb"),
         "gasoline" | "gas" => ("APU000074714", "Regular unleaded gasoline", "USD/gallon"),
-        "cpi" | "cpi-u" => ("CUUR0000SA0", "All items CPI-U", "index (1982-84=100)"),
+        "cpi" | "cpi-u" | "consumer price index" => {
+            ("CUUR0000SA0", "All items CPI-U", "index (1982-84=100)")
+        }
         "unemployment" | "unemployment rate" => ("LNS14000000", "US unemployment rate", "percent"),
         _ => return None,
     };
@@ -97,8 +99,19 @@ pub(super) fn parse(q: &str, today: NaiveDate, data: &Value) -> Option<Vec<Searc
             if note.as_object()?.is_empty() {
                 continue;
             }
-            let text = note["text"].as_str().or_else(|| note["code"].as_str())?;
-            flags.push(clean(text, 120));
+            let mut parts = Vec::new();
+            for key in ["code", "text"] {
+                if let Some(field) = note.get(key) {
+                    let value = field.as_str()?.trim();
+                    if !value.is_empty() {
+                        parts.push(value);
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            flags.push(clean(&parts.join(" "), 120));
         }
         let area = if spec.id == "LNS14000000" {
             "US, seasonally adjusted"
@@ -109,7 +122,10 @@ pub(super) fn parse(q: &str, today: NaiveDate, data: &Value) -> Option<Vec<Searc
             SOURCE,
             "monthly_observation",
             &format!("{} | {month} | {value} {}", spec.label, spec.unit),
-            format!("https://data.bls.gov/timeseries/{}", spec.id),
+            format!(
+                "{}#:~:text=%22year%22%3A%22{year}%22%2C%22period%22%3A%22M{m}%22",
+                spec.url()
+            ),
             &format!(
                 "BLS {}. {area}. Monthly observation. {}",
                 spec.id,
@@ -143,7 +159,12 @@ mod tests {
             ("milk", "APU0000709112", "USD/gallon"),
             ("bread", "APU0000702111", "USD/lb"),
             ("gasoline", "APU000074714", "USD/gallon"),
-            ("CPI", "CUUR0000SA0", "index (1982-84=100)"),
+            ("consumer price index", "CUUR0000SA0", "index (1982-84=100)"),
+            (
+                "consumer price index 2025-07",
+                "CUUR0000SA0",
+                "index (1982-84=100)",
+            ),
             ("unemployment rate", "LNS14000000", "percent"),
         ] {
             let s = series(q).unwrap();
@@ -163,15 +184,19 @@ mod tests {
     fn reported_month_and_unit_stay_attached() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
         let mut data = json!({"status":"REQUEST_SUCCEEDED","message":[],"Results":{"series":[{"seriesID":"APU0000708111","data":[
-            {"year":"2026","period":"M10","value":"2.201","footnotes":[{}]},
+            {"year":"2026","period":"M10","value":"2.201","footnotes":[{"text":" ","code":"R"}]},
             {"year":"2027","period":"M01","value":"3","footnotes":[{}]},
-            {"year":"2026","period":"M11","value":"2.300","footnotes":[{"text":"Preliminary"}]}
+            {"year":"2026","period":"M11","value":"2.300","footnotes":[{"text":"Preliminary","code":"P"}]}
         ]}]}});
         let get = |q, d: &Value| parse(q, today, d);
         let h = get("eggs", &data).unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!(h[0].meta["value"], "2.300");
-        assert_eq!(h[0].meta["footnotes"], json!(["Preliminary"]));
+        assert_eq!(h[0].meta["footnotes"], json!(["P Preliminary"]));
+        assert_eq!(h[1].meta["footnotes"], json!(["R"]));
+        assert_ne!(h[0].url, h[1].url);
+        assert!(h[0].url.ends_with("%22M11%22"));
+        assert!(h[1].url.ends_with("%22M10%22"));
         assert_eq!(
             get("eggs 2026-10", &data).unwrap()[0].meta["value"],
             "2.201"
@@ -179,9 +204,13 @@ mod tests {
         assert!(get("eggs 2027-01", &data).unwrap().is_empty());
         assert!(get("eggs 2026-09", &data).unwrap().is_empty());
         assert!(get("milk", &data).is_none());
-        data["Results"]["series"][0]["data"][0]["period"] = json!("M11");
-        assert!(get("eggs", &data).is_none());
         data["status"] = json!("REQUEST_FAILED");
+        assert!(get("eggs", &data).is_none());
+        data["status"] = json!("REQUEST_SUCCEEDED");
+        data["message"] = json!(["no series"]);
+        assert!(get("eggs", &data).is_none());
+        data["message"] = json!([]);
+        data["Results"]["series"][0]["data"][0]["period"] = json!("M11");
         assert!(get("eggs", &data).is_none());
     }
 }
