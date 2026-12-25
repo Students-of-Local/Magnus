@@ -4,6 +4,30 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Compare publisher disclosures offline
+
+Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.
+
+~~~sh
+lss local provenance <<'JSON'
+{"sites":[
+  {"url":"https://alpha.pages.dev","expected_host":"news.example",
+   "schema":{"publisher":{"name":"Example News","url":"https://news.example","parentOrganization":{"name":"Example Group"}}}},
+  {"url":"https://news.example","schema":{"publisher":{"name":"Example News"}}}
+]}
+JSON
+~~~
+
+Compare the page and publisher separately. The flag `unexpected_host` concerns the page, while `unexpected_publisher_host` concerns the declared publisher URL. Both use the independent host. The flag `external_publisher_host` compares the page with the publisher.
+
+Look at the one-based record numbers in comparisons. A repeated name or a [publisher claim](https://schema.org/publisher) is a lead anyone can copy. A parent name or a link to an outside host may reflect syndication. Check inconsistencies against independent records before attributing ownership. Different tenants of one service can be unrelated.
+
+Platform hints use only the address suffixes of GitHub Pages, Cloudflare Pages, Netlify, Vercel, WordPress.com and Read the Docs. Custom domains can hide this signal. A null hint means unknown. This tool never visits a site or locates its underlying server.
+
+Use ASCII DNS hosts, including punycode, and HTTP or HTTPS URLs without credentials or ports. The optional schema contains a publisher with a name, optional URL in `url`, optional parent name in `parentOrganization.name` and up to eight `sameAs` links. Link comparisons match the scheme, normalized host, path, query and fragment. Only hosts appear in the report. Two profiles on the same host remain distinct. When you control the project, pass its parsed `package.json` under `package_json` to see up to 128 direct dependency names. A declaration cannot prove the code is deployed.
+
+Pipe 1 to 12 records as one UTF-8 JSON object, up to 256 KiB and 16 container levels deep. Reports over 32 KiB fail. Split a large request before retrying. The command discards version strings and page paths. Use only public labels and package names you intend to share.
+
 ## Find a figure and take it into a report
 
 Use a screenshot or a fragment of the same picture. [Book matching](../README.md#find-a-picture-or-a-detail-in-a-book) works without a text layer. For a PDF hit, check the source hash, then pass its physical page and four box coordinates to [page export](local-capture.md). This example uses an illustrative match on page 28.
