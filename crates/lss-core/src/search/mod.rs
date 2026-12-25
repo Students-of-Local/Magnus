@@ -460,6 +460,17 @@ pub async fn meta_search(
             env!("CARGO_PKG_REPOSITORY")
         );
     }
+    if discovery && sources[0] == discovery::licenses::SOURCE {
+        if opts.with_highlights || parsed_q.has_filters() {
+            return Err(crate::error::LssError::InvalidArgument {
+                field: "query".into(),
+                message: "Look up SPDX names without operators or highlights.".into(),
+            });
+        }
+        network.max_redirects = 0;
+        network.allow_private_urls = false;
+        network.max_body_bytes = network.max_body_bytes.min(1_000_000);
+    }
     let scans = discovery && sources[0] == discovery::scans::SOURCE;
     if scans {
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();

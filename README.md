@@ -511,7 +511,19 @@ lss search "München" --sources builtin:places --json
 - `builtin:news` checks a phrase locally against titles and descriptions in the current [English UN News feed](https://news.un.org/feed/subscribe/en/news/all/rss.xml). Results link to UN News stories published in the last seven days, in feed order. Coverage depends on what remains in the feed. Verify claims with independent sources.
 - `builtin:places` sends a place name to [Open-Meteo](https://open-meteo.com/en/docs/geocoding-api). The [free API](https://open-meteo.com/en/terms) is for noncommercial use. Compare regions and countries before using a [GeoNames](https://www.geonames.org/) result. Map links open [OpenStreetMap](https://www.openstreetmap.org/copyright) at the listed coordinates.
 
+#### Check a license identifier
+
+Try compact search with {"kind":"licenses","query":"Apache-2.0"} or run
+~~~sh
+lss search --sources builtin:licenses "MIT"
+lss search --sources builtin:licenses "public license"
+~~~
+
+An exact ID takes priority. A name search returns matching words from the [SPDX license list](https://spdx.org/licenses/). Check the identifier, deprecation flag and list version. For a particular project, inspect its license file, notices, exceptions and the relevant revision separately.
+
 #### Find US law by jurisdiction
+
+Compact search accepts {"kind":"law","query":"US 17 USC 107"}, {"kind":"law","query":"OH security deposit"} or a state code followed by directory. Check the jurisdiction, the source text and any amendments. A locator links to a code or section. A lead is a search match. Neither verifies that the law is in force.
 
 `lss search directory --sources law:IL,law:DC --json` returns code portals without sending the terms to a search engine. All 50 states, DC and federal law (`law:US`) have a directory. Direct section formats include `17 USC 107` (US), `CIV 1542` (CA), `RPP 235-B` (NY), `3105.01` (OH), `55.1-1200` (VA) and `59.18.060` (WA). A generated URL is an unverified locator. Some publishers restrict automated reading.
 
