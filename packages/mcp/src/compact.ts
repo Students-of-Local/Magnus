@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { navigation } from "./navigation.js";
 import { z } from "zod";
 import type { LssClient } from "./client.js";
 import { UNTRUSTED_DATA_NOTICE, wrapUntrustedPayload } from "./types.js";
@@ -23,15 +24,48 @@ const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).
 
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
+// Restrict agent discovery to review pages from the requested publisher.
+const catalogs = {
+  standards: /^https:\/\/(?:www\.mmpds\.org\/mmpds-\d{4}-released\/|www\.rfc-editor\.org\/info\/rfc[1-9]\d{0,4}\/|standards\.nasa\.gov\/standard\/NASA\/NASA-[A-Z0-9_-]+)$/,
+  skills: /^https:\/\/github\.com\/openai\/skills\/blob\/[a-f0-9]{40}\/skills\/\.curated\/[A-Za-z0-9][\w.-]{0,99}\/SKILL\.md$/,
+  tools: /^https:\/\/github\.com\/modelcontextprotocol\/servers\/blob\/[a-f0-9]{40}\/src\/[A-Za-z0-9][\w.-]{0,99}\/README\.md$/,
+  workflows: /^https:\/\/github\.com\/actions\/starter-workflows\/blob\/[a-f0-9]{40}\/(?:automation|ci|code-scanning|deployments|pages)\/[A-Za-z0-9][\w.-]{0,99}\.yml$/,
+};
+
+function standardMatches(query: string, url: string) {
+  const q = query.trim();
+  const rfc = /^rfc\s*([1-9]\d{0,4})$/i.exec(q);
+  if (rfc) return url === "https://www.rfc-editor.org/info/rfc" + rfc[1] + "/";
+  if (/^nasa(?:[ -]|$)/i.test(q)) return url.startsWith("https://standards.nasa.gov/");
+  return /mmpds|^mil-hdbk-5j?$/i.test(q) && url.startsWith("https://www.mmpds.org/");
+}
+
+const opportunities = {
+  us_help: /^https:\/\/www\.usa\.gov\/(?:es\/)?(?=[a-z0-9-]{1,200}$)[a-z0-9]+(?:-[a-z0-9]+)*$/,
+  grants: /^https:\/\/simpler\.grants\.gov\/opportunity\/[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}$/,
+  scholarships: /^https:\/\/scholarshipamerica\.org\/scholarship\/[a-zA-Z0-9][a-zA-Z0-9-]{0,199}\/$/,
+  jobs: /^https:\/\/cityjobs\.nyc\.gov\/job\/\d{1,10}$/,
+  courses: /^https:\/\/ocw\.mit\.edu\/courses\/[a-zA-Z0-9][a-zA-Z0-9-]{0,199}\/$/,
+};
+function jobBoard(query: string, url: string) {
+  const match = /^https:\/\/jobs\.ashbyhq\.com\/([a-zA-Z0-9][a-zA-Z0-9-]{0,159})\/[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}$/.exec(url);
+  return match && match[1] === query.split("|")[0]?.trim();
+}
+
 const sources = {
+  us_help: ["builtin:us_help"],
+  grants: ["builtin:grants"], scholarships: ["builtin:scholarships"], jobs: ["builtin:jobs"], courses: ["builtin:courses"],
+  standards: ["builtin:standards"], skills: ["builtin:skills"], tools: ["builtin:tools"], workflows: ["builtin:workflows"],
+  music: ["builtin:music"], radio: ["builtin:radio"],
   hf_models: ["builtin:hf:models"], hf_datasets: ["builtin:hf:datasets"], hf_spaces: ["builtin:hf:spaces"],
-  docs: ["builtin:docs"],
+  docs: ["builtin:docs"], nist: ["builtin:nist"],
   goodreads: ["builtin:goodreads"],
   github: ["github"],
   social: ["bluesky", "hn"],
   papers: ["arxiv", "openalex", "pmc"],
   images: ["wikimedia", "openverse"],
   video: ["builtin:youtube"],
+  recent: ["builtin:recent"], news: ["builtin:news"],
   audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
   archives: ["archive", "loc", "documentcloud"],
   uk_records: ["builtin:uk-records"],
@@ -61,6 +95,47 @@ function passages(markdown: string, find: string, url: string, warnings: number)
   return fits(reply) ? reply : failure("Page metadata too large.");
 }
 
+async function manual(client: LssClient, url: string, topic: string) {
+  try {
+    const valid = (s: string) => {
+      const u = new URL(s);
+      return s.startsWith("https://") && !u.username && !u.password && !s.includes("\\")
+        && /^\??[A-Za-z0-9]{0,12}$/.test(u.search);
+    };
+    if (!valid(url)) return failure("Use a public HTTPS manual link without credentials or query values.");
+    const page = await client.ingest({ target: url, query: "manual: " + topic, chunkTokens: 300, topChunks: 4, maxChars: 500 });
+    const info = z.object({ at_limit: z.boolean(), check_edition: z.literal(true),
+      leads: z.array(z.object({ label: z.string().min(1).max(360), url: z.string().max(1536) })).max(5)
+    }).parse(page.metadata?.manual);
+    const dir = new URL(".", page.source);
+    if (!valid(page.source) || dir.origin !== new URL(url).origin || !Array.isArray(page.chunks)
+        || page.chunks.length > 4 || info.leads.some(l => !valid(l.url) || l.url.includes("%")
+          || l.url.includes("..") || /[?=&@]/.test(new URL(l.url).hash) || !new URL(l.url).href.startsWith(dir.href)))
+      return failure("Unexpected manual location or content. Check the original.");
+    const data = { url: page.source, title: short(page.title, 240), warnings: page.scan.findings.length,
+      checkEdition: true, atLimit: info.at_limit, leads: [] as typeof info.leads, passages: [] as object[] };
+    for (const [i, link] of info.leads.entries()) {
+      if (fits(result({ ...data, leads: [...data.leads, link] }))) data.leads.push(link);
+      else { data.atLimit = true; break; }
+      if (i === 2 && page.chunks.length) { data.atLimit ||= info.leads.length > 3; break; }
+    }
+    for (const c of page.chunks) {
+      if (!Number.isSafeInteger(c.index) || c.index < 0 || !Number.isFinite(c.score) || c.score <= 0 || !c.text.trim())
+        return failure("Invalid manual passage.");
+      const item = { index: c.index, heading: c.heading && short(c.heading, 180), text: c.text };
+      if (!fits(result({ ...data, passages: [...data.passages, item] }))) { data.atLimit = true; break; }
+      data.passages.push(item);
+    }
+    const out = result(data);
+    return fits(out) && (data.leads.length || data.passages.length || (!info.leads.length && !page.chunks.length))
+      ? out : failure("Manual result too large or incomplete. Try a section URL.");
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Manual still loading"))
+      return failure("Manual still loading. Try a public text version.");
+    return failure("Manual lookup failed. Check the URL and installed CLI version.");
+  }
+}
+
 async function captions(client: LssClient, url: string, language: string, find: string) {
   if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(url))
     return failure("Use a canonical YouTube watch URL for captions.");
@@ -86,22 +161,24 @@ async function captions(client: LssClient, url: string, language: string, find: 
 }
 
 export function compactTools(server: McpServer, client: LssClient) {
-  server.tool("search", "Find public leads. Choose kind, editions or siteLanguage, or omit all for broad search. For uk_records use years and terms, e.g. 1200-1299 Waleton Botle. Goodreads links via Open Library. Check failed sources. Use read to verify.",
+  server.tool("search", "Public leads. Choose kind, editions or siteLanguage. Verify sources.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
-      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Look up a named topic's site via Wikidata. Use a Wikipedia language code such as en or ja. Verify the listing."),
-      fast: z.boolean().optional().describe("Broad only. Allow 1.2 seconds per source. Omit to retry with 3 seconds."),
+      siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata site language (ja)"),
+      fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("scans: Wikisource edition then phrase (en fr de es it la nl pl pt ru sv zh). docs: Python, NumPy, SciPy or pandas then symbol. hf_*: Hub repo or arxiv:YYMM.NNNN[N]."),
-      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Only linked topics, e.g. en:ja for English to Japanese") },
+        .describe("us_help: USA.gov EN/ES. jobs: NYC or Ashby slug | terms. courses: MIT. standards: MMPDS, NASA, RFC 9110. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. news: UN week. recent: Europe PMC month. scans: lang + phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+      editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("Linked topics (en:ja)") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
-      if (fast && (kind || editions)) return failure("Use fast only for broad search. Omit kind and editions.");
+      if (fast && ((kind && kind !== "video") || editions)) return failure("Use fast with broad or video search.");
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
-        const selected = siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
+        const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query, sources: selected, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast ? 1200 : kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : catalog || kind === "goodreads" ? 10000 : undefined,
         });
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
@@ -118,6 +195,29 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const audio = kind === "radio" || kind === "music";
+          if (audio) {
+            if (kind === "radio") {
+              const checked = z.string().datetime().safeParse(h.meta?.checked_at).data;
+              const age = checked ? Date.now() - Date.parse(checked) : NaN;
+              if (!Number.isFinite(age) || age < 0 || age > 7 * 86400000) continue;
+            }
+            const prefix = kind === "music" ? "https://musicbrainz.org/recording/" : "https://www.radio-browser.info/history/";
+            if (h.published_at != null || h.source !== selected[0] || !h.url.startsWith(prefix) ||
+              !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(h.url.slice(prefix.length)) ||
+              [h.title, h.snippet, h.author].some(v => v != null && (typeof v !== "string" ||
+                /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
+          }
+          const blob = h.meta?.blob_sha;
+          if (catalog && (h.source !== selected[0] || !catalog.test(h.url) ||
+            (kind === "standards" && !standardMatches(query, h.url)) ||
+            (kind !== "standards" && (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob))))) continue;
+          if (opportunity && (h.source !== selected[0] || !(kind === "jobs" && query.includes("|")
+            ? jobBoard(query, h.url) : opportunity.test(h.url)))) continue;
+          if (kind === "jobs" && /^\d+$/.test(query) && h.url !== "https://cityjobs.nyc.gov/job/" + query) continue;
+          const nist = kind === "nist";
+          if (nist && (h.source !== "builtin:nist" ||
+              !/^https:\/\/webbook\.nist\.gov\/cgi\/cbook\.cgi\?ID=C[1-9]\d{4,9}&Mask=4(?:#Thermo-Phase)?$/.test(h.url))) continue;
           const book = kind === "goodreads";
           const scope = h.meta?.scope;
           const goodreads_url = h.meta?.goodreads_url;
@@ -125,8 +225,20 @@ export function compactTools(server: McpServer, client: LssClient) {
             !/^https:\/\/www\.goodreads\.com\/book\/show\/[1-9]\d{0,17}$/.test(goodreads_url) ||
             !(scope === "work" && /^https:\/\/openlibrary\.org\/works\/OL[1-9]\d{0,17}W$/.test(h.url) ||
               scope === "edition" && /^https:\/\/openlibrary\.org\/books\/OL[1-9]\d{0,17}M$/.test(h.url)))) continue;
-          const details = book ? { scope, goodreads_url } : kind ? Object.fromEntries(
-            ["stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
+          const details = kind === "us_help" ? {} : opportunity ? {
+            amount: z.string().max(120).safeParse(h.meta?.amount).data,
+            deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
+            preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
+            qualifications: z.string().max(600).safeParse(h.meta?.qualifications).data,
+          } : catalog ? (kind === "standards" ? {} : { blob_sha: blob }) : kind === "music" ? {
+            duration_ms: Number.isSafeInteger(h.meta?.duration_ms) ? h.meta?.duration_ms : undefined,
+          } : kind === "radio" ? {
+            country: z.string().regex(/^[A-Z]{2}$/).safeParse(h.meta?.country).data,
+            codec: z.string().regex(/^[A-Za-z0-9+]{1,16}$/).safeParse(h.meta?.codec).data,
+            checked_at: z.string().datetime().safeParse(h.meta?.checked_at).data,
+          } : book ? { scope, goodreads_url } : kind ? Object.fromEntries(
+            [...(nist ? ["matching_rows"] : []), "stars", "language", "doi", "oa_pdf_url", "asset_url", "license", "duration_secs", "channel_id",
+              ...(kind === "news" ? ["publisher"] : kind === "recent" ? ["journal", "pmid", "first_indexed", "publication_types"] : []),
               ...(kind === "uk_records" ? ["reference", "repository", "covering_dates", "date_match"] : [])]
               .flatMap<[string, string | number]>(key => {
                 const value = h.meta?.[key];
@@ -139,13 +251,19 @@ export function compactTools(server: McpServer, client: LssClient) {
           const hub = kind?.startsWith("hf_");
           const papers = hub && Array.isArray(h.meta?.papers) ? h.meta.papers.filter((v: unknown) =>
             typeof v === "string" && /^https:\/\/arxiv\.org\/abs\/[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$/.test(v)).slice(0, 3) : [];
-          const lead = { title: editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+          const paper = h.source.split("+").includes("arxiv") &&
+            /^https:\/\/arxiv\.org\/(abs|pdf)\/((?:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}|[A-Za-z][A-Za-z.\-]{0,48}\/[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{3})(?:v[1-9][0-9]{0,8})?)$/.exec(h.url);
+          const related = paper && paper[1] === "abs" && h.meta?.pdf_url === "https://arxiv.org/pdf/" + paper[2]
+            ? { pdf_url: h.meta.pdf_url }
+            : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
+              ? { abstract_url: h.meta.abstract_url } : {};
+          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
-            ...details, author: kind && h.author ? short(h.author, 100) : undefined,
-            date: h.published_at, snippet: short(h.snippet, 240) };
+            ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
+            date: h.published_at, snippet: nist || catalog ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }
         const reply = result({ hits, failed, omitted: res.hits.length - hits.length },
@@ -157,17 +275,45 @@ export function compactTools(server: McpServer, client: LssClient) {
     });
 
   let snapshot: { url: string; id: string; final: string; text: string[]; warnings: number } | undefined;
-  server.tool("read", "Read a public URL. Use find for passages, or find with captions for timed YouTube words. For paging use next as cursor.",
+  let index: (ReturnType<typeof navigation> & { url: string; id: string }) | undefined;
+  server.tool("read", "Public URL. manual: vehicle topic. find: text (+captions on YouTube). links: words or *. cursor: next.",
     { url: readUrl, cursor: z.string().max(60).optional(),
-      find: z.string().trim().min(1).max(240).optional(),
-      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language, e.g. en") },
-    async ({ url, cursor, find, captions: language }) => {
+      links: z.string().trim().min(1).refine(s => Array.from(s).length <= 120).optional(),
+      find: z.string().trim().min(1).max(240).optional(), manual: z.string().trim().min(1).max(240).optional(),
+      captions: z.string().regex(/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/).optional().describe("Caption language (en)") },
+    async ({ url, cursor, links, find, manual: topic, captions: language }) => {
+      if (topic) return cursor !== undefined || links || find || language ? failure("Use manual alone with the URL.") : manual(client, url, topic);
+      if (links && (find || language || cursor !== undefined)) return failure("Use links alone with the URL.");
       if (cursor !== undefined && (find || language)) return failure("Use cursor alone with the URL.");
       if (language) {
         if (!find || !/[\p{L}\p{N}]/u.test(find)) return failure("Provide words to find in captions.");
         return captions(client, url, language, find);
       }
       try {
+        if (links || cursor?.startsWith("l:")) {
+          let offset = 0;
+          if (links) {
+            const page = await client.scrape({ url, maxChars: 32000, fallbackArchive: false });
+            if (!(page.status >= 200 && page.status < 300) || page.js_heavy_detected)
+              return failure("No usable link list. Try another page.");
+            index = { ...navigation(page, links), url, id: "l:" + randomUUID() };
+          } else {
+            offset = Number(cursor!.split(":")[2]);
+            if (!index || index.url !== url || !Number.isInteger(offset) || offset < 1
+                || offset >= index.rows.length || cursor !== index.id + ":" + offset)
+              return failure("Expired or invalid cursor. Search links again.");
+          }
+          const { id, rows, skipped, omitted, atLimit, warnings } = index;
+          const chunk = rows.slice(offset, offset + 10);
+          do {
+            const end = offset + chunk.length;
+            const next = end < rows.length ? id + ":" + end : null;
+            const reply = result({ links: chunk, skipped, omitted, atLimit, warnings, next });
+            if (fits(reply)) return reply;
+            chunk.pop();
+          } while (chunk.length);
+          return failure("Link metadata too large.");
+        }
         let start = 0;
         if (cursor === undefined) {
           const page = await client.scrape({ url, maxChars: find ? sampleLimit : 32000, fallbackArchive: false });

@@ -1833,9 +1833,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -1916,11 +1916,13 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lss-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "lss-core",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -1930,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "lss-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "axum",
@@ -1945,6 +1947,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roxmltree",
+ "rustix 1.1.7",
  "scraper",
  "serde",
  "serde_json",
@@ -2045,7 +2048,7 @@ version = "0.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57804b2c9b69967f1536a56f86297e367a33b19e98852ed624b84551cdbc0d90"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -2876,9 +2879,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
@@ -3365,7 +3368,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -3945,7 +3948,7 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_derive",
  "smallvec",
@@ -4038,7 +4041,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "libc",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wasmtime-environ",
  "wasmtime-internal-versioned-export-macros",
  "windows-sys 0.61.2",
@@ -4344,7 +4347,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
 dependencies = [
  "libc",
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]

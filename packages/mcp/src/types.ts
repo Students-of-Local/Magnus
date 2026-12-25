@@ -54,7 +54,7 @@ export interface ScrapeResult {
   description?: string;
   markdown: string;
   links: string[];
-  media: Array<{ kind: string; url: string; alt?: string }>;
+  media: Array<{ kind: string; url: string; alt?: string; protocol?: "hls" | "dash" }>;
   json_ld?: unknown[];
   product?: ProductMetadata;
   fetch_tier: string;
@@ -214,6 +214,13 @@ export interface RedditThreadResponse {
 }
 
 export interface LocalMediaResult {
+  video_window?: {
+    start_frame: number;
+    inspected_frames: number;
+    selected_frames: number[];
+    scored_frames: number[];
+    next_frame: number | null;
+  };
   warnings: string[];
   safety_notice: string;
   untrusted_source: true;

@@ -1,7 +1,7 @@
 {
   "name": "@local-studio/search",
-  "version": "0.1.0",
-  "description": "TypeScript SDK and MCP server for Local Studio Search (lss)",
+  "version": "0.3.0",
+  "description": "TypeScript SDK and MCP server for Magnus (lss)",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

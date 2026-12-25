@@ -220,7 +220,7 @@ pub fn unwrap_ddg_redirect(raw_href: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string())
 }
 
-/// Optional Brave Search API connector (when LSS_BRAVE_API_KEY is configured).
+/// The web and all presets send terms here when `brave_api_key` or `LSS_BRAVE_API_KEY` is set.
 pub async fn search_brave(
     client: &Client,
     api_key: &str,
@@ -828,7 +828,7 @@ pub async fn search_marginalia(
     Ok(hits)
 }
 
-/// Optional BYOK Exa Search API connector (`LSS_EXA_API_KEY`).
+/// The web and all presets send terms here when `exa_api_key` or `LSS_EXA_API_KEY` is set.
 pub async fn search_exa(
     client: &Client,
     api_key: &str,
@@ -1004,6 +1004,27 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn file_formats_keep_web_fallback_for_false_extensions() {
+        let filters = crate::search::operators::ParsedQuery::parse("map ext:pdf", &[], &[], None);
+        let html = r#"<div class="result"><a class="result__a" href="https://example.org/map.pdf.html">Map</a></div>"#;
+        assert!(preferred_hits(html, 1, &filters).is_none());
+        assert!(preferred_hits(&html.replace(".html", ""), 1, &filters).is_some());
+    }
+
+    #[test]
+    fn site_paths_keep_web_fallback_for_the_wrong_section() {
+        let filters = crate::search::operators::ParsedQuery::parse(
+            "manual site:example.org/docs/",
+            &[],
+            &[],
+            None,
+        );
+        let html = r#"<div class="result"><a class="result__a" href="https://example.org/news/">Manual</a></div>"#;
+        assert!(preferred_hits(html, 1, &filters).is_none());
+        assert!(preferred_hits(&html.replace("/news/", "/docs/"), 1, &filters).is_some());
     }
 
     #[tokio::test]

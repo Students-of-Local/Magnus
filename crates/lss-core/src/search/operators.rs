@@ -1,12 +1,13 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use url::Url;
+use url::{Position, Url};
 
 use crate::types::SearchHit;
 
 /// Parsed search operators extracted from a user query plus explicit CLI/API filters.
-/// Supports SearXNG/Google-style `site:domain.com`, `-site:domain.com`, `filetype:pdf`, `ext:epub`, `intitle:word`, `intitle:"exact phrase"`.
+/// Supports SearXNG/Google-style `site:domain.com/path/`, `-site:domain.com`, `filetype:pdf`, `ext:epub`, `intitle:word`, `intitle:"exact phrase"`.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedQuery {
     /// Query stripped of operator directives for APIs that do not parse Google syntax (OpenAlex, Wikipedia, HN, etc.).
@@ -25,16 +26,10 @@ impl ParsedQuery {
         extra_filetype: Option<&str>,
     ) -> Self {
         let mut clean_parts = Vec::new();
-        let mut include_domains: Vec<String> = extra_include
-            .iter()
-            .map(|d| normalize_domain(d))
-            .filter(|d| !d.is_empty())
-            .collect();
-        let mut exclude_domains: Vec<String> = extra_exclude
-            .iter()
-            .map(|d| normalize_domain(d))
-            .filter(|d| !d.is_empty())
-            .collect();
+        let mut include_domains: Vec<String> =
+            extra_include.iter().map(|d| normalize_site(d)).collect();
+        let mut exclude_domains: Vec<String> =
+            extra_exclude.iter().map(|d| normalize_site(d)).collect();
         let mut filetype = extra_filetype
             .map(|f| f.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|f| !f.is_empty());
@@ -43,15 +38,16 @@ impl ParsedQuery {
 
         while let Some(token) = words.next() {
             let lower = token.to_ascii_lowercase();
-            if let Some(dom) = lower.strip_prefix("site:") {
-                let d = normalize_domain(dom);
-                if !d.is_empty() && !include_domains.contains(&d) {
-                    include_domains.push(d);
-                }
-            } else if let Some(dom) = lower.strip_prefix("-site:") {
-                let d = normalize_domain(dom);
-                if !d.is_empty() && !exclude_domains.contains(&d) {
-                    exclude_domains.push(d);
+            if lower.starts_with("site:") || lower.starts_with("-site:") {
+                let (name, value) = token.split_once(':').unwrap();
+                let sites = if name.starts_with('-') {
+                    &mut exclude_domains
+                } else {
+                    &mut include_domains
+                };
+                let site = normalize_site(value);
+                if !sites.contains(&site) {
+                    sites.push(site);
                 }
             } else if let Some(ft) = lower
                 .strip_prefix("filetype:")
@@ -103,44 +99,40 @@ impl ParsedQuery {
             || !self.intitle_terms.is_empty()
     }
 
-    /// Deterministically enforce domain, filetype, and intitle constraints post-RRF
-    /// so every single engine honors them uniformly.
+    pub(super) fn valid_sites(&self) -> bool {
+        !self
+            .include_domains
+            .iter()
+            .chain(&self.exclude_domains)
+            .any(String::is_empty)
+    }
+
+    pub(super) fn filter_cache_key(&self) -> String {
+        // A comma can itself be part of a path. Keep list boundaries unambiguous.
+        serde_json::to_string(&(&self.include_domains, &self.exclude_domains, &self.filetype))
+            .unwrap()
+    }
+
+    /// Enforce the same filters for fallback selection, ranking and direct sources.
     pub fn matches_hit(&self, hit: &SearchHit) -> bool {
-        if !self.include_domains.is_empty() || !self.exclude_domains.is_empty() {
-            let url = Url::parse(&hit.url).ok();
-            let host = url
-                .as_ref()
-                .and_then(Url::host_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if (!self.include_domains.is_empty()
-                && !self
-                    .include_domains
-                    .iter()
-                    .any(|d| domain_matches(&host, d)))
-                || self
-                    .exclude_domains
-                    .iter()
-                    .any(|d| domain_matches(&host, d))
-            {
+        if self.filetype.is_some()
+            || !self.include_domains.is_empty()
+            || !self.exclude_domains.is_empty()
+        {
+            let Some(url) = web_url(&hit.url) else {
+                return false;
+            };
+            if !self.valid_sites() {
                 return false;
             }
-        }
-
-        if let Some(ft) = self.filetype.as_deref() {
-            let url_lower = hit.url.to_ascii_lowercase();
-            let title_lower = hit.title.to_ascii_lowercase();
-            let dot_ext = format!(".{ft}");
-            let path_ext = format!("/{ft}/");
-            let meta_has_ft = hit
-                .meta
-                .values()
-                .filter_map(|v| v.as_str())
-                .any(|s| s.to_ascii_lowercase().contains(&dot_ext));
-            if !url_lower.contains(&dot_ext)
-                && !url_lower.contains(&path_ext)
-                && !title_lower.contains(&format!("[{ft}]"))
-                && !meta_has_ft
+            let path = path_key(url.path());
+            let matches = |site: &String| site_matches(&url, &path, site);
+            if (!self.include_domains.is_empty() && !self.include_domains.iter().any(matches))
+                || self.exclude_domains.iter().any(matches)
+                || self
+                    .filetype
+                    .as_deref()
+                    .is_some_and(|ext| !matches_format(hit, &url, &path, ext))
             {
                 return false;
             }
@@ -163,6 +155,132 @@ impl ParsedQuery {
 
         true
     }
+}
+
+fn web_url(raw: &str) -> Option<Url> {
+    Url::parse(raw).ok().filter(|u| {
+        matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none()
+    })
+}
+
+fn file_path(url: &Url, path: &str, ext: &str) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if matches!(host, "archive.org" | "www.archive.org")
+        && (path.starts_with("/details/") || path.strip_prefix("/download/") == Some(name))
+    {
+        return false;
+    }
+    // Some publishers serve files without a conventional extension.
+    match (ext, host) {
+        ("pdf", "arxiv.org")
+            if path.strip_prefix("/pdf/").is_some_and(|id| {
+                super::archives::papers::lookup(id).is_some_and(|(found, _)| found == id)
+            }) =>
+        {
+            return true;
+        }
+        ("pdf", "europepmc.org") if path == "/backend/ptpmcrender.fcgi" => {
+            return url
+                .query_pairs()
+                .any(|(k, v)| k == "blobtype" && v == "pdf");
+        }
+        ("epub", "www.gutenberg.org" | "gutenberg.org")
+            if path.starts_with("/ebooks/")
+                && [".epub3.images", ".epub.images", ".epub.noimages"]
+                    .iter()
+                    .any(|s| name.ends_with(s)) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    // A compound suffix such as tar.gz can begin at any noninitial dot.
+    name.match_indices('.')
+        .any(|(i, _)| i > 0 && name[i + 1..].eq_ignore_ascii_case(ext))
+}
+
+fn matches_format(hit: &SearchHit, url: &Url, path: &str, ext: &str) -> bool {
+    let field = |key: &str| hit.meta.get(key).and_then(|v| v.as_str());
+    let attachment =
+        |raw: &str| web_url(raw).is_some_and(|url| file_path(&url, &path_key(url.path()), ext));
+    let replay = url.host_str() == Some("web.archive.org") && path.starts_with("/web/");
+    let direct = if replay {
+        // Site filters use the replay URL. Ordinary web hits lack CDX metadata.
+        // Read the embedded URL before decoding escapes or testing its filename.
+        field("original_url")
+            .or_else(|| {
+                let (stamp, original) = url[Position::BeforePath..]
+                    .strip_prefix("/web/")?
+                    .split_once('/')?;
+                let digits = stamp.trim_end_matches(|c: char| c.is_ascii_lowercase() || c == '_');
+                ((1..=14).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some(original)
+            })
+            .is_some_and(attachment)
+    } else {
+        file_path(url, path, ext)
+    };
+    // Only explicit rendition fields count. Generic links can lead to landing pages.
+    let link = match ext {
+        "pdf" => field("pdf_url"),
+        "epub" => field("epub_url"),
+        "txt" => field("text_url"),
+        "html" => field("html_url"),
+        "zip" => field("mp3_zip_url"),
+        _ => None,
+    };
+    let strings = |key: &str| {
+        hit.meta
+            .get(key)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+    };
+    if direct
+        || link.is_some_and(attachment)
+        || field("asset_url").is_some_and(attachment)
+        || strings("media_urls").any(attachment)
+        || strings("file_formats").any(|s| s == ext)
+        // A CDX title embeds the source URL, including its untrusted query.
+        || (!replay && hit.title.to_ascii_lowercase().contains(&format!("[{ext}]")))
+        || (ext == "pdf"
+            && path
+                .strip_prefix("/pdf/")
+                .is_some_and(|id| super::archives::papers::exact(hit, id)))
+    {
+        return true;
+    }
+    let Some(mime) = field("mime") else {
+        return false;
+    };
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        (ext, mime.as_str()),
+        ("pdf", "application/pdf")
+            | ("epub", "application/epub+zip")
+            | ("jpg" | "jpeg", "image/jpeg")
+            | ("png", "image/png")
+            | ("svg", "image/svg+xml")
+            | ("mp3", "audio/mpeg")
+            | ("m4a", "audio/mp4")
+            | ("vtt", "text/vtt")
+            | ("srt", "application/x-subrip")
+            | ("mp4", "video/mp4")
+            | ("webm", "video/webm")
+            | ("ogg", "audio/ogg")
+            | ("flac", "audio/flac")
+            | ("wav", "audio/wav")
+            | ("txt", "text/plain")
+            | ("csv", "text/csv")
+            | ("html", "text/html")
+    )
 }
 
 /// Commit lookahead only at a closing quote, so a malformed phrase cannot
@@ -205,19 +323,101 @@ fn title_value(term: &str, words: &mut std::str::SplitWhitespace<'_>) -> String 
     first.to_owned()
 }
 
-fn normalize_domain(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_matches(['"', '\''])
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.");
-    trimmed.split('/').next().unwrap_or("").to_ascii_lowercase()
+/// Keep malformed scopes as empty entries for validation. Dropping one could
+/// silently turn a scoped search into an unrestricted one.
+fn normalize_site(raw: &str) -> String {
+    let raw = raw.trim();
+    let raw = match raw.chars().next() {
+        Some(quote @ ('"' | '\'')) => raw[1..].strip_suffix(quote).unwrap_or_default(),
+        _ => raw,
+    };
+    let explicit = raw.split_once("://").filter(|(s, _)| !s.contains('/'));
+    let rest = explicit.map_or(raw, |(_, rest)| rest);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty()
+        || authority.contains(['@', '*', '\''])
+        || raw.contains(['?', '#', '\\', '"'])
+        || raw.ends_with('\'')
+        || raw.split('%').skip(1).any(|part| escape(part).is_none())
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path_key(path).split('/').any(|part| part == "..")
+    {
+        return String::new();
+    }
+    let url = if explicit.is_some() {
+        Url::parse(raw)
+    } else {
+        Url::parse(&format!("https://{raw}"))
+    };
+    let Ok(url) = url else { return String::new() };
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let Some(host) = url.host_str() else {
+        return String::new();
+    };
+    if explicit.is_some() {
+        return format!("{}{}", &url[..Position::BeforePath], path_key(url.path()));
+    }
+    // Bare sites cover subdomains across both schemes. Ports require an origin.
+    if authority.contains(':') && !authority.ends_with(']') {
+        return String::new();
+    }
+    let mut site = host
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_owned();
+    if !site.is_empty() && rest.contains('/') {
+        site.push_str(&path_key(url.path()));
+    }
+    site
 }
 
-fn domain_matches(host: &str, filter: &str) -> bool {
-    let h = host.trim_start_matches("www.");
-    h == filter || h.ends_with(&format!(".{filter}"))
+fn escape(part: &str) -> Option<u8> {
+    let hex = part.get(..2)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
+// Fold hex case and unreserved escapes only. Encoded separators must not
+// introduce a new directory boundary. URL parsing handles Unicode and dot segments.
+fn path_key(path: &str) -> Cow<'_, str> {
+    if !path.contains('%') {
+        return Cow::Borrowed(path);
+    }
+    let mut parts = path.split('%');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let Some(byte) = escape(part) else {
+            out.push('%');
+            out.push_str(part);
+            continue;
+        };
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push_str(&part[..2].to_ascii_uppercase());
+        }
+        out.push_str(&part[2..]);
+    }
+    Cow::Owned(out)
+}
+
+fn site_matches(url: &Url, path: &str, site: &str) -> bool {
+    if site.starts_with("https://") || site.starts_with("http://") {
+        return site
+            .strip_prefix(&url[..Position::BeforePath])
+            .is_some_and(|prefix| prefix.starts_with('/') && path.starts_with(prefix));
+    }
+    let (domain, prefix) = site.split_once('/').unwrap_or((site, ""));
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    (host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.')))
+        && path
+            .strip_prefix('/')
+            .is_some_and(|p| p.starts_with(prefix))
 }
 
 /// Adaptive per-engine circuit breaker (inspired by SearXNG engine suspension, zero external infra).
@@ -286,6 +486,250 @@ mod tests {
             score: 1.0,
             decisions: BTreeMap::new(),
             meta: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn file_formats_reject_decoys_and_accept_direct_or_catalog_evidence() {
+        let pdf = ParsedQuery::parse("map filetype:pdf", &[], &[], None);
+        for url in [
+            "https://host.pdf.example/doc",
+            "https://example.org/article?ref=a.pdf",
+            "https://example.org/page#a.pdf",
+            "https://example.org/guide.pdf.html",
+            "https://example.org/guide.pdf/intro",
+            "https://example.org/pdf/help",
+            "https://arxiv.org/pdf/help",
+            "https://user@example.org/guide.pdf",
+            "https://archive.org/details/title.pdf",
+            "https://archive.org/download/title.pdf",
+            "https://example.org/file.pdfx",
+            "https://host.test/.pdf",
+        ] {
+            assert!(!pdf.matches_hit(&sample_hit(url, "Map")), "{url}");
+        }
+        for url in [
+            "https://archive.org/download/item/map.pdf",
+            "https://arxiv.org/pdf/1706.03762v1",
+            "https://example.org/a%2EPd%46?view=1#page=8",
+        ] {
+            assert!(pdf.matches_hit(&sample_hit(url, "Map")), "{url}");
+        }
+        let mut h = sample_hit("https://example.org/a", "Map");
+        h.meta.insert(
+            "epub_url".into(),
+            "https://www.gutenberg.org/ebooks/11.epub3.images".into(),
+        );
+        assert!(ParsedQuery::parse("map ext:epub", &[], &[], None).matches_hit(&h));
+        h.meta.insert(
+            "license_url".into(),
+            "https://example.org/license.pdf".into(),
+        );
+        h.meta.insert("author".into(), "A.PDF".into());
+        h.meta.insert("mime".into(), "application/pdfx".into());
+        assert!(!pdf.matches_hit(&h));
+        h.meta
+            .insert("mime".into(), "Application/PDF; version=1.7".into());
+        assert!(pdf.matches_hit(&h));
+        h.meta.clear();
+        h.meta.insert(
+            "pdf_url".into(),
+            "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC1&blobtype=pdf".into(),
+        );
+        assert!(pdf.matches_hit(&h));
+        h.meta.clear();
+        h.meta.insert(
+            "asset_url".into(),
+            "https://cdn.example.org/audio.MP3?x=2".into(),
+        );
+        assert!(ParsedQuery::parse("map", &[], &[], Some(".MP3")).matches_hit(&h));
+        assert!(pdf.matches_hit(&sample_hit("https://example.org/doc", "[PDF] Map")));
+        assert!(
+            ParsedQuery::parse("map ext:tar.gz", &[], &[], None)
+                .matches_hit(&sample_hit("https://example.org/map.tar.gz", "Map"))
+        );
+    }
+
+    #[test]
+    fn file_formats_check_replays_without_provider_metadata() {
+        let pdf = ParsedQuery::parse("map site:web.archive.org filetype:pdf", &[], &[], None);
+        for (original, expected) in [
+            ("https://example.org/map.pdf", true),
+            ("https://archive.org/details/map.pdf", false),
+            ("https://archive.org/download/map/map.pdf?part=1", true),
+            ("https://example.org/guide.pdf.html", false),
+            ("https://user@example.org/map.pdf", false),
+            ("file:///tmp/map.pdf", false),
+        ] {
+            let replay = format!("https://web.archive.org/web/20261201000000/{original}");
+            assert_eq!(
+                pdf.matches_hit(&sample_hit(&replay, "Map")),
+                expected,
+                "{original}"
+            );
+        }
+        let orig = "https://example.org/article?ref=[PDF]";
+        let mut h = sample_hit(
+            &format!("https://web.archive.org/web/20261201000000/{orig}"),
+            &format!("Wayback snapshot (20261201000000): {orig}"),
+        );
+        h.source = "wayback".into();
+        h.meta.insert("original_url".into(), orig.into());
+        h.meta.insert("mime".into(), "text/html".into());
+        assert!(!pdf.matches_hit(&h));
+    }
+
+    #[test]
+    fn file_formats_check_rendition_links_and_replay_originals() {
+        let accepts = |h: &SearchHit, q| ParsedQuery::parse(q, &[], &[], None).matches_hit(h);
+        let mut h = sample_hit("https://example.org/item", "Map");
+        for (url, ok) in [
+            ("https://example.org/map.pdf.html", false),
+            ("https://example.org/info?q=map.pdf", false),
+            ("https://example.org/maps.PDF", true),
+        ] {
+            h.meta.insert("pdf_url".into(), url.into());
+            assert_eq!(accepts(&h, "ext:pdf"), ok, "{url}");
+        }
+        h.meta.clear();
+        for (mime, query, ok) in [
+            ("text/vtt; charset=utf-8", "ext:vtt", true),
+            ("text/vtt2", "ext:vtt", false),
+            ("audio/mp4", "ext:m4a", true),
+            ("audio/mp4x", "ext:m4a", false),
+        ] {
+            h.meta.insert("mime".into(), mime.into());
+            assert_eq!(accepts(&h, query), ok);
+        }
+        for (path, ok) in [
+            ("details/manual.pdf", false),
+            ("download/book/manual.pdf", true),
+        ] {
+            let orig = format!("https://archive.org/{path}");
+            h.url = format!("https://web.archive.org/web/20261201000000/{orig}");
+            h.meta.insert("original_url".into(), orig.into());
+            assert_eq!(accepts(&h, "site:web.archive.org ext:pdf"), ok);
+            assert!(!accepts(&h, "site:archive.org/details/ ext:pdf"));
+        }
+    }
+
+    #[test]
+    fn file_formats_preserve_media_and_reject_misleading_catalog_labels() {
+        let response = serde_json::json!({"response":{"docs":[
+            {"identifier":"news", "format":["VBR MP3","Unknown","mp3",null,"JPEG Thumb","SubRip","MPEG4"]},
+            {"identifier":"music","format":"MPEG-4 Audio"},
+            {"identifier":"paper.pdf","format":["ACS Encrypted PDF","LCP Encrypted PDF", "EPUB",{"name":"Text PDF"}]}
+        ]}});
+        let hits = super::super::assets::parse_archive_media_json(&response, "movies", 3);
+        let accepts = |i: usize, q| ParsedQuery::parse(q, &[], &[], None).matches_hit(&hits[i]);
+        assert!(
+            accepts(0, "news ext:mp3") && accepts(0, "news ext:srt") && accepts(0, "news ext:mp4")
+        );
+        assert_eq!(hits[0].meta["file_formats"].as_array().unwrap().len(), 3);
+        assert!(accepts(1, "music filetype:m4a"));
+        assert!(!accepts(0, "news filetype:jpg"));
+        assert!(accepts(2, "book site:archive.org/details/ ext:epub"));
+        assert!(!accepts(2, "book site:archive.org/download/ ext:epub"));
+        assert!(!accepts(2, "book ext:pdf"));
+        assert_eq!(hits[2].meta["file_formats"], serde_json::json!(["epub"]));
+    }
+
+    #[test]
+    fn site_paths_keep_cache_lists_distinct() {
+        let parsed = |sites: &[&str]| {
+            ParsedQuery::parse(
+                "map",
+                &sites.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &[],
+                None,
+            )
+        };
+        let first = parsed(&["example.org/Atlas/"]);
+        for other in [
+            parsed(&["example.org/atlas/"]),
+            parsed(&["example.org/"]),
+            ParsedQuery::parse("map -site:example.org/Atlas/", &[], &[], None),
+        ] {
+            assert_ne!(first.filter_cache_key(), other.filter_cache_key());
+        }
+        assert_ne!(
+            parsed(&["example.org/a,b.test"]).filter_cache_key(),
+            parsed(&["example.org/a", "b.test"]).filter_cache_key()
+        );
+    }
+
+    #[test]
+    fn site_paths_preserve_encoded_boundaries() {
+        let p = ParsedQuery::parse("map site:example.org/a%2Fb/", &[], &[], None);
+        for (url, expected) in [
+            ("https://example.org/a%2fb/1", true),
+            ("https://example.org/a/b/1", false),
+            ("https://example.org/a%252Fb/1", false),
+            ("https://example.org/other#a%2Fb/1", false),
+            ("https://example.org@other.test/a%2fb/1", false),
+        ] {
+            assert_eq!(p.matches_hit(&sample_hit(url, "Map")), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn site_paths_restrict_sections_and_preserve_other_filters() {
+        let parsed = ParsedQuery::parse(
+            r#"brakes SITE:"Example.org/Manual/" -site:example.org/Manual/Drafts/ intitle:guide filetype:pdf"#,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(parsed.clean_query, "brakes");
+        for (url, expected) in [
+            (
+                "https://docs.example.org/Manual/Guide.pdf?revision=1#page=4",
+                true,
+            ),
+            ("https://example.org/Manual/Drafts/Guide.pdf", false),
+            ("https://example.org/Manual/%44rafts/Guide.pdf", false),
+            ("https://example.org/Manual/Draftsman/Guide.pdf", true),
+            ("https://example.org/Manuals/Guide.pdf", false),
+            ("https://example.org/manual/Guide.pdf", false),
+            ("https://example.org/News/?next=/Manual/Guide.pdf", false),
+            ("https://example.org/Manual%2fGuide.pdf", false),
+            ("https://example.org/Manual/%2e%2e/Guide.pdf", false),
+            ("https://otherexample.org/Manual/Guide.pdf", false),
+            ("https://example.org.evil.test/Manual/Guide.pdf", false),
+            ("https://example.org/Manual/Guide.txt", false),
+        ] {
+            assert_eq!(
+                parsed.matches_hit(&sample_hit(url, "Guide")),
+                expected,
+                "{url}"
+            );
+        }
+        let scoped = ParsedQuery::parse("site:example.org/Manual", &[], &[], None);
+        assert!(scoped.matches_hit(&sample_hit("https://example.org/Manuals/v1", "Title")));
+    }
+
+    #[test]
+    fn site_paths_distinguish_origins_and_match_international_urls() {
+        let parsed = ParsedQuery::parse(
+            "atlas site:HTTPS://BÜCHER.example:443/cartes/Été/",
+            &["museum.test/Books/".into()],
+            &["museum.test/Books/Old/".into()],
+            None,
+        );
+        for (url, expected) in [
+            ("https://xn--bcher-kva.example/cartes/%c3%89t%c3%a9/1", true),
+            ("http://bücher.example/cartes/Été/1", false),
+            ("https://bücher.example:444/cartes/Été/1", false),
+            ("https://other.bücher.example/cartes/Été/1", false),
+            ("https://museum.test/Books/Atlas", true),
+            ("https://museum.test/Books/Old/Atlas", false),
+            ("https://museum.test/Other/Atlas", false),
+        ] {
+            assert_eq!(
+                parsed.matches_hit(&sample_hit(url, "Atlas")),
+                expected,
+                "{url}"
+            );
         }
     }
 
