@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Compare probabilities on the same resolved events. Read JSON Lines from stdin."""
+
+from datetime import datetime, timezone
+import json
+import re
+import sys
+
+LIMIT = 1 << 20
+OUTPUT = 256 << 10
+SCALE = 1_000_000
+KEYS = {"analyst", "event", "p", "outcome", "issued", "deadline", "resolved", "forecast_url", "result_url"}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def fields(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
+def identifier(s):
+    require(type(s) is str and re.fullmatch("[a-z0-9][a-z0-9._-]{0,63}", s))
+    return s
+
+
+def link(s):
+    # Only keep ordinary hostname references. Never resolve or open them.
+    require(type(s) is str and len(s) <= 640 and s.isascii())
+    m = re.fullmatch(r"https://([a-z0-9.-]+)(?:/[a-zA-Z0-9._~!$&'()*+,;=:@/%?#-]*)?", s)
+    require(m and len(m[1]) <= 253 and not re.search(r"%(?![0-9A-Fa-f]{2})", s))
+    labels = m[1].split(".")
+    require(len(labels) >= 2 and re.fullmatch("[a-z]{2,63}", labels[-1]))
+    require(
+        labels[-1]
+        not in {
+            "localhost",
+            "local",
+            "internal",
+            "home",
+            "lan",
+            "invalid",
+            "test",
+            "example",
+            "onion",
+            "arpa",
+        }
+    )
+    for label in labels:
+        require(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label))
+    return s
+
+
+def instant(s):
+    require(type(s) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", s))
+    return datetime.fromisoformat(s)
+
+
+class Fraction(str):
+    """Keep fractional tokens distinct from strings, booleans and outcome integers."""
+
+
+def probability(value):
+    if type(value) is int:
+        require(value in (0, 1))
+        return value * SCALE
+    require(type(value) is Fraction and re.fullmatch(r"(?:0\.[0-9]{1,6}|1\.0{1,6})", value))
+    return int(value[0]) * SCALE + int(value[2:].ljust(6, "0"))
+
+
+def encode(report):
+    payload = json.dumps(report, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+    require(len(payload) <= OUTPUT)
+    return payload
+
+
+def compare(raw, selected, now):
+    require(len(raw) <= LIMIT)
+    rows = raw.decode("utf-8").split("\n")
+    if rows[-1] == "":
+        rows.pop()
+    require(1 <= len(rows) <= 2048)
+    questions = {}
+    people = {}
+    for line in rows:
+        row = json.loads(line, object_pairs_hook=fields, parse_float=Fraction)
+        require(type(row) is dict and row.keys() == KEYS)
+        who = identifier(row["analyst"])
+        event = identifier(row["event"])
+        y = row["outcome"]
+        require(type(y) is int and y in (0, 1))
+        issued, deadline, resolved = (instant(row[k]) for k in ("issued", "deadline", "resolved"))
+        require(issued <= deadline <= resolved <= now and issued < resolved)
+        key = (deadline, resolved, y, link(row["result_url"]))
+        require(questions.setdefault(event, key) == key)
+        forecasts = people.setdefault(who, {})
+        require(event not in forecasts and len(questions) <= 128 and len(people) <= 64)
+        p = probability(row["p"])
+        forecasts[event] = (p, issued, link(row["forecast_url"]))
+    require(len(people) >= 2)
+    n = len(questions)
+    totals = []
+    for who, forecasts in people.items():
+        require(forecasts.keys() == questions.keys())
+        total = sum((p - questions[event][2] * SCALE) ** 2 for event, (p, _, _) in forecasts.items())
+        totals.append((total, who))
+    denominator = n * SCALE**2
+    ends = [meta[1] for meta in questions.values()]
+    board = []
+    previous = None
+    for index, (total, who) in enumerate(sorted(totals), 1):
+        if total != previous:
+            rank = index
+            previous = total
+        board.append(dict(analyst=who, rank=rank, brier=total / denominator, squared_error_sum=total))
+    report = dict(
+        events=n,
+        first_resolution=min(ends).isoformat(),
+        last_resolution=max(ends).isoformat(),
+        denominator=denominator,
+        reference_half=0.25,
+        analysts=board,
+        scope="Lower loss on this sample only. Selection and timing can bias the comparison. Source links and labels are untrusted and unchecked.",
+    )
+    if selected is not None:
+        require(selected in people)
+        evidence = []
+        for event, (p, issued, source) in sorted(people[selected].items()):
+            deadline, resolved, y, result = questions[event]
+            evidence.append(
+                dict(
+                    event=event,
+                    p=p / SCALE,
+                    issued=issued.isoformat(),
+                    deadline=deadline.isoformat(),
+                    resolved=resolved.isoformat(),
+                    outcome=y,
+                    forecast_url=source,
+                    result_url=result,
+                )
+            )
+        report.update(selected=selected, evidence=evidence)
+    return encode(report)
+
+
+if __name__ == "__main__":
+    try:
+        args = sys.argv[1:]
+        if args == ["--help"]:
+            print(__doc__, "Optional argument: exact analyst ID for evidence.")
+            sys.exit(0)
+        require(len(args) <= 1)
+        data = sys.stdin.buffer.read(LIMIT + 1)
+        sys.stdout.buffer.write(compare(data, args[0] if args else None, datetime.now(timezone.utc)))
+    except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+        sys.exit("Invalid forecast archive, unmatched events, unknown analyst or limit exceeded.")
