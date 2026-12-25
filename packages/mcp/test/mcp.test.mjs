@@ -618,6 +618,24 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
               asset_url: "file:///hidden", license: "CC0", stars: 0, doi: "10.1234/test" } }] }));
         return;
       }
+      if (["eggs 2020-11","eggs","EGGS"].includes(body.query)) {
+        assert.deepEqual(body.sources,["builtin:prices"]);
+        const source = body.sources[0];
+        const row = (period, id = "APU0000708111") => {
+          const data_url = "https://api.bls.gov/publicAPI/v1/timeseries/data/" + id;
+          const [year, month] = period.split("-");
+          return {source, title:"Eggs", snippet:"Monthly",
+            url:data_url + `#:~:text=%22year%22%3A%22${year}%22%2C%22period%22%3A%22M${month}%22`,
+            meta:{series_id:id, period, unit:"USD/dozen", value:"2.300", basis:"US city average, not seasonally adjusted",
+              footnotes:["P Preliminary","R"], data_url}};
+        };
+        const nov = row("2020-11");
+        res.end(JSON.stringify({diagnostics:[{source,ok:true}], hits:[
+          row("2020-11","APU0000709112"), row("2999-12"), {...nov,url:nov.url+"0"},
+          {...nov,meta:{...nov.meta,unit:"percent"}}, {...nov,meta:{...nov.meta,basis:"US, seasonally adjusted"}},
+          row("2020-10"), nov, ...(body.query==="EGGS"?[{...nov,meta:{...nov.meta,value:"1"}}]:[])]}));
+        return;
+      }
       if (body.query === "Tokyo") {
         assert.deepEqual(body.sources, ["builtin:wiki:en:ja"]);
         res.end(JSON.stringify({ diagnostics: [{ source: body.sources[0], ok: true }],
@@ -801,6 +819,21 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(papers[0].pdf_url, "https://arxiv.org/pdf/1706.03762v2");
     assert.equal(papers[1].abstract_url, papers[0].url);
     assert.ok(papers.slice(2).every(p => !p.pdf_url && !p.abstract_url));
+    const beforePrices = requests;
+    for (const query of ["coffee","eggs 2026-13","milk 2020-00"]) {
+      const bad = await call("search",{kind:"prices",query},true);
+      assert.match(bad.error,/eggs.*YYYY-MM/);
+    }
+    assert.equal(beforePrices, requests);
+    assert.match((await call("search",{kind:"prices",query:"EGGS"},true)).error,/duplicate/i);
+    const prices = (await call("search",{kind:"prices",query:"eggs 2020-11"})).hits;
+    assert.equal(prices.length,1);
+    assert.equal(prices[0].value,"2.300");
+    assert.equal(prices[0].unit,"USD/dozen");
+    assert.deepEqual(prices[0].footnotes,["P Preliminary","R"]);
+    const months = (await call("search",{kind:"prices",query:"eggs"})).hits;
+    assert.deepEqual(months.map(h=>h.period),["2020-11","2020-10"]);
+    assert.notEqual(months[0].url,months[1].url);
     const found = await call("read", { url, find: "a+b [c]." });
     assert.ok(found.more && found.atLimit);
     assert.equal(found.matches.length, 5);

@@ -7,6 +7,7 @@ pub(super) mod inventory;
 pub(super) mod opportunities;
 pub(super) mod phase;
 pub(super) mod pinpoint;
+pub(super) mod prices;
 pub mod private_catalog;
 mod records;
 pub(super) mod rights;
@@ -40,6 +41,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || source.starts_with(hub::PREFIX)
             || audio::selected(&source)
             || source.starts_with(books::SOURCE)
+            || source.starts_with(prices::SOURCE)
             || source.starts_with(symbols::SOURCE)
     })
 }
@@ -81,6 +83,16 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Err(LssError::InvalidArgument { field:"query".into(),
             message:"Use builtin:scans with an edition code and a short public phrase, e.g. en William of Malmesbury.".into() });
     }
+    if source.starts_with(prices::SOURCE)
+        && (source != prices::SOURCE || prices::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message:
+                "Use eggs, milk, bread, gasoline, CPI or unemployment with an optional YYYY-MM."
+                    .into(),
+        });
+    }
     if source.starts_with(symbols::SOURCE)
         && (source != symbols::SOURCE || symbols::project(query).is_none())
     {
@@ -115,6 +127,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
 }
 
 fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
+    if source == prices::SOURCE {
+        return prices::request(query).expect("validated series");
+    }
     if let Some(lang) = source.strip_prefix(sites::PREFIX) {
         return sites::request(lang, query);
     }
@@ -249,6 +264,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::parse(source, kind, query, &data);
+    }
+    if source == prices::SOURCE {
+        return prices::parse(query, now.date_naive(), &data);
     }
     if audio::selected(source) {
         return audio::parse(source, query, now, &data);

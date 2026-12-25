@@ -490,6 +490,17 @@ pub async fn meta_search(
     if nist {
         network.max_body_bytes = network.max_body_bytes.min(1_000_000);
     }
+    if discovery && sources[0] == discovery::prices::SOURCE {
+        if opts.with_highlights || parsed_q.has_filters() {
+            return Err(crate::error::LssError::InvalidArgument {
+                field: "query".into(),
+                message: "Use monthly series without search operators or highlights.".into(),
+            });
+        }
+        network.max_redirects = 0;
+        network.allow_private_urls = false;
+        network.max_body_bytes = network.max_body_bytes.min(128_000);
+    }
     let client = build_client_with_privacy(
         &network,
         transport.proxy_url.as_deref(),
