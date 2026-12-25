@@ -22,6 +22,14 @@ function failure(error: string) {
 
 const short = (s: string, length: number) => Array.from(s.slice(0, length * 2)).slice(0, length).join("");
 
+const sourceCheck = z.object({
+  role: z.enum(["research_index", "preprint_server", "community_platform", "agency_host", "unknown"]),
+  action: z.enum(["stop", "verify_independently", "check_claim"]),
+  signals: z.array(z.enum(["invalid_url", "unsupported_scheme", "user_info", "international_name",
+    "ambiguous_url", "host_mismatch", "disguised_host", "plain_http", "unusual_port", "ip_address",
+    "gift_card_request", "advance_fee", "secret_request", "agent_manipulation", "text_truncated", "url_only"])).max(16),
+}).strict();
+
 const readUrl = z.string().max(2048).url().regex(/^https?:\/\//i);
 
 // Restrict agent discovery to review pages from the requested publisher.
@@ -279,6 +287,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             : paper && paper[1] === "pdf" && h.meta?.abstract_url === "https://arxiv.org/abs/" + paper[2]
               ? { abstract_url: h.meta.abstract_url } : {};
           const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" ? h.title : short(h.title, 120),
+            source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
