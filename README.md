@@ -934,6 +934,19 @@ The import reports `pages` and `indexed`. Empty pages count toward the physical 
 
 `./check.sh` runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --bin lss`, and `packages/mcp` `npm run typecheck && npm test`. GitHub Actions runs this suite on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
 
+## Look up US monthly prices and indicators
+
+Use compact search with {"kind":"prices","query":"eggs 2025-06"} or run
+
+~~~sh
+lss search --sources builtin:prices --json "gasoline"
+lss search --sources builtin:prices --json "unemployment 2025-06"
+~~~
+
+Choose eggs, milk, bread, gasoline, CPI or unemployment, optionally followed by YYYY-MM. The [Bureau of Labor Statistics](https://www.bls.gov/developers/) supplies a recent window of observations. A missing month stays empty. Results include the original value, reporting period, unit, adjustment basis, series ID, footnotes and raw data link. The reporting month can lag the current month.
+
+The four goods are [US city averages](https://www.bls.gov/cpi/factsheets/average-prices.htm). Check the product description and unit before comparing them with local quotes. CPI is an index. Unemployment is a rate.
+
 ## License
 
 [MIT](LICENSE)
