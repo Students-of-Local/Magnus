@@ -53,12 +53,16 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 On Linux, open **Releases** in this repository and choose **v0.4.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
-archive="magnus-0.4.0-linux-$(uname -m)"
-awk -v file="$archive.tar.gz" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
-tar -xzf "$archive.tar.gz" &&
-cd "$archive" &&
-./lss --version &&
-LSS_BIN="$PWD/lss" node packages/mcp/dist/cli.js --compact --print-config
+(
+  set -- ./*-0.4.0-linux-"$(uname -m)".tar.gz
+  file=${1#./}
+  test "$#" -eq 1 &&
+  awk -v file="$file" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
+  tar -xzf "$file" &&
+  cd "./${file%.tar.gz}" &&
+  ./lss --version &&
+  LSS_BIN="$PWD/lss" node packages/mcp/dist/cli.js --compact --print-config
+)
 ```
 
 To build from source on any supported platform, use Rust stable and Node.js 20 or later. Both routes print a configuration with local paths and leave the agent's settings alone.
