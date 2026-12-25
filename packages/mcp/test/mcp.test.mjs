@@ -403,6 +403,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     docs: ["builtin:docs"],
     github: ["github"], social: ["bluesky", "hn"], papers: ["arxiv", "openalex", "pmc"],
     news: ["builtin:news"], recent: ["builtin:recent"],
+    clips: ["archive_video", "wikimedia_video"],
     images: ["wikimedia", "openverse"], video: ["builtin:youtube"],
     audio: ["archive_audio", "wikimedia_audio", "openverse_audio"],
     archives: ["archive", "loc", "documentcloud"],
@@ -600,6 +601,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         res.end(JSON.stringify({ diagnostics: [{ source: "arxiv", ok: true }], hits: [
           paper, { ...paper, url: pdf_url, meta: { abstract_url } }, { ...paper, source: "unrelated" },
           { ...paper, meta: { pdf_url: pdf_url + "0" } }, { ...paper, meta: { pdf_url: pdf_url + "?q" } }] }));
+        return;
+      }
+      if (body.sources[0] === "builtin:public_domain") {
+        assert.equal(body.no_cache, true);
+        const row = { source: body.sources[0], title: "Moon", url: "https://archive.org/details/moon", snippet: "Check rights",
+          meta: { rights_source: body.query === "verify moon" ? "item_metadata" : "search_index", media_type: "movies",
+            license: "CC0 1.0", license_url: "https://creativecommons.org/publicdomain/zero/1.0/" } };
+        res.end(JSON.stringify({ diagnostics: [{ source: row.source, ok: true }], hits: [
+          { ...row, url: "https://archive.org.evil/details/moon" }, { ...row, meta: { ...row.meta, license_url: "https://example.org/" } }, row] }));
         return;
       }
       if (body.query === "Apollo 11") {
@@ -802,6 +812,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(quick.hits[0].duration_secs, 3601);
     assert.equal(quick.hits[0].author, "Teacher");
     assert.equal(quick.hits[0].channel_id, "UC1234567890123456789012");
+    for (const query of ["video moon", "verify moon"]) {
+      const {hits} = await call("search", {kind:"public_domain",query});
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].license_url, "https://creativecommons.org/publicdomain/zero/1.0/");
+      assert.equal(hits[0].rights_source,query.startsWith("video") ? "search_index" : "item_metadata");
+    }
     const beforeRepository = requests;
     for (const kind of ["prs", "tests"])
       for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67), "a/b  " + "x".repeat(201)])
