@@ -730,14 +730,14 @@ enum MediaAction {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
-        /// First video frame to compare (zero-based, with a still reference).
-        #[arg(long, requires = "like", conflicts_with = "start_ms")]
+        /// First video frame, zero-based. Use --like with a still, or --d1 with one video.
+        #[arg(long, conflicts_with = "start_ms")]
         start_frame: Option<u32>,
         /// First millisecond to compare (from the first decoded audio sample).
         #[arg(long, requires = "like")]
         start_ms: Option<u32>,
         /// Ask a compatible local d1-Omni server to score decoded samples.
-        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
+        #[arg(long, conflicts_with_all = ["like", "start_ms"])]
         d1: bool,
         query: String,
         #[arg(required = true)]
@@ -1812,7 +1812,13 @@ async fn run(cli: Cli) -> Result<()> {
                 paths,
                 limit,
             } => {
-                let (items, warnings) = if d1 {
+                let mut coverage = None;
+                let (items, warnings) = if let (true, Some(start)) = (d1, start_frame) {
+                    let (items, warnings, window) =
+                        media::local::video_window(&query, &paths, limit, &cfg, start).await?;
+                    coverage = Some(window);
+                    (items, warnings)
+                } else if d1 {
                     media::local::rank(&query, &paths, limit, &cfg).await?
                 } else if like {
                     let start = start_frame
@@ -1827,9 +1833,18 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await?
                 } else {
+                    if start_frame.is_some() {
+                        return Err(LssError::InvalidArgument {
+                            field: "--start-frame".into(),
+                            message: "requires --like or --d1".into(),
+                        });
+                    }
                     (media::local::find(&query, &paths, limit)?, vec![])
                 };
-                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                let mut body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                if let Some(window) = coverage {
+                    body["video_window"] = json!(window);
+                }
                 if cli.json {
                     println!("{body}");
                 } else {

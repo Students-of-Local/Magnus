@@ -132,8 +132,8 @@ def check(d):
     search(red, [long], start_frame=0, start_ms=0, reject="--start-ms")
     search(red, [long], start_frame=2147483648, reject="offset exceeds")
     search(red, [long], start_frame=0, flag=None, reject="--like")
-    for offset in ({"start_frame": 0}, {"start_ms": 0}):
-        search(red, [long], flag="d1", reject="--d1", **offset)
+    search(red, [long], flag="d1", reject="--d1", start_ms=0)
+    search("sky", [red], flag="d1", reject="expected a local video", start_frame=0)
     assert before == hashes()
     # Decoding a new resolution used to restart trim and lose the second scene.
     stream = d / "switch.h264"
