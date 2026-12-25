@@ -23,10 +23,10 @@ def require(valid):
         raise ValueError
 
 
-def run(binary, *args, seconds=20):
+def run(binary, *args, seconds=20, no_redirects=False):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "blank.toml"
-        cfg.touch()
+        cfg.write_text("[network]\nmax_redirects = 0\n" if no_redirects else "")
         env = {"HOME": tmp, "TMPDIR": tmp, "PATH": os.environ.get("PATH", os.defpath)}
         with (
             selectors.DefaultSelector() as selector,
