@@ -11,6 +11,7 @@ pub(super) mod pinpoint;
 pub(super) mod prices;
 pub mod private_catalog;
 mod records;
+pub(super) mod rights;
 pub(super) mod scans;
 mod sites;
 mod symbols;
@@ -36,6 +37,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || opportunities::selected(&source)
             || source.starts_with(phase::SOURCE)
             || source.starts_with(scans::SOURCE)
+            || source.starts_with(rights::SOURCE)
             || source.starts_with(records::SOURCE)
             || source.starts_with(sites::PREFIX)
             || source.starts_with(hub::PREFIX)
@@ -68,6 +70,16 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
             field: "query".into(),
             message: "Use MMPDS, NASA and topic, RFC and number, an agent catalog with a name, or prs/tests with owner/repo and optional words."
                 .into(),
+        });
+    }
+    if source.starts_with(rights::SOURCE)
+        && (source != rights::SOURCE || rights::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message:
+                "Use video, image or audio with up to 12 title words, or verify and one Archive ID."
+                    .into(),
         });
     }
     if source.starts_with(phase::SOURCE)
@@ -213,6 +225,8 @@ pub(super) async fn search_with_index(
         opportunities::request(source, query).ok_or_else(invalid)?
     } else if audio::selected(source) {
         audio::request(source, query).ok_or_else(invalid)?
+    } else if source == rights::SOURCE {
+        rights::request(query).ok_or_else(invalid)?
     } else if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
     } else {
@@ -255,6 +269,9 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if source == rights::SOURCE {
+        return rights::decode(query, body);
+    }
     if source == NEWS {
         return news(std::str::from_utf8(body).ok()?, query, now);
     }
