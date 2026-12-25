@@ -21,12 +21,16 @@ fn identifier(name: &str) -> bool {
         })
 }
 
+// Only normalize query tokens. Inventory entries still require plain identifiers.
+pub(super) fn query_name(word: &str) -> Option<&str> {
+    let name = word.strip_suffix("()").unwrap_or(word);
+    identifier(name).then_some(name)
+}
+
 pub(super) fn project(query: &str) -> Option<(&'static str, &'static str)> {
     let mut words = query.split_whitespace();
     let name = words.next()?;
-    if !identifier(words.next()?) {
-        return None;
-    }
+    query_name(words.next()?)?;
     ROOTS
         .into_iter()
         .find(|(p, _)| p.eq_ignore_ascii_case(name))
@@ -115,21 +119,37 @@ pub(super) fn parse(query: &str, bytes: &[u8], limit: usize) -> Option<Vec<Searc
     // followed by a spaced method name. Stop at the first prose delimiter.
     let mut prefixes = Vec::new();
     let mut key = String::new();
-    for word in query
-        .split_whitespace()
-        .skip(1)
-        .take_while(|w| identifier(w))
-    {
+    let mut words = query.split_whitespace().skip(1).peekable();
+    let explicit = words.peek()?.contains('.');
+    while let Some(word) = words.next() {
+        let call = word.strip_suffix("()");
+        let name = call.unwrap_or(word);
+        if !identifier(name) {
+            if call.is_some() {
+                prefixes.clear();
+            }
+            break;
+        }
         if !key.is_empty() {
             key.push('.');
         }
-        key.push_str(word);
+        key.push_str(name);
         if key.len() > 240 {
+            if call.is_some() || words.any(|w| w.ends_with("()")) {
+                prefixes.clear();
+            }
+            break;
+        }
+        if call.is_some() {
+            // Try the full reference first, even with mixed spaces and dots.
+            // Its immediate parent is not a match for a missing method. Earlier
+            // complete references can still precede prose such as "versus f()".
+            prefixes.pop();
+            prefixes.push(key);
             break;
         }
         prefixes.push(key.clone());
     }
-    let explicit = prefixes.first()?.contains('.');
     let mut candidates = Vec::new();
     let mut valid = false;
     for (i, line) in text.lines().enumerate() {
@@ -244,6 +264,61 @@ mod tests {
             "https://docs.python.org/3/library/task.html#asyncio.wait_for"
         );
         assert!(rows[0].snippet.contains("3.15"));
+    }
+
+    #[test]
+    fn empty_call_ends_a_query_name_without_changing_the_index_grammar() {
+        let data = fixture(&format!(
+            "{ROW}asyncio.wait_for.timeout py:method 1 other.html#$ -\npathlib.Path py:class 1 path.html#$ -\npathlib.Path.glob py:method 1 path.html#$ -\n"
+        ));
+        for query in [
+            "Python asyncio.wait_for()",
+            "Python asyncio wait_for() timeout",
+            "Python asyncio.wait_for() timeout",
+            "Python asyncio.wait_for versus asyncio.timeout()",
+            "Python asyncio.wait_for versus timeout()",
+        ] {
+            let hits = parse(query, &data, 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits[0].url,
+                "https://docs.python.org/3/library/task.html#asyncio.wait_for"
+            );
+        }
+        let mixed = parse("Python pathlib Path.glob()", &data, 1).unwrap();
+        assert_eq!(mixed[0].title, "pathlib.Path.glob");
+        let spaced = parse("Python Path glob() patterns", &data, 1).unwrap();
+        assert_eq!(spaced[0].title, "pathlib.Path.glob");
+        assert!(parse("Python Path.glob()", &data, 1).unwrap().is_empty());
+        for query in ["Python asyncio.none()", "Python pathlib.Path absent()"] {
+            assert!(parse(query, &data, 5).unwrap().is_empty());
+        }
+        for bad in ["()", "a(b)", "a()()", "a().b", "a..b()", "a( )", "a()#x"] {
+            assert!(project(&format!("Python {bad}")).is_none());
+        }
+        assert!(entry("asyncio.wait_for() py:function 1 task.html#$ -").is_none());
+    }
+
+    #[test]
+    fn overlong_calls_keep_the_inventory_checks_without_matching_a_parent() {
+        let parent = "pathlib.Path";
+        let suffix = "a".repeat(240 - parent.len() - 1);
+        let rows =
+            format!("{parent} py:class 1 a.html#$ -\n{parent}.{suffix} py:method 1 b.html#$ -\n");
+        let valid = fixture(&rows);
+        let malformed = fixture(&format!("{rows}bad row\n"));
+        let overflow = format!("Python {parent} {suffix}a missing()");
+        assert!(parse(&overflow, &valid, 5).unwrap().is_empty());
+        assert!(parse(&overflow, &malformed, 5).is_none());
+        for tail in [suffix.clone(), format!("{suffix}a"), "a".repeat(241)] {
+            let query = format!("Python {parent} {tail}()");
+            assert!(parse(&query, &malformed, 5).is_none());
+            let hits = parse(&query, &valid, 5).unwrap();
+            assert_eq!(hits.len(), usize::from(tail == suffix));
+            if tail == suffix {
+                assert_eq!(hits[0].title, format!("{parent}.{suffix}"));
+            }
+        }
     }
 
     #[test]
