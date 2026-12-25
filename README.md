@@ -125,7 +125,7 @@ Inspect `meta.deadline`, `meta.amount` and `meta.qualifications` where available
 
 For general clips use compact search with `{"kind":"clips","query":"moon landing"}` for Internet Archive and Wikimedia Commons. Use `video` for YouTube and `images` for pictures. Clip results can include full recordings.
 
-For a narrower search, use `{"kind":"public_domain","query":"video Apollo 11"}`. Start with `video`, `audio` or `image` and up to 12 plain title words. Magnus checks the first 50 Internet Archive candidates by download count for the requested medium, every title word and a single recognized declaration.
+For a narrower search, use `{"kind":"public_domain","query":"video Apollo 11"}`. Start with `video`, `audio` or `image` and up to 12 plain title words. The search checks the first 50 Internet Archive candidates by download count for the requested medium, every title word and a single recognized declaration.
 
 ~~~sh
 lss search --sources builtin:public_domain --json "image ocean"
