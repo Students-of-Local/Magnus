@@ -73,7 +73,30 @@ fn unavailable() -> LssError {
 
 #[derive(serde::Deserialize)]
 struct Catalog {
+    #[serde(deserialize_with = "read_object")]
     response: Page,
+}
+
+// Derived structs also accept positional arrays. The catalog requires named fields.
+fn read_object<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+            out.write_str("a catalog object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(std::marker::PhantomData))
 }
 
 #[derive(serde::Deserialize)]
@@ -105,9 +128,8 @@ fn read_docs<'de, D: serde::Deserializer<'de>>(
                 };
                 docs.push(doc);
             }
-            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(serde::de::Error::custom("catalog item limit exceeded"));
-            }
+            // serde_json requires the closing bracket when this visitor returns.
+            // Stop here so an extra document is rejected without consuming it.
             Ok(docs)
         }
     }
@@ -167,9 +189,11 @@ impl Series {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Value> {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
         let Catalog {
             response: Page { total, start, docs },
-        } = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+        } = read_object(&mut input).map_err(|_| unavailable())?;
+        input.end().map_err(|_| unavailable())?;
         if start != 0 || docs.len() as u64 > total {
             return Err(unavailable());
         }
@@ -440,9 +464,15 @@ mod tests {
         let repeated = list(vec![a.clone(), a.clone()]);
         assert_eq!(repeated["matches"].as_array().unwrap().len(), 1);
         assert_eq!(repeated["incomplete"], true);
-        let conflict = list(vec![a.clone(), reel(1, "T-615 E - T-616 F"), a]);
-        assert_eq!(conflict["matches"], json!([]));
-        assert_eq!(conflict["incomplete"], true);
+        let b = reel(1, "T-615 E - T-616 F");
+        for disputed in [[&a, &b, &a], [&b, &a, &a], [&a, &a, &b]] {
+            let mut docs = disputed.map(Clone::clone).to_vec();
+            docs.push(reel(2, "T-615 G - T-620 H"));
+            let conflict = list(docs);
+            assert_eq!(conflict["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(conflict["matches"][0]["roll"], 2);
+            assert_eq!(conflict["incomplete"], true);
+        }
         let reversed = list(vec![reel(1, "T-616 A - T-614 B")]);
         assert_eq!(reversed["matches"], json!([]));
         assert_eq!(reversed["incomplete"], true);
@@ -455,11 +485,50 @@ mod tests {
     }
 
     #[test]
+    fn require_catalog_objects_and_unambiguous_fields() {
+        let s = Series::new("PA", "T615").unwrap();
+        for invalid in [
+            r#"[{"numFound":0,"start":0,"docs":[]}]"#,
+            r#"{"response":[0,0,[]]}"#,
+            r#"{"response":{"numFound":0,"start":0,"docs":[],"docs":[]}}"#,
+            r#"{"response":{"numFound":0,"start":0,"docs":[{}]}}"#,
+            r#"{"response":{"numFound":0,"docs":[]}}"#,
+            r#"{"response":{"numFound":0,"start":0,"docs":[]}} {}"#,
+        ] {
+            assert!(s.parse(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        let repeated = s.parse(br#"{"responseHeader":{},"response":{"start":0,"numFound":2,"docs":[
+            {"volume":"Test Reel 1. T-614 A - T-620 B","imagecount":10,"identifier":"soundex1920pa001"},
+            {"identifier":"soundex1920pa001","volume":"Test Reel 1. T-614 A - T-620 B","imagecount":10}
+        ]}}"#).unwrap();
+        assert_eq!(repeated["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(repeated["matches"][0]["count"], 10);
+        assert_eq!(repeated["incomplete"], true);
+    }
+
+    #[test]
     fn reject_the_first_excess_item() {
         let s = Series::new("PA", "T615").unwrap();
         for count in [5000, 5001] {
             let page = json!({"start":0,"numFound":count,"docs":vec![Value::Null;count]});
             assert_eq!(s.select(&page).is_ok(), count == 5000);
         }
+        let mut docs: Vec<_> = (1..=5000).map(|n| reel(n, "A-000 A - B-000 B")).collect();
+        docs[4999] = reel(5000, "T-615 A - T-615 B");
+        let partial = s
+            .select(&json!({"start":0,"numFound":5001,"docs":docs}))
+            .unwrap();
+        assert_eq!(partial["matches"][0]["roll"], 5000);
+        assert_eq!(partial["incomplete"], true);
+
+        // The decoder should reject the extra entry before reading its body.
+        let input = format!(
+            r#"{{"response":{{"numFound":5001,"start":0,"docs":[{}"{}"]}}}}"#,
+            "null,".repeat(5000),
+            "z".repeat(100_000)
+        );
+        let mut reader = std::io::Cursor::new(input.as_bytes());
+        assert!(serde_json::from_reader::<_, Catalog>(&mut reader).is_err());
+        assert!(reader.position() < 26_000);
     }
 }
