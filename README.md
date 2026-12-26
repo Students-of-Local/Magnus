@@ -21,7 +21,7 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 
 Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
-**Prefer a shorter command?** The v0.5.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
+**Prefer a shorter command?** The v0.6.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
 
 ```sh
 cargo build --locked --release -p lss-cli --bins
@@ -31,6 +31,26 @@ cargo build --locked --release -p lss-cli --bins
 Use `ms.exe` on Windows. If another program uses `ms`, keep using the explicit path or `lss`. Existing scripts and MCP settings still work.
 
 **Already downloaded v0.4.0?** The Linux archives ship `lss` alone. In the extracted directory, `ln -sT lss ms` creates a shortcut without replacing an existing file. Run `./ms --help` to try it. The shortcut reports `lss` for `--version`.
+
+## Trace a report passage offline
+
+Did a town reopen its reading room? Try this fictional two-page report in Bash from the extracted Linux folder with Python 3.11 or later. The example creates a private folder and stops if it already exists.
+
+```bash
+(
+  set -eo pipefail
+  umask 077
+  mkdir research
+  printf '%s\n' '{"id":"room","kind":"question","owner":"desk","text":"Did the reading room reopen?"}' > research/question.jsonl
+  printf 'Town minutes\fLibrary\nThe reading room reopened in May.\n' |
+    ./ms local board report --question room --run minutes --owner desk \
+      --source "Town minutes" --query "reading room" > research/leads.jsonl
+  cat research/question.jsonl research/leads.jsonl |
+    ./ms local board show --html > research/board.html
+)
+```
+
+Open `research/board.html` and follow the question to **page 2, line 2**. The match is an unverified hint. Check the original before citing it as evidence. See [research boards](docs/research-board.md) to compare sources or [family and household searches](docs/local.md#find-family-and-household-leads) to trace names in your own records.
 
 ## Search the web and Reddit together
 
@@ -98,11 +118,11 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-On Linux, open **Releases** in this repository and choose **v0.5.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+On Linux, open **Releases** in this repository and choose **v0.6.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
 (
-  set -- ./*-0.5.0-linux-"$(uname -m)".tar.gz
+  set -- ./*-0.6.0-linux-"$(uname -m)".tar.gz
   file=${1#./}
   test "$#" -eq 1 &&
   awk -v file="$file" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
