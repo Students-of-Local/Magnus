@@ -32,6 +32,7 @@ For public terms, start with a short compact `search` request. Choose the smalle
 | Original paper | `{"kind":"papers","query":"compute optimal language models"}` |
 | New biomedical work | `{"kind":"recent","query":"retinal imaging"}` |
 | Repository history | `{"kind":"prs","query":"rust-lang/rust borrow checker"}` |
+| PR comment or review | `{"kind":"prs","query":"rust-lang/rust#167914 slice/mod.rs 1003"}`. GitHub sees the public PR coordinates. Terms match locally. Follow comment links and check failures. |
 | Dataset | `{"kind":"hf_datasets","query":"common voice"}` |
 | Footage with a rights claim | `{"kind":"public_domain","query":"video Apollo 11"}` |
 | Broader discovery | `{"query":"early lunar maps","fast":true}` |

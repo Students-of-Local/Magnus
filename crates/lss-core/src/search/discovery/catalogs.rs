@@ -1,5 +1,6 @@
 //! Publisher catalogs. Fetch metadata from fixed origins and match names locally.
 mod repository;
+mod thread;
 use super::{FetchedBody, LssError, NaiveDate, Result, SearchHit, Value, hit, json};
 use scraper::{Html, Selector};
 
@@ -45,7 +46,8 @@ fn reference(q: &str) -> Option<String> {
 }
 
 pub(super) fn valid(source: &str, q: &str) -> bool {
-    repository::query(source, q).is_some()
+    thread::query(source, q).is_some()
+        || repository::query(source, q).is_some()
         || (source == STANDARDS && reference(q).is_some())
         || REPOS.iter().any(|(s, _)| source == *s) && !words(q).is_empty()
 }
@@ -337,6 +339,10 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
     let data = async |url: &str| -> Result<Value> {
         serde_json::from_str(&get(url).await?).map_err(|_| invalid())
     };
+    if let Some(selector) = thread::query(source, q) {
+        let read = &data;
+        return thread::search(selector, limit, |url| async move { read(&url).await }).await;
+    }
     let repo_query = repository::query(source, q);
     if (source.starts_with(repository::PRS) || source.starts_with(repository::TESTS))
         && repo_query.is_none()

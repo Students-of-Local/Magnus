@@ -454,6 +454,16 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         res.end(JSON.stringify({diagnostics:[{source,ok:true}],hits:[lead,{...lead,url:lead.url+"?ref=bad"}]}));
         return;
       }
+      if (body.query.startsWith("serde-rs/json#42 ")) {
+        const source = "builtin:prs";
+        assert.deepEqual(body.sources, [source]);
+        assert.equal(body.no_cache, true);
+        const url = "https://github.com/serde-rs/json/pull/42#discussion_r52";
+        const hit = { source, url, title: "#42 src/lib.rs original 41", meta:{ number:42, reply_to:15 }, snippet: "Late detail " + requests };
+        res.end(JSON.stringify({ diagnostics: [{source, ok: !body.query.endsWith("timeout")}], hits:[hit,
+          {...hit,url:url.replace("/42#", "/420#")}, {...hit,url:url+"?x"}, {...hit,source:"web"}] }));
+        return;
+      }
       if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
@@ -822,7 +832,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     for (const kind of ["prs", "tests"])
       for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67), "a/b  " + "x".repeat(201)])
         await call("search", { kind, query }, true);
+    for (const query of ["a/b#0", "a/b#007", "a/b#1#2", "a/b#4294967296", "a/b#2?x"])
+      await call("search", { kind:"prs", query }, true);
+    await call("search", { kind:"tests", query:"a/b#42" }, true);
     assert.equal(requests, beforeRepository);
+    const topic = { kind:"prs", query:"serde-rs/json#42 src/lib.rs 41" };
+    const thread = await call("search", topic);
+    assert.equal(thread.hits.length, 1);
+    assert.equal(thread.hits[0].url, "https://github.com/serde-rs/json/pull/42#discussion_r52");
+    assert.equal(thread.hits[0].reply_to, 15);
+    assert.notEqual(thread.hits[0].snippet, (await call("search", topic)).hits[0].snippet);
+    await call("search", { kind:"prs", query:"serde-rs/json#42 timeout" }, true);
     assert.equal((await call("search", { kind:"tests", query:"serde-rs/json  " + "x".repeat(200) })).hits.length, 1);
     for (const kind of ["prs", "tests"]) {
       const repo = await call("search", { kind, query: "serde-rs/json number" });

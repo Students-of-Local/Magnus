@@ -375,6 +375,18 @@ pub async fn meta_search(
     } else {
         expand_sources(&opts.sources, cfg)
     };
+    if discovery
+        && sources[0] == "builtin:prs"
+        && query.contains('#')
+        && query
+            .split_whitespace()
+            .ne(parsed_q.clean_query.split_whitespace())
+    {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use owner/repo#42 and terms without search operators.".into(),
+        });
+    }
     let rights = discovery && sources[0] == discovery::rights::SOURCE;
     if rights && (opts.with_highlights || parsed_q.has_filters()) {
         return Err(crate::error::LssError::InvalidArgument {
@@ -1243,12 +1255,14 @@ fn add_source_hits(
         if filters.is_some_and(|query| !query.matches_hit(&hit)) {
             continue;
         }
-        let key =
-            if hit.source == "youtube" && hit.url.starts_with("https://www.youtube.com/watch?v=") {
-                hit.url.clone()
-            } else {
-                canonical_url_key(&hit.url)
-            };
+        let key = if (hit.source == "youtube"
+            && hit.url.starts_with("https://www.youtube.com/watch?v="))
+            || (hit.source == "builtin:prs" && hit.category == "pr_comment")
+        {
+            hit.url.clone()
+        } else {
+            canonical_url_key(&hit.url)
+        };
         let mut rrf_delta = 1.0 / (K + (rank as f64) + 1.0);
 
         if hidden_gems {
