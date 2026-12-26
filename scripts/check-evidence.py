@@ -409,6 +409,85 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.load("gedcom", tree.replace(b"1 NAME Ada", bad), ok=False)
             self.assertIn("NAME Ada", self.cli("show", "tree", "@I1@")["record"])
 
+    def test_relatives_are_explicit_typed_and_batch_local(self):
+        raw = """0 HEAD
+0 @I@ INDI
+1 FAMC @F@
+1 FAMS @F@
+1 NOTE @N@
+1 CHIL @decoy@
+2 FAMS @nested@
+1 NOTE text\u20281 FAMS @nested@
+0 @F@ FAM
+1 CHIL @I@
+1 HUSB @P@
+1 WIFE @Q@
+1 CHIL @sibling@
+1 CHIL @missing@
+1 CHIL @N@
+1 NOTE "1 CHIL @decoy@"
+1 FAMS @nested@
+0 @P@ INDI
+1 NAME First
+1 FAMC @G@
+0 @Q@ INDI
+1 NAME Second
+0 @sibling@ INDI
+1 NAME Third
+0 @G@ FAM
+1 CHIL @P@
+0 @N@ NOTE No family here
+1 CHIL @decoy@
+0 @decoy@ INDI
+1 NAME Unrelated
+0 @nested@ FAM
+1 CHIL @decoy@
+0 TRLR"""
+        self.load("gedcom", raw.encode())
+        self.load("gedcom", raw.replace("First", "Wrong").replace("@decoy@", "@missing@").encode(), "other")
+        def people(key):
+            return self.cli("show", "tree", key, "--relatives")
+        result = people("@I@")
+        self.assertTrue(result["more"])
+        links = result["linked"]
+        self.assertEqual([(r["from"], r["tag"], r["locator"]) for r in links],
+                         [("@I@", "FAMC", "@F@"), ("@F@", "HUSB", "@P@"), ("@F@", "WIFE", "@Q@"),
+                          ("@F@", "CHIL", "@sibling@"), ("@F@", "CHIL", "@missing@"),
+                          ("@F@", "CHIL", "@N@")])
+        self.assertIn("NAME First", links[1]["record"])
+        self.assertEqual([r["record"] for r in links[-2:]], [None, None])
+        family = people("@F@")
+        self.assertFalse(family["more"])
+        self.assertEqual([r["locator"] for r in family["linked"]],
+                         ["@I@", "@P@", "@Q@", "@sibling@", "@missing@", "@N@", "@G@"])
+        self.assertEqual(family["linked"][-1]["from"], "@P@")
+        self.assertEqual(people("@N@")["linked"], [])
+        self.assertEqual(people("@absent@")["linked"], [])
+        self.assertNotIn("linked", self.cli("show", "tree", "@I@"))
+        self.assertNotIn("NAME First", json.dumps(self.cli("show", "tree", "@I@", "--follow")))
+        self.cli("show", "tree", "@I@", "--follow", "--relatives", ok=False)
+
+    def test_void_link_never_resolves_to_a_person(self):
+        tree = b"0 HEAD\n0 @F@ FAM\n1 CHIL @VOID@\n0 @VOID@ INDI\n1 NAME Unrelated\n0 TRLR"
+        self.load("gedcom", tree)
+        item, = self.cli("show", "tree", "@F@", "--relatives")["linked"]
+        self.assertIsNone(item["record"])
+
+    def test_relatives_enforce_limits(self):
+        root = "0 HEAD\n0 @F@ FAM\n"
+        self.load("gedcom", (root + "".join(f"1 CHIL @I{i}@\n" for i in range(9)) + "0 TRLR").encode())
+        many = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(len(many["linked"]), 8)
+        self.assertTrue(many["more"])
+        big = root + "1 CHIL @I@\n1 NOTE " + "林"*3000 + "\n0 @I@ INDI\n1 NAME " + "a"*8000 + "\n0 TRLR"
+        self.load("gedcom", big.encode())
+        clipped = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertTrue(clipped["more"])
+        self.assertEqual(clipped["linked"], [])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE evidence SET body=? WHERE locator='@F@'", ("x" * 16384,))
+        self.cli("show", "tree", "@F@", "--relatives", ok=False)
+
     def test_follow_citations_once_and_only_in_this_tree(self):
         tree = b"""0 HEAD
 0 @I1@ INDI
