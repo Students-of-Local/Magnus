@@ -116,11 +116,23 @@ impl Thread<'_> {
                 return None;
             }
             title.push_str(path);
-            if !row["line"].is_null() {
-                title.push_str(&format!(" line {}", positive(&row["line"])?));
+            let range = |start: &Value, end: &Value| {
+                let mut points = Vec::new();
+                for point in [start, end] {
+                    if !point.is_null() {
+                        points.push(positive(point)?.to_string());
+                    }
+                }
+                points.dedup();
+                Some(points.join("-"))
+            };
+            let current = range(&row["start_line"], &row["line"])?;
+            let original = range(&row["original_start_line"], &row["original_line"])?;
+            if !current.is_empty() {
+                title.push_str(&format!(" line {current}"));
             }
-            if !row["original_line"].is_null() && row["line"] != row["original_line"] {
-                title.push_str(&format!(" original {}", positive(&row["original_line"])?));
+            if !original.is_empty() && original != current {
+                title.push_str(&format!(" original {original}"));
             }
             if !row["in_reply_to_id"].is_null() {
                 reply = Some(positive(&row["in_reply_to_id"])?);
@@ -151,6 +163,11 @@ impl Thread<'_> {
         }
         let snippet = excerpt(&text, spans);
         let mut h = hit(PRS, "pr_comment", &title, url, &snippet)?;
+        // A long path plus both ranges can exceed the generic 400-character title.
+        // The path and all other fields above are already cleaned and bounded.
+        if inline {
+            h.title = title;
+        }
         h.meta.insert("comment_id".into(), json!(id));
         h.author = author;
         h.published_at = Some(date.into());
@@ -274,7 +291,9 @@ mod tests {
             assert_eq!(hits.len(), 3);
             assert!(hits.iter().all(|h| h.snippet.contains("Late detail")));
             for q in ["a/b#7 common late", "a/b#7 late common"] {
-                for h in find(q).await.unwrap() {
+                let matches = find(q).await.unwrap();
+                assert_eq!(matches.len(), 3);
+                for h in matches {
                     assert!(h.snippet.contains("Common") && h.snippet.contains("Late detail"));
                     assert!(h.snippet.chars().count() <= 240);
                 }
@@ -288,6 +307,37 @@ mod tests {
             );
             assert_eq!(reply[0].meta["reply_to"], 12);
             assert!(reply[0].title.contains("original 41"));
+        }
+    }
+
+    #[tokio::test]
+    async fn moved_multiline_reviews_keep_both_ranges() {
+        for (from, to, old_from, old_to) in [
+            (75, 80, 41, 46),
+            (5101, 5108, 4101, 4108),
+            (501, 515, 503, 515),
+        ] {
+            for line in [from, to, old_from, old_to] {
+                let q = format!("a/b#7 src/lib.rs {line}");
+                let hits = search(PRS, &q, 5, |u| async move {
+                    if !u.contains("/pulls/7/comments") {
+                        return body(u, "[]".into());
+                    }
+                    let mut row = page(999, "discussion_r");
+                    row["start_line"] = json!(from);
+                    row["line"] = json!(to);
+                    row["original_start_line"] = json!(old_from);
+                    row["original_line"] = json!(old_to);
+                    body(u, json!([row]).to_string())
+                })
+                .await
+                .unwrap();
+                assert_eq!(hits.len(), 1, "{q}");
+                assert_eq!(
+                    hits[0].title,
+                    format!("#7 src/lib.rs line {from}-{to} original {old_from}-{old_to}")
+                );
+            }
         }
     }
 
