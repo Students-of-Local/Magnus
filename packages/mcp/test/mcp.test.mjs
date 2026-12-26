@@ -581,7 +581,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         const listed = (proof, partial = false) => ({ ...hit,
           meta: { record_url: item + "#P856", partial, name_record_url: proof } });
         res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
-          listed(undefined), { ...listed(undefined), title: body.query },
+          listed(undefined), listed(undefined, true), { ...listed(undefined), title: body.query },
+          { ...listed(undefined, true), title: "Nacional del Puerto" },
           listed("https://www.wikidata.org/wiki/Q56#P1448"), listed(item + "#P856"),
           listed(item + "#P1705", true), listed(item + "#P1448"), listed(item + "#P1705")] }));
         return;
@@ -852,12 +853,14 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(broad.omitted, 2);
     for (const extra of [{}, { siteLanguage: "es" }]) {
       const page = await call("search", { query: "Museo Nacional del Puerto", ...extra });
-      assert.equal(page.omitted, 4);
+      assert.equal(page.omitted, 5);
       assert.equal(page.hits[0].title, "Museo Nacional del Puerto");
       assert.equal(page.hits[0].nameRecord, undefined);
-      assert.equal(page.hits[1].title, "Museo del Puerto");
+      assert.equal(page.hits[1].title, "Nacional del Puerto");
+      assert.equal(page.hits[1].partial, true);
+      assert.equal(page.hits[2].title, "Museo del Puerto");
       assert.equal(page.hits[0].record, "https://www.wikidata.org/wiki/Q55#P856");
-      assert.deepEqual(page.hits.slice(1).map(h => h.nameRecord), ["P1448", "P1705"].map(p => "https://www.wikidata.org/wiki/Q55#" + p));
+      assert.deepEqual(page.hits.slice(2).map(h => h.nameRecord), ["P1448", "P1705"].map(p => "https://www.wikidata.org/wiki/Q55#" + p));
     }
     const beforeLaw = requests;
     for (const query of ["XX directory","17 USC 107","OH"]) await call("search",{kind:"law",query},true);

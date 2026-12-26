@@ -92,6 +92,9 @@ pub(super) fn museum(words: &[&str]) -> Option<(&'static str, bool)> {
                 ES,
                 ENGLISH_NOUNS,
                 "of for the or and not national nacional nazionale museo musée galería galleria",
+                // Title casing does not turn search intent into a proper name.
+                "en ligne línea online ouvert abierto aperto maintenant ahora oggi",
+                "horaires horarios orari billets entradas biglietti near me tickets",
             ]
             .iter()
             .any(|list| has(list, &lower))
@@ -345,6 +348,8 @@ mod tests {
 
     #[test]
     fn alternate_reserves_one_of_six_title_slots() {
+        let generic = "Musée National En Ligne";
+        assert_eq!(candidates("fr", generic), (titles(generic), None));
         let q = "Museo Nacional Arte Azul Costa Norte";
         assert_eq!(titles(q).len(), 6);
         assert_eq!(

@@ -358,8 +358,12 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (listedSite && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const nameRecord = listedSite ? h.meta?.name_record_url : undefined;
-          if (listedSite && ["es", "fr", "it"].includes(listedSite) && h.meta?.partial === false &&
-              nameRecord === undefined && siteTitle(h.title) !== siteTitle(query)) continue;
+          if (listedSite && ["es", "fr", "it"].includes(listedSite) && nameRecord === undefined) {
+            // Ordinary partial titles can only remove words from one end.
+            const full = siteTitle(query), title = siteTitle(h.title);
+            if (h.meta?.partial ? !(full.startsWith(title + " ") || full.endsWith(" " + title)) : title !== full)
+              continue;
+          }
           if (nameRecord !== undefined) {
             const item = String(h.meta?.record_url).split("#")[0];
             if (h.meta?.partial !== false ||
