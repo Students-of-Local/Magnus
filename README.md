@@ -478,7 +478,7 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 **Find a detail in a long page.** Use `lss search "shaft clearance" --highlights --json` to see up to three matching excerpts from eligible pages among the first four results. Search checks up to 131,072 extracted characters per page. It ranks visible text, including link labels, and keeps each excerpt within 420 characters. For deeper searches, use `lss answer`. Fetch and parser limits can shorten either search.
 
-**Extract several fields together.** Pass them in one `--fields` list to `lss extract`. Structured values take priority. For remaining fields, the CLI indexes passages in memory once per tokenizer across up to 32,000 extracted characters. Check `provenance` for `bm25_passage` and verify that excerpt before treating it as a value. If a page has no qualifying prose, highlights and extraction consider its first 60 qualifying short measurements.
+**Extract several fields together.** Pass them in one `--fields` list to `lss extract`. Structured values take priority. Missing page metadata such as an author stays empty even if the body mentions that word. For custom fields, the CLI indexes passages in memory once per tokenizer across up to 32,000 extracted characters. Check `provenance` for `bm25_passage` and verify that excerpt before treating it as a value. If a page has no qualifying prose, highlights and extraction consider its first 60 qualifying short measurements.
 
 `lss answer` searches and fetches pages in parallel, ranks passages locally with BM25 and links each passage to a numbered source. Use `lss similar` to find related pages outside the seed domain by default.
 

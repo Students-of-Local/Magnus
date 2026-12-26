@@ -1,3 +1,5 @@
+#[cfg(test)]
+thread_local! { pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 mod evidence;
 mod passages;
 use passages::rank_passages_bm25;
@@ -202,7 +204,8 @@ pub async fn answer_query(
             && (200..300).contains(&page.status)
         {
             pages_fetched += 1;
-            let (markdown, capped) = window::bounded(&page.markdown, window::PAGE_CHARS);
+            let (markdown, capped) =
+                window::bounded(&page.markdown, window::PAGE_CHARS, window::gap);
             capped_pages += usize::from(capped);
             let paragraphs = window::select(query, markdown);
             for p in paragraphs {
@@ -500,7 +503,11 @@ fn visible_prose(text: &str) -> String {
 }
 
 // A destination costs extra characters. Preserve it only if the entire visible text still fits.
-fn inline_links(mut text: &str, mut spare: usize) -> Cow<'_, str> {
+fn inline_links(text: &str, spare: usize) -> Cow<'_, str> {
+    render_links(text, spare, false)
+}
+
+fn render_links(mut text: &str, mut spare: usize, markers: bool) -> Cow<'_, str> {
     if !text.contains("](") {
         return Cow::Borrowed(text);
     }
@@ -517,8 +524,20 @@ fn inline_links(mut text: &str, mut spare: usize) -> Cow<'_, str> {
         // Balance parentheses in links and drop an unfinished destination at the excerpt limit.
         let mut depth = 1usize;
         text = "";
-        for (i, c) in dest.char_indices() {
+        let mut quoted = None;
+        let first = dest.len() - dest.trim_start().len();
+        let mut chars = dest.char_indices();
+        while let Some((i, c)) = chars.next() {
             match c {
+                '\\' => {
+                    chars.next();
+                }
+                _ if quoted == Some(c) => quoted = None,
+                _ if quoted.is_some() => {}
+                '<' if i == first => quoted = Some('>'),
+                '"' | '\'' if depth == 1 && dest[..i].ends_with(char::is_whitespace) => {
+                    quoted = Some(c)
+                }
                 '(' => depth += 1,
                 ')' if depth == 1 => {
                     depth = 0;
@@ -531,7 +550,12 @@ fn inline_links(mut text: &str, mut spare: usize) -> Cow<'_, str> {
         }
         let raw = &link[..link.len() - text.len()];
         let cost = raw.chars().count() - name.chars().count();
-        if cost <= spare && depth == 0 {
+        if markers {
+            // Retain link density for the boilerplate check after sentence splitting.
+            out.push('[');
+            out.push_str(name);
+            out.push_str("](/)");
+        } else if cost <= spare && depth == 0 {
             out.push_str(raw);
             spare -= cost;
         } else {
@@ -619,7 +643,7 @@ fn split_passages(markdown: &str, highlights: bool) -> Vec<String> {
         }
         // Strip destinations before sentence boundaries can expose a link title or URL.
         let cleaned = if highlights && cleaned.contains("](") {
-            inline_links(&cleaned, 0).into_owned()
+            render_links(&cleaned, 0, true).into_owned()
         } else {
             cleaned
         };
@@ -813,6 +837,60 @@ mod tests {
             "x".repeat(500)
         );
         assert!(extract_bm25_highlights("hiddenword", &hidden, 1).is_empty());
+    }
+
+    #[test]
+    fn highlights_do_not_manufacture_a_word_at_a_link_boundary() {
+        for (end, next) in [("silver", "[fish](/a)"), ("[silver](/a)", "fish")] {
+            let n = HIGHLIGHT_CHARS - end.len();
+            let text = format!("{}{end}{next}", "x ".repeat(n / 2));
+            assert_eq!(text.find(next), Some(HIGHLIGHT_CHARS));
+            assert!(extract_bm25_highlights("silver", &text, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn highlights_skip_navigation_and_opaque_link_contents() {
+        for dest in [
+            r#"/docs "Part ) hiddenword""#,
+            "/a 'Part ) hiddenword'",
+            r"/a\)/hiddenword",
+            "<https://example.org/a)/hiddenword>",
+        ] {
+            let text =
+                format!("Mount the [actuator]({dest}) using the lower bracket before testing.");
+            assert!(
+                extract_bm25_highlights("hiddenword", &text, 1).is_empty(),
+                "{dest}"
+            );
+            assert_eq!(
+                extract_bm25_highlights("actuator", &text, 1),
+                ["Mount the actuator using the lower bracket before testing."]
+            );
+        }
+        let nav = format!(
+            "{}End. [Navigation overview](/a) [Actuator specifications](/b) [Installation instructions](/c)",
+            "intro ".repeat(81)
+        );
+        assert!(extract_bm25_highlights("actuator", &nav, 1).is_empty());
+    }
+
+    #[test]
+    fn long_identifiers_keep_late_words_and_equal_scores_keep_source_order() {
+        for (word, n) in [("assembly-", 60), ("part-", 90)] {
+            let text = format!("{}actuator", word.repeat(n));
+            assert!(
+                extract_bm25_highlights("actuator", &text, 1)
+                    .first()
+                    .is_some_and(|t| t.ends_with("-actuator"))
+            );
+        }
+        let a = "The actuator clearance was measured at the north station.";
+        let b = "The actuator clearance was measured at the south station.";
+        assert_eq!(
+            extract_bm25_highlights("actuator", &format!("{a}\n\n{b}"), 2),
+            [a, b]
+        );
     }
 
     #[test]

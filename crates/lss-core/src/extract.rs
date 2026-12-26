@@ -172,10 +172,34 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 4: BM25-targeted passage extraction for arbitrary semantic field names
-        let highlights = passages
-            .get_or_insert_with(|| Passages::new(&page.markdown))
-            .highlights(field, 1);
-        if let Some(best) = highlights.into_iter().next() {
+        // A mention in the body cannot establish missing page metadata.
+        let metadata = [
+            "title",
+            "name",
+            "headline",
+            "author",
+            "creator",
+            "summary",
+            "description",
+            "date",
+            "published",
+            "publishedat",
+            "datepublished",
+            "links",
+            "urls",
+            "brand",
+            "asin",
+            "rating",
+            "availability",
+            "stock",
+        ]
+        .contains(&norm.as_str());
+        if !metadata
+            && let Some(best) = passages
+                .get_or_insert_with(|| Passages::new(&page.markdown))
+                .highlights(field, 1)
+                .pop()
+        {
             data.insert(field.to_string(), Value::String(best));
             provenance.insert(
                 field.to_string(),
@@ -459,5 +483,24 @@ mod tests {
             assert!(data[key].is_null());
             assert_eq!(prov[key].method, "not_found");
         }
+    }
+
+    #[test]
+    fn one_index_per_used_tokenizer_and_none_for_missing_metadata() {
+        use crate::answer::INDEX_BUILDS;
+        let mut page = example();
+        page.json_ld.clear();
+        page.markdown = format!(
+            "{}actuator\n\nAn author documented the use of VR and AI for valve calibration in this book.",
+            "part-".repeat(90)
+        );
+        INDEX_BUILDS.set(0);
+        let (meta, _) = extract_fields_from_page(&page, &["author".into(), "title".into()]);
+        assert!(meta["author"].is_null());
+        assert_eq!(INDEX_BUILDS.get(), 0);
+        let (data, _) =
+            extract_fields_from_page(&page, &["actuator", "valve", "VR", "AI"].map(String::from));
+        assert!(data["actuator"].as_str().unwrap().ends_with("-actuator"));
+        assert_eq!(INDEX_BUILDS.get(), 2);
     }
 }

@@ -15,6 +15,8 @@ struct Index {
 
 impl Index {
     fn build(docs: &[impl AsRef<str>], short: bool) -> Self {
+        #[cfg(test)]
+        super::INDEX_BUILDS.set(super::INDEX_BUILDS.get() + 1);
         let mut index = Self::default();
         for (id, doc) in docs.iter().enumerate() {
             let mut length = 0;
@@ -127,7 +129,11 @@ pub(super) fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)
 
 impl Passages {
     pub(crate) fn new(markdown: &str) -> Self {
-        let (text, _) = window::bounded(markdown, HIGHLIGHT_CHARS);
+        // A link can join words on either side. At the raw input cap only
+        // trust spacing or a script that supports matching inside a word.
+        let (text, _) = window::bounded(markdown, HIGHLIGHT_CHARS, |c| {
+            c.is_whitespace() || unspaced(c.encode_utf8(&mut [0; 4]))
+        });
         let mut docs = Vec::new();
         let mut seen = HashSet::new();
         for p in super::split_passages(text, true) {
@@ -139,7 +145,10 @@ impl Passages {
                     visible_prose(&p)
                 };
             let plain = sanitize_external_text(&plain, plain.len());
-            window::windows(&plain, 420, |piece| {
+            let gap = |c: char| {
+                window::gap(c) || (c.is_ascii_punctuation() && !matches!(c, '.' | '+' | '#'))
+            };
+            window::windows(&plain, 420, gap, |piece| {
                 if !piece.is_empty() && seen.insert(piece.to_owned()) {
                     docs.push(piece.to_owned());
                 }
@@ -179,13 +188,5 @@ fn reuse_keeps_term_frequency_coverage_and_order_in_both_modes() {
             assert_eq!(id, expected);
             assert!((score - weight * idf).abs() < 1e-12);
         }
-        let slot = if a == "AI" {
-            &page.short
-        } else {
-            &page.standard
-        };
-        let index = slot.get().unwrap();
-        assert_eq!(page.rank(b)[0].0, 1);
-        assert!(std::ptr::eq(index, slot.get().unwrap()));
     }
 }

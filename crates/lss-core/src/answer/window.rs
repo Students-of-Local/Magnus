@@ -10,7 +10,7 @@ const KEEP: usize = 60;
 
 // Preserve whole BM25 tokens. Also allow boundaries within scripts that
 // use substring matching. Keep signs and decimal points inside numbers.
-fn gap(c: char) -> bool {
+pub(super) fn gap(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
@@ -19,7 +19,7 @@ fn gap(c: char) -> bool {
         || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
 }
 
-pub(super) fn bounded(text: &str, cap: usize) -> (&str, bool) {
+pub(super) fn bounded(text: &str, cap: usize, gap: fn(char) -> bool) -> (&str, bool) {
     if text.len() > cap
         && let Some((end, next)) = text.char_indices().nth(cap)
     {
@@ -39,7 +39,7 @@ pub(super) fn bounded(text: &str, cap: usize) -> (&str, bool) {
 
 // A sentence can span an entire OCR page. Keep enough overlap for a measurement
 // or a phrase crossing a boundary. Strip link targets before cutting through one.
-pub(super) fn windows(text: &str, width: usize, mut emit: impl FnMut(&str)) {
+pub(super) fn windows(text: &str, width: usize, gap: fn(char) -> bool, mut emit: impl FnMut(&str)) {
     if text.len() <= width || text.chars().nth(width).is_none() {
         emit(text);
         return;
@@ -108,7 +108,7 @@ pub(super) fn select(query: &str, markdown: &str) -> Vec<String> {
                 seen.clear();
                 readings_only = false;
             }
-            windows(&passage, 700, |piece| {
+            windows(&passage, 700, gap, |piece| {
                 let visible = visible_prose(piece);
                 if visible.is_empty() || seen.contains(&visible) {
                     return;
