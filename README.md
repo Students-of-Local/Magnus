@@ -390,6 +390,19 @@ python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a
 - Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
 - Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
 
+## Find a card in an unindexed census reel
+
+For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
+
+```sh
+ms archive soundex PA T-615 --json
+ms archive frame soundex1920pa650 2379 --after 222 --before 297
+```
+
+Inspect every matching range, including both sides of a shared boundary. Open the suggested viewer or JPEG only when authorized. Read the whole image. Set `--after` only if **all** cards there precede the target, or `--before` if all follow it. Repeat with both known bounds. These are exclusive zero-based image positions. The example suggests image 259. Counts can include covers. Check adjacent frames for duplicate names and mixed cards. Never discard a range on uncertain OCR or an unsorted reel.
+
+Catalogs vary by state. A null `roll` means the label lacks a reel number. Check the original before citing it. `incomplete` flags gaps, unreadable labels, duplicates, missing counts, empty series or limits (5,000 catalog items, 20 matches). Even a complete response covers only returned metadata. Verify the district, sheet and line on the original population schedule.
+
 ## Find a dated archival record
 
 Use compact search with `{"kind":"uk_records","query":"1200-1299 Waleton Botle"}` or the CLI.
