@@ -478,7 +478,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.load("gedcom", raw.encode())
         self.assertEqual(self.cli("show", "tree", "@F@", "--relatives")["linked"], [])
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("UPDATE evidence SET title='@F@ FAM',body=? WHERE locator='@F@'",
+            db.execute("UPDATE evidence SET url=NULL,body=? WHERE locator='@F@'",
                        ("0 @F@ FAM\n1 CHIL @I1@",))
         self.assertIn("Reimport", self.cli("show", "tree", "@F@", "--relatives", ok=False).decode())
         self.assertIn("CHIL", self.cli("show", "tree", "@F@", "--fol")["record"])
@@ -487,6 +487,37 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.load("gedcom", raw)
         self.assertEqual([r["tag"] for r in self.cli("show", "tree", "@I@", "--relatives")["linked"]],
                          ["FAMC", "FAMS"])
+
+    def test_relatives_reject_continuations_and_preserve_legacy_modes(self):
+        raw = "0 HEAD\n0 @I@ INDI\n1 FAMC @F\u200b1@\n0 @F1@ FAM\n1 CHIL @I@\n0 TRLR"
+        self.load("gedcom", raw.encode())
+        self.assertIn("1 FAMC @F1@", self.cli("show", "tree", "@I@")["record"])
+        self.assertEqual(self.cli("show", "tree", "@I@", "--follow")["linked"][0]["locator"], "@F1@")
+        self.assertEqual(self.cli("show", "tree", "@I@", "--relatives")["linked"], [])
+        hit, = self.cli("search", "--local", "FAMC")["hits"]
+        self.assertEqual(hit["title"], "@I@ INDI")
+        self.assertIsNone(hit["url"])
+        for tag in ("CONT", "CONC", "PEDI"):
+            raw = f"0 HEAD\n0 @F@ FAM\n1 CHIL @I@\n2 {tag} suffix\n0 @I@ INDI\n1 NAME Name\n0 TRLR"
+            self.load("gedcom", raw.encode())
+            self.assertEqual(len(self.cli("show", "tree", "@F@", "--relatives")["linked"]),
+                             int(tag == "PEDI"))
+
+    def test_relatives_exact_budget(self):
+        root = "0 HEAD\n0 @F@ FAM\n"
+        self.load("gedcom", (root + "".join(f"1 CHIL @I{i}@\n" for i in range(8)) + "0 TRLR").encode())
+        reply = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(len(reply["linked"]), 8)
+        self.assertFalse(reply["more"])
+        template = root + "1 CHIL @I@\n1 NOTE {}\n0 @I@ INDI\n1 NAME " + "a"*8000 + "\n0 TRLR"
+        self.load("gedcom", template.format("x").encode())
+        reply = self.cli("show", "tree", "@F@", "--relatives")
+        size = len(json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+        for extra in (0, 1):
+            self.load("gedcom", template.format("x" * (16385 - size + extra)).encode())
+            reply = self.cli("show", "tree", "@F@", "--relatives")
+            self.assertEqual(reply["more"], bool(extra))
+            self.assertEqual(len(reply["linked"]), 1 - extra)
 
     def test_relatives_enforce_limits(self):
         root = "0 HEAD\n0 @F@ FAM\n"

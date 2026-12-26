@@ -222,9 +222,6 @@ def tree_body(parts):
                 value = "[redacted]"
             elif value and not safe_id(value):
                 value = clean(value)
-                # Never turn an invalid reference into an exact ID by cleaning it.
-                if tag in {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL"} and safe_id(value):
-                    value = "[invalid pointer]"
             lines.append(" ".join(p for p in (level, key, tag, value) if p))
         start = end
     return "\n".join(lines)
@@ -243,8 +240,14 @@ def tree(text):
         if level == 0:
             if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
                 require(key and body)
-                # Parenthesized types distinguish pointer-checked imports. FTS tokens stay the same.
-                yield f"{key} ({kind})", tree_body(body), key
+                # Use the unused, unindexed URL slot for local GEDCOM provenance.
+                # Display and FTS keep the original cleaned title and body. Only
+                # --relatives needs to know which lines were not exact pointers.
+                skip = [i for i, (n, _, tag, value) in enumerate(body)
+                        if n == "1" and tag in {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL"}
+                        and (not safe_id(value) or
+                             (i + 1 < len(body) and body[i + 1][2] in {"CONT", "CONC"}))]
+                yield f"{key} {kind}", tree_body(body), key, json.dumps(skip)
             if line == "0 TRLR":
                 require(next(lines, None) is None)
                 return
@@ -321,15 +324,21 @@ def local_rows(raw, fmt):
 def record_by_id(db, batch, key, exact_pointers=False):
     # Narrow candidates using the existing indexed title. The tokenizer
     # folds case and punctuation, so exact identity still needs both checks.
-    sql = "SELECT body,title FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
+    sql = "SELECT body,url FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
     params = [batch, key]
     words = re.findall("[A-Za-z0-9]+", key)
     if words:
         sql += " AND evidence MATCH ?"
         params.append('title:"' + " ".join(words) + '"')
     row = db.execute(sql, params).fetchone()
-    if row and exact_pointers and row[1] not in {f"{key} ({t})" for t in ("FAM", "INDI", "SOUR", "NOTE", "SNOTE")}:
-        raise SystemExit("Check the LSS response. Reimport this GEDCOM before using --relatives.")
+    if row and exact_pointers:
+        if row[1] is None:
+            raise SystemExit("Check the LSS response. Reimport this GEDCOM before using --relatives.")
+        lines = row[0].split("\n")
+        for i in json.loads(row[1]):
+            require(type(i) is int and 0 < i < len(lines))
+            lines[i] = " ".join(lines[i].split(" ", 2)[:2]) + " [invalid pointer]"
+        return "\n".join(lines)
     return row[0] if row else None
 
 
@@ -438,11 +447,11 @@ def replace(path, label, fmt=None):
     records = []
     if fmt:
         total = 0
-        for title, body, locator in local_rows(raw, fmt):
+        for title, body, locator, *meta in local_rows(raw, fmt):
             size = len(encode(body))
             total += size
             require(size <= 12 * 1024 and total <= 16 * 1024 * 1024 and len(records) < 20000)
-            records.append((fmt, None, title, body, locator, label))
+            records.append((fmt, meta[0] if meta else None, title, body, locator, label))
         require(records)
     else:
         for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
@@ -470,7 +479,7 @@ def match_query(text, exact, near=None):
     return phrase if exact else " AND ".join(f'"{w}"' for w in terms)
 
 
-EXCERPT = "source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
+EXCERPT = "source,CASE WHEN source='gedcom' THEN NULL ELSE url END AS url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
 
 
 def page_start(local, order, after):
