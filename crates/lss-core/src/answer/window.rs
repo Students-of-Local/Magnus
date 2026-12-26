@@ -52,23 +52,33 @@ pub(super) fn windows(text: &str, width: usize, gap: fn(char) -> bool, mut emit:
         let overlap = head.char_indices().rev().nth(127).unwrap().0;
         // Do not turn a token suffix into a whole word, or end with a
         // measurement just before its unit. Ellipses suppress comparisons.
-        let cut = head
+        // Dotted identifiers have word boundaries, decimal measurements do not.
+        let boundary = |i: usize, c: char| {
+            gap(c) && (c != '.' || !rest[i + 1..].starts_with(char::is_numeric))
+        };
+        let mut cuts = head
             .char_indices()
             .rev()
-            .find_map(|(i, c)| {
-                (i > 0 && gap(c) && !head[..i].ends_with(char::is_numeric)).then_some(i)
-            })
-            .or_else(|| head.rfind(gap).filter(|&i| i > 0));
+            .filter_map(|(i, c)| (i > 0 && boundary(i, c)).then_some(i));
+        let cut = cuts
+            .clone()
+            .find(|&i| !head[..i].ends_with(char::is_numeric))
+            .or_else(|| cuts.next());
         let start = if let Some(cut) = cut {
             emit(&format!("{prefix}{}…", head[..cut].trim_end()));
             head[..cut]
                 .char_indices()
                 .rev()
-                .find_map(|(i, c)| (i <= overlap && i >= overlap / 2 && gap(c)).then_some(i))
+                .find_map(|(i, c)| {
+                    (i <= overlap && i >= overlap / 2 && boundary(i, c)).then_some(i)
+                })
                 .unwrap_or(cut)
         } else {
             // An opaque token too large for a citation cannot safely be split.
-            let Some(next) = rest[end..].find(gap) else {
+            let Some(next) = rest[end..]
+                .char_indices()
+                .find_map(|(i, c)| boundary(end + i, c).then_some(i))
+            else {
                 return;
             };
             end + next

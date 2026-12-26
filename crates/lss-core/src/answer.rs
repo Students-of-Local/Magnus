@@ -529,13 +529,13 @@ fn render_links(mut text: &str, mut spare: usize, markers: bool) -> Cow<'_, str>
         let mut chars = dest.char_indices();
         while let Some((i, c)) = chars.next() {
             match c {
-                '\\' => {
+                '\\' if markers => {
                     chars.next();
                 }
                 _ if quoted == Some(c) => quoted = None,
                 _ if quoted.is_some() => {}
-                '<' if i == first => quoted = Some('>'),
-                '"' | '\'' if depth == 1 && dest[..i].ends_with(char::is_whitespace) => {
+                '<' if markers && i == first => quoted = Some('>'),
+                '"' | '\'' if markers && depth == 1 && dest[..i].ends_with(char::is_whitespace) => {
                     quoted = Some(c)
                 }
                 '(' => depth += 1,
@@ -551,6 +551,12 @@ fn render_links(mut text: &str, mut spare: usize, markers: bool) -> Cow<'_, str>
         let raw = &link[..link.len() - text.len()];
         let cost = raw.chars().count() - name.chars().count();
         if markers {
+            if depth != 0 {
+                // Whitespace in an unfinished title is not a visible boundary.
+                // The label and adjoining prefix can still join the next word.
+                out.truncate(out.rfind(char::is_whitespace).unwrap_or(0));
+                break;
+            }
             // Retain link density for the boilerplate check after sentence splitting.
             out.push('[');
             out.push_str(name);
@@ -623,6 +629,12 @@ fn split_passages(markdown: &str, highlights: bool) -> Vec<String> {
             .filter(|l| !l.is_empty() && !l.starts_with("!["))
             .collect::<Vec<_>>()
             .join(" ");
+        // Strip destinations before assessing boilerplate or splitting sentences.
+        let cleaned = if highlights && cleaned.contains("](") {
+            render_links(&cleaned, 0, true).into_owned()
+        } else {
+            cleaned
+        };
         if is_toc_or_boilerplate_passage(&cleaned) {
             continue;
         }
@@ -641,12 +653,6 @@ fn split_passages(markdown: &str, highlights: bool) -> Vec<String> {
             }
             continue;
         }
-        // Strip destinations before sentence boundaries can expose a link title or URL.
-        let cleaned = if highlights && cleaned.contains("](") {
-            render_links(&cleaned, 0, true).into_owned()
-        } else {
-            cleaned
-        };
         if cleaned.len() <= 550 {
             out.push(cleaned);
         } else {
@@ -841,9 +847,14 @@ mod tests {
 
     #[test]
     fn highlights_do_not_manufacture_a_word_at_a_link_boundary() {
-        for (end, next) in [("silver", "[fish](/a)"), ("[silver](/a)", "fish")] {
+        for (end, next) in [
+            ("silver", "[fish](/a)"),
+            ("[silver](/a)", "fish"),
+            (r#"[silver](/a "long "#, r#"title")fish"#),
+            ("sil[ver](/a \"some title", "\")fish"),
+        ] {
             let n = HIGHLIGHT_CHARS - end.len();
-            let text = format!("{}{end}{next}", "x ".repeat(n / 2));
+            let text = format!("{}{}{end}{next}", " ".repeat(n % 2), "x ".repeat(n / 2));
             assert_eq!(text.find(next), Some(HIGHLIGHT_CHARS));
             assert!(extract_bm25_highlights("silver", &text, 1).is_empty());
         }
@@ -856,6 +867,7 @@ mod tests {
             "/a 'Part ) hiddenword'",
             r"/a\)/hiddenword",
             "<https://example.org/a)/hiddenword>",
+            "https://example.org/........",
         ] {
             let text =
                 format!("Mount the [actuator]({dest}) using the lower bracket before testing.");
@@ -877,13 +889,20 @@ mod tests {
 
     #[test]
     fn long_identifiers_keep_late_words_and_equal_scores_keep_source_order() {
-        for (word, n) in [("assembly-", 60), ("part-", 90)] {
+        for (word, n) in [("assembly-", 60), ("part-", 90), ("assembly.", 60)] {
             let text = format!("{}actuator", word.repeat(n));
+            let suffix = &text[text.len() - 9..];
             assert!(
                 extract_bm25_highlights("actuator", &text, 1)
                     .first()
-                    .is_some_and(|t| t.ends_with("-actuator"))
+                    .is_some_and(|t| t.ends_with(suffix))
             );
+        }
+        let decimals = "12.345 ".repeat(150);
+        let hits = extract_bm25_highlights("345", &decimals, 5);
+        assert!(!hits.is_empty());
+        for hit in hits {
+            assert!(!hit.starts_with("….345") && !hit.ends_with("12…"));
         }
         let a = "The actuator clearance was measured at the north station.";
         let b = "The actuator clearance was measured at the south station.";

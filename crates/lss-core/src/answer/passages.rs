@@ -145,9 +145,8 @@ impl Passages {
                     visible_prose(&p)
                 };
             let plain = sanitize_external_text(&plain, plain.len());
-            let gap = |c: char| {
-                window::gap(c) || (c.is_ascii_punctuation() && !matches!(c, '.' | '+' | '#'))
-            };
+            let gap =
+                |c: char| window::gap(c) || (c.is_ascii_punctuation() && !matches!(c, '+' | '#'));
             window::windows(&plain, 420, gap, |piece| {
                 if !piece.is_empty() && seen.insert(piece.to_owned()) {
                     docs.push(piece.to_owned());
