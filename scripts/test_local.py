@@ -71,6 +71,10 @@ with tempfile.TemporaryDirectory() as d:
     inspect("nifti", vol[:-1], fail=True)
     vol[71] = 16
     inspect("nifti", vol, fail=True)
+    for dtype, bits, level in [(2, 8, 255), (512, 16, 60000)]:
+        struct.pack_into(">2h", vol, 70, dtype, bits)
+        vol[352:] = level.to_bytes(bits // 8, "big") * 4
+        assert inspect("nifti", vol) == dict(shape=[2, 1, 2], index=1, stored_min=level, stored_max=level, constant=True)
     inspect("dicom", b"PRIVATE", fail=True)
 
     for args in [(private,), ("inspect", "python", root/"PRIVATE"), ("book", private)]:

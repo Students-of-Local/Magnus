@@ -296,6 +296,9 @@ def dicom(data, index="1"):
                 require(len(components) >= 2 and all(re.fullmatch(b"0|[1-9][0-9]*", v) for v in components))
                 require(components[0] in {b"0", b"1", b"2"} and
                         (components[0] == b"2" or int(components[1]) <= 39))
+            if vr in (b"SH", b"AE"):
+                require(len(raw) <= 16 and raw.strip() and b"\\" not in raw
+                        and all(32 <= c <= 126 for c in raw))
             if element == 16:
                 require(raw == b"1.2.840.10008.1.2.1")
             meta_values[element] = raw
@@ -310,6 +313,9 @@ def dicom(data, index="1"):
             if tag == 0x7fe00010:
                 require(vr in (b"OW", b"OB") and pos == len(data))
                 break
+            if tag in (0x80016, 0x80018):
+                uid = meta_values[2 if tag == 0x80016 else 3]
+                require(vr == b"UI" and value == uid + b"\0" * (len(uid) % 2))
             if tag in fields:
                 require(vr == fields[tag] and (length == 2 if vr == b"US" else 0 < length <= 16))
                 if vr == b"IS":
