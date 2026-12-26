@@ -466,6 +466,8 @@ Choose two different codes from `ar bn cs da de el en es fa fi fr he hi hu id it
 
 Start with a name like `東京国立博物館` or a name and topic like `World Bank population data`. Compact search and `builtin:frontier` can use one of their six slots to ask Wikidata for a website instead of searching Hacker News. This applies to direct public searches without filters for some English and Japanese institution names and for data queries starting with an acronym. A partial name match follows the best regular result or shares its citation if the links match. Check the publisher’s site for the specific document.
 
+For a museum or gallery, try its full Spanish, French or Italian name. For example, search for `Museo Nacional del Prado`. When the article uses a shorter name, the lookup can try that title in the same request. It accepts the shorter form only if the same Wikidata item lists the full name in that language. Follow `nameRecord` (CLI `meta.name_record_url`) for the name and `record` for the website. Check the site itself before relying on either statement.
+
 If broad results miss the source, try compact search with `{"query":"東京国立博物館","siteLanguage":"ja"}`. Use one code from the list above. In the CLI or full MCP, select the source alone.
 
 ```sh

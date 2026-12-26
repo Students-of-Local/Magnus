@@ -47,6 +47,94 @@ fn titles(query: &str) -> Vec<String> {
     out
 }
 
+// "Museo" and "del" occur in both Spanish and Italian. Do not guess a
+// language from either. Require a named word beyond the institution type.
+pub(super) fn museum(words: &[&str]) -> Option<(&'static str, bool)> {
+    let [noun, second, ..] = words else {
+        return None;
+    };
+    if words.len() > 12 || !words.iter().all(|w| w.chars().all(char::is_alphabetic)) {
+        return None;
+    }
+    let (lang, national, connectors) = match *noun {
+        "Musée" => ("fr", "national", "de du des la le"),
+        "Galleria" => ("it", "nazionale", "di del della delle dei degli"),
+        "Galería" => ("es", "nacional", "de del la las los"),
+        "Museo" if second.eq_ignore_ascii_case("nacional") || *second == "de" => {
+            ("es", "nacional", "de del la las los")
+        }
+        "Museo"
+            if second.eq_ignore_ascii_case("nazionale")
+                || matches!(*second, "di" | "della" | "delle" | "dei" | "degli") =>
+        {
+            ("it", "nazionale", "di del della delle dei degli")
+        }
+        _ => return None,
+    };
+    let shorten = second.eq_ignore_ascii_case(national);
+    let rest = &words[1 + usize::from(shorten)..];
+    if !rest.last()?.starts_with(char::is_uppercase) {
+        return None;
+    }
+    for word in rest {
+        if connectors.split_ascii_whitespace().any(|c| c == *word) {
+            continue;
+        }
+        if !word.starts_with(char::is_uppercase)
+            || matches!(
+                word.to_lowercase().as_str(),
+                "or" | "and"
+                    | "not"
+                    | "nacional"
+                    | "national"
+                    | "nazionale"
+                    | "museo"
+                    | "musée"
+                    | "galería"
+                    | "galleria"
+            )
+        {
+            return None;
+        }
+    }
+    Some((lang, shorten))
+}
+
+// Reserve a place for one candidate. Its title alone is never evidence.
+fn candidates(lang: &str, query: &str) -> (Vec<String>, Option<usize>) {
+    let mut names = titles(query);
+    let mut words: Vec<_> = query.split_whitespace().collect();
+    if museum(&words) != Some((lang, true)) {
+        return (names, None);
+    }
+    words.remove(1);
+    let alt = words.join(" ");
+    names.retain(|s| s != &alt);
+    names.insert(1, alt);
+    names.truncate(6);
+    (names, Some(1))
+}
+
+fn matching_name(claims: &Value, lang: &str, query: &str) -> Option<&'static str> {
+    ["P1448", "P1705"].into_iter().find(|&property| {
+        claims[property].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                let snak = &row["mainsnak"];
+                let value = &snak["datavalue"];
+                row["type"] == "statement"
+                    && matches!(row["rank"].as_str(), Some("normal" | "preferred"))
+                    && row.get("qualifiers").is_none()
+                    && snak["property"] == property
+                    && snak["snaktype"] == "value"
+                    && snak["datatype"] == "monolingualtext"
+                    && value["type"] == "monolingualtext"
+                    && value["value"]["language"] == lang
+                    && value["value"]["text"] == query
+            })
+        })
+    })
+}
+
 pub(super) fn request(lang: &str, query: &str) -> String {
     let mut url = Url::parse("https://www.wikidata.org/w/api.php").unwrap();
     let site = format!("{lang}wiki");
@@ -54,7 +142,7 @@ pub(super) fn request(lang: &str, query: &str) -> String {
         ("action", "wbgetentities"),
         ("format", "json"),
         ("sites", &site),
-        ("titles", &titles(query).join("|")),
+        ("titles", &candidates(lang, query).0.join("|")),
         ("props", "claims|sitelinks"),
         ("sitefilter", &site),
     ]);
@@ -119,7 +207,7 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
     if data["success"] != 1 || data.get("warnings").is_some() {
         return None;
     }
-    let requested = titles(query);
+    let (requested, alt) = candidates(lang, query);
     let site = format!("{lang}wiki");
     let entities = data["entities"].as_object()?;
     if entities.is_empty() || entities.len() > requested.len() {
@@ -161,6 +249,14 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
         if !claims.is_object() && !claims.as_array().is_some_and(Vec::is_empty) {
             return None;
         }
+        let proof = if alt == Some(pos) {
+            let Some(property) = matching_name(claims, lang, query) else {
+                continue;
+            };
+            Some(property)
+        } else {
+            None
+        };
         let Some(sites) = claims.get("P856") else {
             continue;
         };
@@ -192,7 +288,9 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
             continue;
         };
         let record = format!("https://www.wikidata.org/wiki/{id}#P856");
-        let kind = if pos == 0 {
+        let kind = if proof.is_some() {
+            "Recorded name"
+        } else if pos == 0 {
             "Full title"
         } else {
             "Partial title"
@@ -207,7 +305,14 @@ pub(super) fn parse(source: &str, lang: &str, query: &str, data: &Value) -> Opti
             ),
         )?;
         row.meta.insert("record_url".into(), json!(record));
-        row.meta.insert("partial".into(), json!(pos != 0));
+        if let Some(property) = proof {
+            row.meta.insert(
+                "name_record_url".into(),
+                json!(format!("https://www.wikidata.org/wiki/{id}#{property}")),
+            );
+        }
+        row.meta
+            .insert("partial".into(), json!(pos != 0 && proof.is_none()));
         rows.push((pos, row));
     }
     rows.sort_by_key(|(pos, _)| *pos);
@@ -227,6 +332,81 @@ mod tests {
     fn fixture() -> Value {
         json!({"success":1,"entities":{"Q1":{"id":"Q1","type":"item","sitelinks":{"enwiki":{"site":"enwiki","title":"World Bank"}},
             "claims":{"P856":[claim("https://www.worldbank.org/")]}}}})
+    }
+
+    fn name(property: &str, title: &str, lang: &str) -> Value {
+        json!({"type":"statement","rank":"normal","mainsnak":{
+            "property":property,"snaktype":"value","datatype":"monolingualtext",
+            "datavalue":{"type":"monolingualtext","value":{"text":title,"language":lang}}
+        }})
+    }
+
+    #[test]
+    fn shorter_titles_need_current_same_item_evidence_in_the_right_language() {
+        for (lang, full, short) in [
+            ("es", "Museo Nacional del Puerto", "Museo del Puerto"),
+            ("fr", "Musée national du Rivage", "Musée du Rivage"),
+            (
+                "it",
+                "Galleria Nazionale degli Artisti",
+                "Galleria degli Artisti",
+            ),
+        ] {
+            let source = format!("{PREFIX}{lang}");
+            let wiki = format!("{lang}wiki");
+            let mut data = json!({"success":1,"entities":{"Q2":{
+                "id":"Q2","type":"item","sitelinks":{(wiki.clone()):{"site":wiki,"title":short}},
+                "claims":{"P856":[claim("https://museum.org/")]}
+            }}});
+            let read = |d: &Value| parse(&source, lang, full, d).unwrap();
+            assert!(read(&data).is_empty());
+            for prop in ["P1448", "P1705"] {
+                let good = name(prop, full, lang);
+                for (path, bad) in [
+                    ("/type", json!("invalid")),
+                    ("/rank", json!("deprecated")),
+                    ("/mainsnak/property", json!("P999")),
+                    ("/mainsnak/snaktype", json!("novalue")),
+                    ("/mainsnak/datatype", json!("string")),
+                    ("/mainsnak/datavalue/type", json!("string")),
+                    ("/mainsnak/datavalue/value/language", json!("en")),
+                    ("/mainsnak/datavalue/value/text", json!(short)),
+                ] {
+                    let mut altered = good.clone();
+                    *altered.pointer_mut(path).unwrap() = bad;
+                    data["entities"]["Q2"]["claims"][prop] = json!([altered]);
+                    assert!(read(&data).is_empty(), "{path}");
+                }
+                let mut past = good.clone();
+                past["qualifiers"] = json!({"P582":[]});
+                data["entities"]["Q2"]["claims"][prop] = json!([past]);
+                assert!(read(&data).is_empty());
+                data["entities"]["Q2"]["claims"][prop] = json!([good]);
+                let rows = read(&data);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].title, short);
+                assert_eq!(rows[0].meta["partial"], false);
+                assert_eq!(
+                    rows[0].meta["name_record_url"],
+                    format!("https://www.wikidata.org/wiki/Q2#{prop}")
+                );
+                assert_eq!(
+                    rows[0].meta["record_url"],
+                    "https://www.wikidata.org/wiki/Q2#P856"
+                );
+                data["entities"]["Q2"]["claims"][prop] = json!([]);
+            }
+            let claims = &mut data["entities"]["Q2"]["claims"];
+            claims["P1448"] = json!([name("P1448", full, lang)]);
+            claims["P1705"] = json!([name("P1705", full, lang)]);
+            assert_eq!(read(&data).len(), 1);
+            data["entities"]["Q2"]["claims"]["P856"] = json!([claim("https://127.0.0.1/")]);
+            assert!(read(&data).is_empty());
+        }
+        let (names, alt) = candidates("es", "Museo Nacional de Arte Moderno del Norte");
+        assert_eq!(names.len(), 6);
+        assert_eq!(names[alt.unwrap()], "Museo de Arte Moderno del Norte");
+        assert!(candidates("en", "Museo Nacional del Puerto").1.is_none());
     }
 
     #[test]

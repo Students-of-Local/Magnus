@@ -350,9 +350,15 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!price && hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
           const listedSite = siteLanguage || (selected[0] === "builtin:frontier" &&
-            h.source.split("+").some(s => s === "builtin:sites:en" || s === "builtin:sites:ja"));
+            h.source.split("+").some(s => /^builtin:sites:(en|ja|es|fr|it)$/.test(s)));
           if (listedSite && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const nameRecord = listedSite ? h.meta?.name_record_url : undefined;
+          if (nameRecord !== undefined) {
+            const item = String(h.meta?.record_url).split("#")[0];
+            if (h.meta?.partial !== false ||
+              (nameRecord !== item + "#P1448" && nameRecord !== item + "#P1705")) continue;
+          }
           const audio = kind === "radio" || kind === "music";
           if (audio) {
             if (kind === "radio") {
@@ -482,11 +488,11 @@ export function compactTools(server: McpServer, client: LssClient) {
             } else if (h.category !== "supplier_lead") continue;
             Object.assign(details, {handle});
           }
-          const lead = { title: thread || catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
+          const lead = { title: thread || catalog || nist || editions || listedSite || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
-            ...(listedSite ? { record: h.meta?.record_url, partial: h.meta?.partial,
+            ...(listedSite ? { record: h.meta?.record_url, partial: h.meta?.partial, nameRecord,
               listedUrl: readUrl.safeParse(h.meta?.listed_url).data } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
