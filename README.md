@@ -464,6 +464,8 @@ Choose two different codes from `ar bn cs da de el en es fa fi fr he hi hu id it
 
 ## Find a publisher or institution
 
+Start with a name like `東京国立博物館` or a name and topic like `World Bank population data`. Compact search and `builtin:frontier` can use one of their six slots to ask Wikidata for a website instead of searching Hacker News. This applies to direct public searches without filters for some English and Japanese institution names and for data queries starting with an acronym. A partial name match follows the best regular result or shares its citation if the links match. Check the publisher’s site for the specific document.
+
 If broad results miss the source, try compact search with `{"query":"東京国立博物館","siteLanguage":"ja"}`. Use one code from the list above. In the CLI or full MCP, select the source alone.
 
 ```sh
