@@ -116,6 +116,19 @@ fn repository_request(words: &[&str]) -> Option<String> {
 }
 
 fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
+    if let Some((lang, _)) = super::sites::museum(words) {
+        let source = match lang {
+            "es" => "builtin:sites:es",
+            "fr" => "builtin:sites:fr",
+            "it" => "builtin:sites:it",
+            _ => return None,
+        };
+        return Some(Lookup {
+            source,
+            query: q.into(),
+            min_prefix: None,
+        });
+    }
     if let [name] = words
         && ["博物館", "美術館", "図書館", "大学", "研究所"]
             .iter()
@@ -140,12 +153,11 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
         return None;
     }
     let named = |s: &&str| s.starts_with(char::is_uppercase);
-    const NOUNS: &str =
-        "Museum Gallery University Bank Library Institute Archives Agency Ministry Observatory";
-    let mut nouns = words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| NOUNS.split_ascii_whitespace().any(|n| n == **w));
+    let mut nouns = words.iter().enumerate().filter(|(_, w)| {
+        super::sites::ENGLISH_NOUNS
+            .split_ascii_whitespace()
+            .any(|n| n == **w)
+    });
     let end = if let Some((i, _)) = nouns.next() {
         if nouns.next().is_some() || !words[..i].iter().all(named) {
             return None;
@@ -386,7 +398,7 @@ impl Lookup {
             .filter(|_| !rows.iter().any(|h| h.meta["partial"] == false));
         rows.retain(|h| match self.source {
             symbols::SOURCE => true,
-            "builtin:sites:ja" | "builtin:sites:en" => {
+            s if s.starts_with(super::sites::PREFIX) => {
                 let n = h.title.len();
                 h.meta["partial"] == false
                     || prefix.is_some_and(|min| {
@@ -412,9 +424,7 @@ pub(in crate::search) fn is_lookup(source: &str) -> bool {
             | "builtin:hf:models"
             | "builtin:hf:datasets"
             | "builtin:hf:spaces"
-            | "builtin:sites:en"
-            | "builtin:sites:ja"
-    )
+    ) || source.starts_with(super::sites::PREFIX)
 }
 
 #[cfg(test)]
@@ -627,10 +637,112 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn one_museum_request_rejects_competing_matches_and_preserves_failure() {
+        let full = "Museo Nacional del Puerto";
+        let short = "Museo del Puerto";
+        let lookup = plan(full).unwrap();
+        let item = |id: &str, title: &str| {
+            serde_json::json!({"id":id,"type":"item",
+            "sitelinks":{"eswiki":{"site":"eswiki","title":title}},
+            "claims":{
+                "P1448":[{"type":"statement","rank":"preferred","mainsnak":{"property":"P1448",
+                    "snaktype":"value","datatype":"monolingualtext","datavalue":{"type":"monolingualtext",
+                    "value":{"text":full,"language":"es"}}}}],
+                "P856":[{"rank":"normal","mainsnak":{"property":"P856","snaktype":"value",
+                    "datatype":"url","datavalue":{"type":"string","value":"https://example.org/"}}}]
+            }})
+        };
+        let mut data = serde_json::json!({"success":1,"entities":{"Q1":item("Q1",short)}});
+        let mut calls = 0;
+        let hits = lookup
+            .search(async |url| {
+                calls += 1;
+                let request = url::Url::parse(&url).unwrap();
+                let params: std::collections::HashMap<_, _> = request.query_pairs().collect();
+                assert_eq!(request.host_str(), Some("www.wikidata.org"));
+                assert_eq!(params["sites"], "eswiki");
+                assert_eq!(
+                    params["titles"],
+                    "Museo Nacional del Puerto|Museo del Puerto|Nacional del Puerto|Museo Nacional"
+                );
+                Ok(body(url, data.clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(hits.len(), 1);
+        data["entities"]["Q2"] = item("Q2", full);
+        assert!(
+            lookup
+                .search(async |url| Ok(body(url, data.clone())))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        data["entities"]["Q1"]["claims"]["P1448"] = serde_json::json!([]);
+        let hits = lookup
+            .search(async |url| Ok(body(url, data)))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, full);
+        assert!(!hits[0].meta.contains_key("name_record_url"));
+        assert!(
+            lookup
+                .search(async |url| Ok(body(url, serde_json::json!({"error":{}}))))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn local_museum_names_require_a_distinct_language() {
+        for (name, source) in [
+            ("Museo Nacional del Puerto", "builtin:sites:es"),
+            ("Museo de Bellas Artes", "builtin:sites:es"),
+            ("Musée du Fleuve", "builtin:sites:fr"),
+            ("Galleria degli Artisti", "builtin:sites:it"),
+            ("Museo Nazionale di Roma", "builtin:sites:it"),
+        ] {
+            assert_eq!(plan(name).map(|p| p.source), Some(source), "{name}");
+            assert!(plan_for(name, false).is_none());
+            assert!(is_lookup(source));
+        }
+        for name in [
+            "Museo Aurora",
+            "Museo del Río",
+            "Museo Nacional",
+            "Museo Nacional di Roma",
+            "Museo Nacional Di Roma",
+            "Museo Nacional DEGLI Artisti",
+            "Musée Du",
+            "Musée du Порт",
+            "Musée du Pоrt",
+            "Musée Du Port Museum",
+            "Galleria Della",
+            "Musée Nacional del Puerto",
+            "Musée du Port OR Musée du Quai",
+            "Musée en ligne",
+            "Musée En Ligne",
+            "Musée National En Ligne",
+            "Musée National EN LIGNE",
+            "Museo Nacional En Línea",
+            "Galleria Nazionale Online",
+            "Musée Ouvert Maintenant",
+            "Musée du Port site:example.org",
+            "Galleria di Python",
+            "Museo de ab/cd",
+        ] {
+            assert!(plan(name).is_none(), "{name}");
+        }
+    }
+
     #[test]
     fn institution_names_route_without_a_site_operator() {
         for (q, source) in [
             ("National Gallery of Art", "builtin:sites:en"),
+            ("Galleria Borghese Museum", "builtin:sites:en"),
             ("Library of Congress American Memory", "builtin:sites:en"),
             ("Pacific Bank annual report", "builtin:sites:en"),
             ("XYZ rainfall data", "builtin:sites:en"),
