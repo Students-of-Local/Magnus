@@ -244,7 +244,7 @@ def plane(data, shape, bits, signed, little, index):
 
 
 def nifti(data, index="1"):
-    require(len(data) >= 352 and data[344:348] == b"n+1\0")
+    require(len(data) >= 352 and data[344:352] == b"n+1\0" + bytes(4))
     endian = "<" if data[:4] == struct.pack("<i", 348) else ">"
     require(struct.unpack_from(endian + "i", data)[0] == 348)
     dims, x, y, z = struct.unpack_from(endian + "4h", data, 40)
@@ -265,7 +265,9 @@ def dicom(data, index="1"):
               0x280010: b"US", 0x280011: b"US", 0x280100: b"US", 0x280101: b"US",
               0x280102: b"US", 0x280103: b"US"}
     selected = bytearray()
-    end = syntax = None
+    end = None
+    meta_values = {}
+    modalities = {b"1": "CR", b"1.1": "DX", b"1.1.1": "DX", b"4": "MR", b"4.1": "MR", b"4.4": "MR"}
     for _ in range(10000):
         start = pos
         group, element, vr, length = struct.unpack_from("<HH2sH", data, pos)
@@ -285,12 +287,26 @@ def dicom(data, index="1"):
             if element == 0:
                 require(start == 132 and length == 4)
                 end = pos + int.from_bytes(value, "little")
+            raw = bytes(value)
+            if element == 1:
+                require(raw == b"\0\1")
+            if vr == b"UI":
+                raw = raw.removesuffix(b"\0")
+                components = raw.split(b".")
+                require(len(components) >= 2 and all(re.fullmatch(b"0|[1-9][0-9]*", v) for v in components))
+                require(components[0] in {b"0", b"1", b"2"} and
+                        (components[0] == b"2" or int(components[1]) <= 39))
             if element == 16:
-                syntax = bytes(value)
-                require(syntax == b"1.2.840.10008.1.2.1\0")
+                require(raw == b"1.2.840.10008.1.2.1")
+            meta_values[element] = raw
             require(pos <= end)
         else:
-            require(syntax and start >= end)
+            require(start >= end)
+            if start == end:
+                require({0, 1, 2, 3, 16, 18} <= meta_values.keys())
+                prefix = b"1.2.840.10008.5.1.4.1.1."
+                require(meta_values[2].startswith(prefix))
+                modality = modalities[meta_values[2][len(prefix):]]
             if tag == 0x7fe00010:
                 require(vr in (b"OW", b"OB") and pos == len(data))
                 break
@@ -304,7 +320,7 @@ def dicom(data, index="1"):
 
     from pydicom.filereader import read_dataset
     ds = read_dataset(io.BytesIO(selected), is_implicit_VR=False, is_little_endian=True)
-    require(ds.Modality in {"MR", "DX", "CR"} and ds.SamplesPerPixel == 1 and
+    require(ds.Modality == modality and ds.SamplesPerPixel == 1 and
             ds.PhotometricInterpretation in {"MONOCHROME1", "MONOCHROME2"})
     bits, frames = ds.BitsAllocated, int(ds.get("NumberOfFrames", 1))
     require(bits in {8, 16} and ds.BitsStored == bits == ds.HighBit + 1 and

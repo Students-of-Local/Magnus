@@ -20,14 +20,6 @@ with tempfile.TemporaryDirectory() as d:
                                     LSS_MEDIA_PYTHON=str(runtime)), cwd=root, capture_output=True, timeout=10)
         assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
         return json.loads(p.stdout)
-    for args in [(private,), ("inspect", "python", root/"PRIVATE"), ("book", private)]:
-        call(*args, fail=True)
-    call("events", "models", runtime=root/"PRIVATE", fail=True)
-    assert "yamnet.onnx" in call("events", "models")
-    trailing = subprocess.check_output([binary, "local", "events", "models", "--json"], cwd=root,
-                                       env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
-    assert "yamnet.onnx" in json.loads(trailing)
-    assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
     import struct
     def inspect(mode, data, *args, fail=False):
         sample = root / "PRIVATE.data"
@@ -41,6 +33,9 @@ with tempfile.TemporaryDirectory() as d:
 
     for codec, term in (("utf8", "AA"), ("hex", "4141"), ("base64", "QUE=")):
         assert inspect("bytes", b"AAA", codec, term)["locations"] == [0, 1]
+    assert not inspect("bytes", b"A"*64, "utf8", "A")["more"]
+    assert inspect("bytes", b"A"*1024, "utf8", "A"*1024)["locations"] == [0]
+    inspect("bytes", b"AA", "utf8", "A"*1025, fail=True)
     filled = inspect("bytes", b"\0" * 65, "hex", "00")
     assert filled["locations"] == list(range(64)) and filled["more"]
     for codec, term in (("hex", "41 41"), ("hex", "f"), ("base64", "QUF="), ("utf8", "")):
@@ -48,6 +43,9 @@ with tempfile.TemporaryDirectory() as d:
     asm = b"; call\n # call\nentry: CALL target\ncallx\n  MOV call\ncall # comment"
     assert inspect("asm", asm, "call")["locations"] == [3, 6]
     inspect("asm", b"call x\0", "call", fail=True)
+    inspect("asm", b"A" * (1 << 20) + b"A", "mov", fail=True)
+    inspect("asm", b"\n" * 2_000_001, "mov", fail=True)
+    inspect("fasta", b">a\nN\n" * 65 + b">empty", fail=True)
     seq = b">PRIVATE description\nN\nNN\n>next\nNN\n"
     assert inspect("fasta", seq, "PRIVATE") == dict(
         records=2, total_length=5, locations=[dict(record=1, line=1, end_line=3, length=3)], more=False)
@@ -63,6 +61,9 @@ with tempfile.TemporaryDirectory() as d:
         struct.pack_into(endian+"f", vol, 108, 352)
         vol[344:348] = b"n+1\0"
         struct.pack_into(endian+"4h", vol, 352, 7, 7, -6, 19)
+        vol[348] = 1
+        inspect("nifti", vol, fail=True)
+        vol[348] = 0
         assert inspect("nifti", vol)["constant"]
         assert inspect("nifti", vol, "2") == dict(shape=[2, 1, 2], index=2, stored_min=-6, stored_max=19, constant=False)
     for index in ("0", "3"):
@@ -72,6 +73,14 @@ with tempfile.TemporaryDirectory() as d:
     inspect("nifti", vol, fail=True)
     inspect("dicom", b"PRIVATE", fail=True)
 
+    for args in [(private,), ("inspect", "python", root/"PRIVATE"), ("book", private)]:
+        call(*args, fail=True)
+    call("events", "models", runtime=root/"PRIVATE", fail=True)
+    assert "yamnet.onnx" in call("events", "models")
+    trailing = subprocess.check_output([binary, "local", "events", "models", "--json"], cwd=root,
+                                       env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
+    assert "yamnet.onnx" in json.loads(trailing)
+    assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
     def collect(name, raw, *args, fail=False, local=False, stdin=None):
         cmd = ["local", "dataset"] if local else ["collect"]
         run = subprocess.run([binary, "--config", private, *cmd, name, "--source", "study", *args],

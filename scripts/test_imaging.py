@@ -48,6 +48,27 @@ with tempfile.TemporaryDirectory() as d:
             return out["result"]
 
     assert check(data)["constant"]
+    for kind, uid in [("DX", "1.2.840.10008.5.1.4.1.1.1.1"), ("CR", "1.2.840.10008.5.1.4.1.1.1")]:
+        ds.Modality = kind
+        ds.file_meta.MediaStorageSOPClassUID = uid
+        sample = io.BytesIO()
+        ds.save_as(sample, enforce_file_format=True)
+        assert check(sample.getvalue(), "2")["stored_min"] == -9
+    check(data.replace(b"1.2.3.4", b"1.02.34"), fail=True)
+    check(data.replace(b"1.2.3.4", b"INVALID"), fail=True)
+    check(data.replace(b"CS\x02\x00MR", b"CS\x02\x00DX"), fail=True)
+    check(data[:156] + b"\0\0" + data[158:], fail=True)
+    # Retain a valid group length while omitting each mandatory field.
+    pos = 144
+    for element in (1, 2, 3, 16, 18):
+        assert data[pos:pos+4] == struct.pack("<HH", 2, element)
+        header = 12 if element == 1 else 8
+        length = int.from_bytes(data[pos+6:pos+8], "little") if element != 1 else 2
+        removed = header + length
+        changed = bytearray(data[:pos] + data[pos+removed:])
+        changed[140:144] = (int.from_bytes(data[140:144], "little") - removed).to_bytes(4, "little")
+        check(changed, fail=True)
+        pos += removed
     assert check(data, "2") == dict(shape=[1, 2, 2], index=2, stored_min=-9, stored_max=12, constant=False)
     for i in ("0", "3"):
         check(data, i, fail=True)
@@ -59,6 +80,7 @@ with tempfile.TemporaryDirectory() as d:
     end = 144 + int.from_bytes(data[140:144], "little")
     deflated = bytearray(data[:end].replace(b"UI\x14\0" + uid + b"\0", b"UI\x16\0" + uid + b".99\0"))
     deflated[140:144] = (len(deflated)-144).to_bytes(4, "little")
+    check(deflated + data[end:], fail=True)
     deflated.extend(zlib.compress(data[end:], wbits=-15))
     check(deflated, fail=True)
     inspect = runpy.run_path(str(Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/inspect_data.py"))
