@@ -20,6 +20,63 @@ with tempfile.TemporaryDirectory() as d:
                                     LSS_MEDIA_PYTHON=str(runtime)), cwd=root, capture_output=True, timeout=10)
         assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
         return json.loads(p.stdout)
+    import struct
+    def inspect(mode, data, *args, fail=False):
+        sample = root / "PRIVATE.data"
+        sample.write_bytes(data)
+        out = call("inspect", mode, sample, *args, fail=fail)
+        if fail:
+            assert set(out) == {"error"}
+        else:
+            assert out["sha256"] == hashlib.sha256(data).hexdigest()
+            return out["result"]
+
+    for codec, term in (("utf8", "AA"), ("hex", "4141"), ("base64", "QUE=")):
+        assert inspect("bytes", b"AAA", codec, term)["locations"] == [0, 1]
+    assert not inspect("bytes", b"A"*64, "utf8", "A")["more"]
+    assert inspect("bytes", b"A"*1024, "utf8", "A"*1024)["locations"] == [0]
+    inspect("bytes", b"AA", "utf8", "A"*1025, fail=True)
+    filled = inspect("bytes", b"\0" * 65, "hex", "00")
+    assert filled["locations"] == list(range(64)) and filled["more"]
+    for codec, term in (("hex", "41 41"), ("hex", "f"), ("base64", "QUF="), ("utf8", "")):
+        inspect("bytes", b"PRIVATE", codec, term, fail=True)
+    asm = b"; call\n # call\nentry: CALL target\ncallx\n  MOV call\ncall # comment"
+    assert inspect("asm", asm, "call")["locations"] == [3, 6]
+    inspect("asm", b"call x\0", "call", fail=True)
+    inspect("asm", b"A" * (1 << 20) + b"A", "mov", fail=True)
+    inspect("asm", b"\n" * 2_000_001, "mov", fail=True)
+    inspect("fasta", b">a\nN\n" * 65 + b">empty", fail=True)
+    seq = b">PRIVATE description\nN\nNN\n>next\nNN\n"
+    assert inspect("fasta", seq, "PRIVATE") == dict(
+        records=2, total_length=5, locations=[dict(record=1, line=1, end_line=3, length=3)], more=False)
+    assert not inspect("fasta", seq, "private")["locations"]
+    assert len(inspect("fasta", seq)["locations"]) == 2
+    for bad in (b"NNN", b">a\n>b\nN", b">a\nN2", b">a"):
+        inspect("fasta", bad, fail=True)
+    for endian in "<>":
+        vol = bytearray(360)
+        struct.pack_into(endian+"i", vol, 0, 348)
+        struct.pack_into(endian+"4h", vol, 40, 3, 1, 2, 2)
+        struct.pack_into(endian+"2h", vol, 70, 4, 16)
+        struct.pack_into(endian+"f", vol, 108, 352)
+        vol[344:348] = b"n+1\0"
+        struct.pack_into(endian+"4h", vol, 352, 7, 7, -6, 19)
+        vol[348] = 1
+        inspect("nifti", vol, fail=True)
+        vol[348] = 0
+        assert inspect("nifti", vol)["constant"]
+        assert inspect("nifti", vol, "2") == dict(shape=[2, 1, 2], index=2, stored_min=-6, stored_max=19, constant=False)
+    for index in ("0", "3"):
+        inspect("nifti", vol, index, fail=True)
+    inspect("nifti", vol[:-1], fail=True)
+    vol[71] = 16
+    inspect("nifti", vol, fail=True)
+    for dtype, bits, level in [(2, 8, 255), (512, 16, 60000)]:
+        struct.pack_into(">2h", vol, 70, dtype, bits)
+        vol[352:] = level.to_bytes(bits // 8, "big") * 4
+        assert inspect("nifti", vol) == dict(shape=[2, 1, 2], index=1, stored_min=level, stored_max=level, constant=True)
+    inspect("dicom", b"PRIVATE", fail=True)
+
     for args in [(private,), ("inspect", "python", root/"PRIVATE"), ("book", private)]:
         call(*args, fail=True)
     call("events", "models", runtime=root/"PRIVATE", fail=True)
