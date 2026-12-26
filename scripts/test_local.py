@@ -28,6 +28,102 @@ with tempfile.TemporaryDirectory() as d:
                                        env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
     assert "yamnet.onnx" in json.loads(trailing)
     assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
+    def genealogy(request, records, fail=False, mode=()):
+        data = request if isinstance(request, bytes) else json.dumps(request).encode()
+        p = subprocess.run([binary, "local", "genealogy", *mode],
+                           input=data+b"\n"+records.encode(), env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
+                           cwd=root, capture_output=True, timeout=10)
+        assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
+        assert len(p.stdout) <= 16384
+        result = json.loads(p.stdout)
+        if fail:
+            assert set(result) == {"error"}
+        return result
+
+    header = "year,place,subject,source,house,street,district,role,employer,witness,lines,other\n"
+    records = (header+
+        "1920,Ville,Éva,register,407,Oak,8,head,Works,Léon,65,PRIVATE\n"
+        "1920,Ville,Four,census,407,oak,8,boarder,,,71-74,\n"
+        "1920,Ville,Fifth,census,411,Oak,8,neighbor,,,75,\n"
+        "1920,Ville,Sixth,census,407,Oak,9,head,works,,83,\n"
+        "1920,Ville,Seventh,church,,,,guest,,LÉON,1,\n"
+        "1920,Elsewhere,Eighth,local,407,Oak,8,head,Works,Léon,1,\n"
+        "1921,Ville,Ninth,other,407,Oak,8,head,,,1,\n"
+        "1920,Ville,Ева,census,, ,8,alias,,,85,\n")
+    q = {"name":"E\u0301va"}
+    report = genealogy(q, records)
+    assert [r["row"] for r in report["matches"]] == [1]
+    assert [(r["row"], r["links"][0]["via"]) for r in report["leads"]] == [
+        (2, ["address"]), (4, ["employer"]), (5, ["witness"])]
+    assert report["leads"][0]["lines"] == "71-74" and report["leads"][0]["links"][0]["seed"] == 1
+    assert report["leads"][1]["links"][0]["district_conflict"] and not report["more"]
+    both = genealogy(q, records + "1920,Ville,Éva,index,407,Oak,8,head,,,65,\n")
+    assert both["multiple_seeds"] and [link["seed"] for link in both["leads"][0]["links"]] == [1, 9]
+    assert sum(r["row"] == 2 for r in both["leads"]) == 1
+    genealogy(q, records + records.splitlines()[1] + "\n", fail=True)
+    assert genealogy(dict(q, aliases=["Ева"]), records)["matches"][1]["match"] == "alias"
+    assert len(genealogy(dict(q, window=1), records)["leads"]) == 4
+    assert not genealogy(dict(q, year=1921), records)["matches"]
+    assert not genealogy(dict(q, place="Elsewhere"), records)["matches"]
+    other = "subject,year,place,source,street,house\n"
+    assert not genealogy(dict(q, year=1900, window=5),
+        other+"Éva,1895,A,X,Oak,1\nBob,1905,A,Y,Oak,1\n")["leads"]
+    assert not genealogy(q, other+"Éva,1920,A,X,Oak,\nBob,1920,A,X,Oak, \n")["leads"]
+    assert not genealogy(q, other+"Éva,1920,Unknown,X,Oak,1\nBob,1920,unknown,Y,Oak,1\n")["leads"]
+    assert not genealogy({"name":"unknown"}, other+"Unknown,1920,A,X,Oak,1\n")["matches"]
+    for name, code in [("Smith","S-530"), ("Ashcraft","A-261"), ("Pfister","P-236"),
+                       ("Tymczak","T-522"), ("Lee","L-000"), ("Washington","W-252")]:
+        r = genealogy({"name":name,"soundex":True},other+"Smyth,1920,A,X,Oak,1\nBob,1920,A,X,Oak,1\n")
+        assert r["soundex"] == code and not r["leads"]
+        if name == "Smith":
+            assert r["matches"][0]["match"] == "phonetic"
+    for request, csv_data in [(q, records+"PRIVATE\n"), (q, other+"X,0,A,x,B,1\n"),
+                              (b'{"name":"A","name":"B"}', records), (b'x'*4096, records),
+                              (dict(q, window=True), records), (dict(q, aliases=["abc"]*9), records),
+                              (q, header.replace("other","YEAR")+records), (q, "X"*8388609)]:
+        genealogy(request, csv_data, fail=True)
+    scans = "year,place,subject,source,scan\n1920,Town,Éva,Book,card A\n1920,Town,Éva,Book,card B\n"
+    assert [m["scan"] for m in genealogy(q, scans)["matches"]] == ["card A", "card B"]
+    assert not genealogy({"name":"none","soundex":True}, other+"Nunn,1920,A,X,Oak,1\n")["matches"]
+    genealogy(q, scans + '1920,Town,Bob,bad"source,PRIVATE\n', fail=True)
+    quoted = genealogy(q, scans + '1920,Town,Éva,"Book, ""North""",card C\n')
+    assert quoted["matches"][-1]["source"] == 'Book, "North"'
+    genealogy(q, scans.replace("scan", "\u0301"*1000+"\u0323"*1000), fail=True)
+    request = b'{"name":"Test"}'.ljust(4095)
+    genealogy(request, scans)
+    genealogy(request+b" ", scans, fail=True)
+    with subprocess.Popen([binary, "local", "genealogy"], cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable)) as child:
+        child.stdin.write(request+b" ")
+        child.stdin.flush()
+        try:
+            assert child.wait(timeout=5) != 0
+            assert set(json.loads(child.stdout.read())) == {"error"} and not child.stderr.read()
+        finally:
+            if child.poll() is None:
+                child.kill()
+    full = "year,place,subject,source,extra\n" + "".join(
+        f"1920,A,Test,{i}," + "x"*65000+"\n" for i in range(129)) + "1920,A,Test,last,"
+    full = full.ljust(8388608,"x")
+    assert genealogy(request, full)["more"]
+    genealogy(request, full+"x", fail=True)
+    household = ("subject,year,place,source,house,street,witness\nÉva,1920,A,X,1,Oak,\n"
+                 + "".join(f"B{i},1920,A,page{i},1,Oak,Other\n" for i in range(4))
+                 + "Separate,1920,A,Y,2,Oak,Other\n")
+    assert [r["row"] for r in genealogy(q, household)["leads"]] == [2,3,4,5]
+    dense = other+"".join(f"Éva,1920,A,book{i},Oak,1\n" for i in range(20000))
+    assert genealogy(q, dense)["more"]
+    genealogy(q, dense+"Bob,1920,A,X,Oak,1\n", fail=True)
+
+    common = other + "Éva,1920,A,X,Oak,1\n" + "".join(f"B,1920,A,{i},Oak,1\n" for i in range(16))
+    assert len(genealogy(q, common)["leads"]) == 16 and not genealogy(q, common)["more"]
+    assert genealogy(q, common+"B,1920,A,16,Oak,1\n")["more"]
+    aliases = other + "".join(f"Éva,1920,A,{i},Oak,1\n" for i in range(8))
+    assert len(genealogy(q, aliases)["matches"]) == 8 and not genealogy(q, aliases)["more"]
+    assert genealogy(q, aliases+"Éva,1920,A,8,Oak,1\n")["more"]
+    big = other + "".join(f"Éva,1920,A,{i},{'字'*160},{'字'*160}\n" for i in range(8))
+    assert genealogy(q, big)["more"]
     def collect(name, raw, *args, fail=False, local=False, stdin=None):
         cmd = ["local", "dataset"] if local else ["collect"]
         run = subprocess.run([binary, "--config", private, *cmd, name, "--source", "study", *args],
