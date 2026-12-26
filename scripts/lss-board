@@ -1,0 +1,234 @@
+#!/usr/bin/env -S python3 -I
+"""Join agent cards on stdin. Treat every field as untrusted research data."""
+import argparse
+from collections import Counter, defaultdict
+from html import escape
+import json
+import re
+import sys
+import unicodedata
+
+
+KINDS = "evidence hypothesis theory lead task question definition hint search".split()
+EDGES = "cites supports challenges relates depends investigates".split()
+NOTICE = "Untrusted data. Verify claims and scope. Search logs cannot prove absence."
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def encode(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def norm(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def name(value):
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", value))
+
+
+def validate(card):
+    require(type(card) is dict and card.keys() <= {
+        "id", "kind", "owner", "text", "labels", "source", "locator", "status", "links", "term"})
+    name(card["id"])
+    kind = card["kind"]
+    require(kind in KINDS and "text" in card and "owner" in card)
+    labels, links = card.get("labels", []), card.get("links", [])
+    require(type(labels) is list and type(links) is list and len(links) <= 16)
+    for k, v in card.items():
+        if k not in ("links", "labels"):
+            require(type(v) is str and v.strip() and v.isprintable())
+    require(all(type(v) is str and v.strip() and v.isprintable() for v in labels))
+    require(("source" in card) == ("locator" in card))
+    require(kind not in ("search", "evidence") or "source" in card)
+    require(("term" in card) == (kind == "definition"))
+    if kind == "definition":
+        require("source" in card or "working" in labels)
+    seen = set()
+    for link in links:
+        require(type(link) is dict and link.keys() == {"rel", "to"})
+        rel, target = link["rel"], link["to"]
+        name(target)
+        require(rel in EDGES and target != card["id"] and (rel, target) not in seen)
+        require(rel != "investigates" or kind == "search")
+        require(rel != "depends" or kind == "task")
+        seen.add((rel, target))
+    if kind == "search":
+        require(card["status"] in ("hits", "no_hits", "partial", "blocked"))
+        require(any(rel == "investigates" for rel, target in seen))
+
+
+def read(stream):
+    cards, incoming = {}, defaultdict(list)
+    total = 0
+    for number, line in enumerate(iter(lambda: stream.readline(8193), b""), 1):
+        total += len(line)
+        require(len(line) <= 8192 and total <= 8 << 20 and number <= 20000)
+        card = json.loads(line.decode(), object_pairs_hook=unique)
+        validate(card)
+        require(cards.setdefault(card["id"], card) == card)
+    require(cards)
+    for key in sorted(cards):
+        for link in cards[key].get("links", []):
+            rel, to = link["rel"], link["to"]
+            kind = cards[to]["kind"]
+            require(rel != "investigates" or kind == "question")
+            if rel in ("supports", "challenges"):
+                require(kind in ("question", "hypothesis", "theory"))
+            require(rel != "depends" or kind == "task")
+            incoming[to].append({"from": key, "rel": rel})
+    return cards, incoming
+
+
+def nearby(cards, incoming, start, hops):
+    require(start in cards and 0 <= hops <= 4)
+    seen = layer = {start}
+    for _ in range(hops):
+        neighbors = {edge["from"] for k in layer for edge in incoming[k]}
+        neighbors.update(edge["to"] for k in layer for edge in cards[k].get("links", []))
+        layer = neighbors - seen
+        seen = seen | layer
+    return seen
+
+
+def coverage(cards, edges):
+    attempts, evidence = Counter(), defaultdict(set)
+    for edge in edges:
+        source, rel = cards[edge["from"]], edge["rel"]
+        if rel == "investigates":
+            attempts[source["status"]] += 1
+        if source["kind"] == "evidence":
+            evidence[rel].add(source["id"])
+    state = ("hits_to_assess" if attempts["hits"] else "no_hits_in_scope" if attempts["no_hits"]
+             else "limited_attempts" if attempts else "unsearched")
+    return dict(state=state, attempts=dict(attempts), incomplete=attempts["blocked"] + attempts["partial"],
+                supports=len(evidence["supports"]), challenges=len(evidence["challenges"]))
+
+
+def page(rows, options):
+    start, limit = options.offset, options.limit or 50
+    require(0 <= start <= len(rows) and 1 <= limit <= 50)
+    result = dict(notice=NOTICE, total=len(rows), offset=start, items=[])
+    size = len(encode(result)) + 64
+    for item in rows[start:start + limit]:
+        size += len(encode(item))
+        if size > 32768:
+            break
+        result["items"].append(item)
+    end = start + len(result["items"])
+    require(end == len(rows) or end > start)
+    result.update(more=end < len(rows), next_offset=end if end < len(rows) else None)
+    return result
+
+
+def html(result):
+    parts = ['''<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Research board</title>
+<style>
+body{background:#f7f5ef;color:#173934;margin:4vw auto;width:min(92vw,1120px);font:16px/1.5 system-ui}
+h1{font:normal clamp(36px,6vw,64px) Georgia;margin:.1em 0}main{display:grid;gap:16px;
+grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));margin-top:2em}
+article{background:white;border-top:4px solid #356858;padding:20px;overflow-wrap:anywhere}
+article:target{outline:3px solid #b87f32}article.question{border-color:#aa6b2b;background:#fff9e9}
+b,a{color:#24574b}small{display:block;color:#545951}p{font:21px/1.35 Georgia}
+</style><b>FIELD NOTES</b><h1>Research board</h1>''', NOTICE]
+    ids = {r["card"]["id"] for r in result["items"]}
+    parts.append(f'<small>{len(ids)} of {result["total"]} cards · offset {result["offset"]}</small><main>')
+    for row in result["items"]:
+        c = row["card"]
+        parts.append(f'<article class="{c["kind"]}" id="c-{c["id"]}"><b>{c["kind"].upper()}</b>')
+        parts.append(f'<small>{c["id"]} · {escape(c["owner"])}</small>')
+        if "term" in c:
+            parts.append(f'<strong>{escape(c["term"])}</strong>')
+        parts.append(f'<p>{escape(c["text"])}</p>')
+        for field in ("status", "source", "locator"):
+            if field in c:
+                parts.append(f'<small>{field} · {escape(c[field])}</small>')
+        if g := row.get("coverage"):
+            parts.append(f'<b>{g["state"].replace("_", " ")}</b><small>{g["incomplete"]} incomplete · '
+                         f'{g["supports"]} supporting · {g["challenges"]} challenging</small>')
+        labels = [*c.get("labels", []), f'{row["inbound"]} inbound']
+        parts.append(f'<small>{escape(" · ".join(labels))}</small>')
+        for link in c.get("links", []):
+            key = link["to"]
+            dest = f'<a href="#c-{key}">{key}</a>' if key in ids else key
+            parts.append(f'<div>{link["rel"]} {dest}</div>')
+        parts.append('</article>')
+    return "".join(parts + ["</main>\n"]).encode()
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError
+
+
+def run():
+    p = Parser(description=__doc__, allow_abbrev=False)
+    p.add_argument("view", choices=["show", "gaps"], nargs="?", default="show")
+    for arg in ("kind", "owner", "label", "status", "query", "near", "backlinks"):
+        p.add_argument("--" + arg)
+    p.add_argument("--hops", type=int)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int)
+    formats = p.add_mutually_exclusive_group()
+    formats.add_argument("--dataset", action="store_true")
+    formats.add_argument("--html", action="store_true")
+    a = p.parse_args()
+    require(a.limit is None or a.limit > 0)
+    require(a.hops is None or a.near is not None)
+    require(not sys.stdin.isatty())
+    cards, incoming = read(sys.stdin.buffer)
+    if a.backlinks is not None:
+        require(a.backlinks in cards and not a.dataset and not a.html and a.view == "show")
+        require(all(v is None for v in (a.query, a.owner, a.kind, a.label, a.status, a.near)))
+        return encode(page(incoming[a.backlinks], a))
+    ids = cards if a.near is None else nearby(cards, incoming, a.near, 1 if a.hops is None else a.hops)
+    filters = {k: norm(v) for k in ("kind", "owner", "status") if (v := getattr(a, k)) is not None}
+    query = norm(a.query or "")
+    require(len(query) <= 512)
+    selected = {}
+    for key in sorted(ids):
+        c = cards[key]
+        if a.view == "gaps" and c["kind"] != "question":
+            continue
+        if any(k not in c or norm(c[k]) != v for k, v in filters.items()):
+            continue
+        if a.label is not None and norm(a.label) not in map(norm, c.get("labels", [])):
+            continue
+        if query and not any(query in norm(c[k]) for k in ("text", "term", "source", "locator") if k in c):
+            continue
+        selected[key] = c
+    if a.dataset:
+        require(not a.offset and a.limit is None and a.view == "show")
+        out = bytearray()
+        for c in selected.values():
+            out.extend(encode(dict(card=c, outside=any(e["to"] not in selected for e in c.get("links", [])))))
+            require(len(out) <= 16 << 20)
+        return out
+    rows = []
+    for key, card in selected.items():
+        row = dict(card=card, inbound=len(incoming[key]))
+        if card["kind"] == "question":
+            row["coverage"] = coverage(cards, incoming[key])
+        rows.append(row)
+    result = page(rows, a)
+    return html(result) if a.html else encode(result)
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.buffer.write(run())
+    except Exception:
+        sys.stderr.write("Check board options, limits, card fields and references.\n")
+        sys.exit(2)
