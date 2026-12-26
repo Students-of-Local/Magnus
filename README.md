@@ -40,7 +40,7 @@ Use `ms.exe` on Windows. If another program uses `ms`, keep using the explicit p
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
 | Search your own material | [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
-| Reuse a result | [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
+| Reuse a result | [Build a dataset](docs/datasets.md) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
 ## Choose a starting point

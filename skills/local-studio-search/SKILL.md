@@ -21,6 +21,8 @@ No MCP connection? Use the trusted CLI supplied by the host. In a Linux release 
 
 If the host supplies `ms` from this project, it accepts the same arguments as `lss`. Use the trusted executable path. Other programs can have the same short name.
 
+For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
+
 ## Search, narrow, verify
 
 For public terms, start with a short compact `search` request. Choose the smallest relevant source.
