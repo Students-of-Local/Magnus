@@ -454,6 +454,23 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         res.end(JSON.stringify({diagnostics:[{source,ok:true}],hits:[lead,{...lead,url:lead.url+"?ref=bad"}]}));
         return;
       }
+      if (body.query.startsWith("serde-rs/json#42 ")) {
+        const source = "builtin:prs";
+        assert.deepEqual(body.sources, [source]);
+        assert.equal(body.no_cache, true);
+        const url = "https://github.com/serde-rs/json/pull/42#discussion_r52";
+        const hit = { source, url, title: "#42 src/lib.rs original 41", meta:{ number:42, reply_to:15 }, snippet: "Late detail " + requests };
+        if (body.query.endsWith(" 15")) {
+          const parent = {...hit, url:url.replace("_r52","_r15"), meta:{number:42}};
+          const replies = Array.from({ length:5 }, (_,i)=>({...hit, url:url+(i+1)}));
+          res.end(JSON.stringify({ diagnostics:[{source,ok:true}], hits:[...replies,parent] }));
+          return;
+        }
+        if (body.query.includes("common")) hit.snippet="common"+"字".repeat(225)+"detail";
+        res.end(JSON.stringify({ diagnostics: [{source, ok: !body.query.endsWith("timeout")}], hits:[hit,
+          {...hit,url:url.replace("/42#", "/420#")}, {...hit,url:url+"?x"}, {...hit,source:"web"}] }));
+        return;
+      }
       if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
@@ -822,7 +839,23 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     for (const kind of ["prs", "tests"])
       for (const query of ["../repo", "a/..", "a-/b", "a/b repo:c/d", "a/b -word", "a/b OR", "a/b " + "界".repeat(67), "a/b  " + "x".repeat(201)])
         await call("search", { kind, query }, true);
+    for (const query of ["a/b#0", "a/b#007", "a/b#1#2", "a/b#4294967296", "a/b#2?x"])
+      await call("search", { kind:"prs", query }, true);
+    await call("search", { kind:"tests", query:"a/b#42" }, true);
     assert.equal(requests, beforeRepository);
+    const parent = await call("search",{kind:"prs",query:"serde-rs/json#42 15"});
+    assert.ok(parent.hits[0].url.endsWith("#discussion_r15"));
+    for (const terms of ["common detail", "detail common"]) {
+      const r=await call("search",{kind:"prs",query:"serde-rs/json#42 "+terms});
+      assert.match(r.hits[0].snippet,/common.*detail/);
+    }
+    const topic = { kind:"prs", query:"serde-rs/json#42 src/lib.rs 41" };
+    const thread = await call("search", topic);
+    assert.equal(thread.hits.length, 1);
+    assert.equal(thread.hits[0].url, "https://github.com/serde-rs/json/pull/42#discussion_r52");
+    assert.equal(thread.hits[0].reply_to, 15);
+    assert.notEqual(thread.hits[0].snippet, (await call("search", topic)).hits[0].snippet);
+    await call("search", { kind:"prs", query:"serde-rs/json#42 timeout" }, true);
     assert.equal((await call("search", { kind:"tests", query:"serde-rs/json  " + "x".repeat(200) })).hits.length, 1);
     for (const kind of ["prs", "tests"]) {
       const repo = await call("search", { kind, query: "serde-rs/json number" });
@@ -1962,6 +1995,61 @@ exec(start)
     run({ sites: [site] }, false);
   for (const bad of [valid.padEnd(262145), '{"sites":[],"sites":[{"url":"https://PRIVATE.example"}]}',
     { sites: Array(13).fill(row) }, { sites: Array(12).fill(pkg(128)) }]) run(bad, false);
+});
+
+test("offline audit locates possible disclosures without repeating any input", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(path.join(tmpdir(), "audit-"));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const binary = resolveLssBinary();
+  function run(input, args = [], fail = false) {
+    const p = spawnSync(binary, ["local", "audit", ...args], {
+      input, encoding:"utf8", cwd:dir, env:{PATH:process.env.PATH, HOME:dir}, timeout:10000,
+    });
+    assert.equal(p.status,fail ? 2 : 0);
+    assert.equal(p.stderr,"");
+    assert.doesNotMatch(p.stdout,/CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/);
+    assert.ok(Buffer.byteLength(p.stdout) < 16384);
+    const out = JSON.parse(p.stdout);
+    if (fail) assert.deepEqual(Object.keys(out), ["error"]);
+    assert.deepEqual(readdirSync(dir),[]);
+    return out;
+  }
+  const example = ["ghp","CANARY123456789"].join("_");
+  const lines = ["Time to first token: 120 ms", "time per token: 2.5 s secret=private-value",
+    example, "https://CANARY:private-value@secret.example", ["-----BEGIN","PRIVATE","KEY-----"].join(" "),
+    "Bearer private-value", "ordinary https://example.com", "API_KEY=CANARY"];
+  const audit = run(lines.join("\n"));
+  assert.equal(audit.lines,8);
+  assert.deepEqual(audit.findings.map(f=>f.line),[2,3,4,5,6,8]);
+  const shapes = ["sk-","ghp_","github_pat_","xoxb-","eyJ","AKIA"].map(prefix=>prefix+"CANARY123456789");
+  assert.equal(run(shapes.join("\n")).flagged, shapes.length);
+  assert.equal(run("TOKEN: private-value\napi key=private-value\nhttps://example.org/path?sig=CANARY").flagged, 3);
+  const args=["--jsonl"];
+  const row='{"raw_field":[{"api\\u005fkey":"private-value"}],"msg":"\\u0067hp_CANARY123456789"}';
+  assert.deepEqual(run(row,args).findings, [{line:1, signals:["credential_label","token_shape"]}]);
+  const many=run((row+"\n").repeat(65),args);
+  assert.equal(many.flagged,65);
+  assert.equal(many.findings.length,64);
+  assert.equal(many.omitted,1);
+  const nested=n=>"[".repeat(n)+"1"+"]".repeat(n);
+  assert.equal(run(nested(32),args).flagged,0);
+  assert.equal(run("a".repeat(65536)).lines,1);
+  for (const invalid of [row+"\n{",row+"\n\n", '{"a":1,"\\u0061":2}',nested(33),'{"x":"\\ud800"}',"NaN","1e999"]) run(invalid,args,true);
+  for (const input of ["",Buffer.from([0xff]),"x".repeat(65537)]) run(input,[],true);
+  assert.equal(run("ＡＰＩ＿ＫＥＹ=CANARY").flagged,1);
+  assert.equal(run('{"\\uff21\\uff30\\uff29\\uff3f\\uff2b\\uff25\\uff39":"CANARY"}',args).flagged,1);
+  assert.equal(run('{"time per token":"2.5 s"}',args).flagged,0);
+  assert.equal(run('{"time per token":"2.5 s secret=CANARY"}',args).flagged,1);
+  const stream = Buffer.alloc(64 * 1024 * 1024 + 1, 46);
+  stream.write("token=CANARY ");
+  for (let i=65535; i<stream.length; i+=65536) stream[i]=10;
+  assert.equal(run(stream.subarray(0,-1)).lines,1024);
+  run(stream,[],true);
+  const linesAtLimit="token=CANARY\n"+"\n".repeat(499999);
+  assert.equal(run(linesAtLimit).flagged,1);
+  run(linesAtLimit+"\n",[],true);
+  run(row,["private-value"],true);
 });
 
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {

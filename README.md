@@ -229,6 +229,16 @@ lss search --sources builtin:tests --json "serde-rs/json test"
 
 Compact agents can use `kind` of `prs` or `tests` with the same query. Start with `owner/repo` and add optional plain words. PR search sends the topic to [GitHub search](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests) and shows recently updated matches with their state. For the latest status use `--no-cache`.
 
+To find a specific comment, add the PR number to the repository name. Compact agents can send `{"kind":"prs","query":"rust-lang/rust#167914 library/core/src/slice/mod.rs 1003"}`.
+
+```sh
+lss search --sources builtin:prs --json 'rust-lang/rust#167914 library/core/src/slice/mod.rs 1003'
+```
+
+Use only public coordinates. GitHub sees the repository and PR number even if access fails. The agent host sees your terms. The search checks the live [conversation](https://docs.github.com/en/rest/issues/comments), [reviews](https://docs.github.com/en/rest/pulls/reviews) and [inline replies](https://docs.github.com/en/rest/pulls/comments) in parallel. It matches all terms locally as case-insensitive substrings against the body, title, author, timestamp and IDs. Use up to 16 terms totaling 200 bytes. Skip search operators. Omit the terms for recent activity.
+
+Open the comment link to verify context. For multiline comments, search by either endpoint. An `original` line or range points into an earlier revision. A numeric comment ID ranks that record before replies. Search the same PR for a reply's `meta.reply_to` ID to find its parent and related replies. Results are excerpts. The API does not establish thread resolution or show deleted material. Pages can change during a search. Each list must end within three pages of 100 entries, under 2 MB per page. A full third page, duplicate ID within a list, timeout or rejected response fails the search. Check diagnostics before reporting no matches.
+
 For tests, only the repository and the revision lookup go to GitHub. The tool matches all terms against paths in the [default branch tree](https://docs.github.com/en/rest/git/trees#get-a-tree) locally, with filename matches first. Links pin a commit and include the file's Git blob ID in `meta.blob_sha`. Common test directories and filenames are clues. They can include helpers or miss inline tests. No file contents are fetched or executed. Check CI separately. A truncated tree, a response over 2 MB or a rate limit causes a source failure.
 
 Agent catalogs match names and paths in [OpenAI curated skills](https://github.com/openai/skills), [MCP reference servers](https://github.com/modelcontextprotocol/servers) and [GitHub starter workflows](https://github.com/actions/starter-workflows). Links pin the reviewed file to the commit found. Compare `meta.blob_sha` with the Git blob ID before reuse. Inspect code, permissions, dependencies and transitive references separately. A listing carries no security approval. Search never installs or runs the files.
@@ -1029,7 +1039,9 @@ scripts/lss-evidence --db records.db show family '@I1@' --follow
 
 A hit includes its batch and a line number, physical CSV line range, GEDCOM ID or page number. Use `--source notes`, `csv`, `gedcom` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
 
-To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). It leaves the names of spouses and children for you to look up separately.
+To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). This keeps linked individuals out of citation lookups.
+
+To follow people in an authorized tree, use `scripts/lss-evidence --db records.db show family '@I1@' --relatives`. Reimport older trees from the original GEDCOM before using this option. Earlier imports could strip an invisible character from a broken pointer and make it match the wrong person. Use either this flag or `--follow` per lookup. Start with a person or a family. Only direct [GEDCOM](https://gedcom.io/specifications/FamilySearchGEDCOMv7.html) pointers count. From a person, follow FAMC and FAMS to family records. From a family, follow HUSB, WIFE and CHIL to individual records. Inspect the referring tag, any qualifiers and the sources. These are links in a private export. They do not establish biological relationships. Keep the results private.
 
 Links follow file order at each depth, with direct links first. The first pointer to each ID wins. Missing or wrong-type records appear as null and count toward the eight-link limit. If `more` is true, two hops, eight links or 16 KiB cut the trail short. Open a remaining ID with `show` to continue. Exact lookups use the existing title index. IDs made entirely of punctuation still require a scan. Many IDs with the same words can slow lookup.
 

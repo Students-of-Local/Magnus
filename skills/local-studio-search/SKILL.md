@@ -23,6 +23,8 @@ If the host supplies `ms` from this project, it accepts the same arguments as `l
 
 For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
 
+Before sharing a collection, [check for accidental disclosures](../../docs/local.md#check-an-export-before-sharing-it) with `ms local audit --jsonl < study/hits.jsonl`. Inspect flagged lines locally. Report line numbers and categories only. A clean result can miss secrets.
+
 ## Search, narrow, verify
 
 For Reddit, confirm approved access and use public topics only. Plain words use the configured Reddit search, which can also send terms to web indexes and try a related public community. Start with r/name and a space to send the name alone to the archive and match the rest locally across up to 100 posts. Use * after the name to browse. Check route and failed. A web index hit or related community sample is a lead. An empty result with a failure leaves coverage unknown.
@@ -35,6 +37,7 @@ For public terms, start with a short compact `search` request. Choose the smalle
 | Original paper | `{"kind":"papers","query":"compute optimal language models"}` |
 | New biomedical work | `{"kind":"recent","query":"retinal imaging"}` |
 | Repository history | `{"kind":"prs","query":"rust-lang/rust borrow checker"}` |
+| PR comment or review | `{"kind":"prs","query":"rust-lang/rust#167914 slice/mod.rs 1003"}`. GitHub sees the public PR coordinates. Terms match locally. Follow comment links and check failures. |
 | Dataset | `{"kind":"hf_datasets","query":"common voice"}` |
 | Footage with a rights claim | `{"kind":"public_domain","query":"video Apollo 11"}` |
 | Broader discovery | `{"query":"early lunar maps","fast":true}` |

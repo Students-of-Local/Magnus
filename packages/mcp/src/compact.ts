@@ -318,7 +318,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("reddit: [r/name] topic. prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("reddit: [r/name] topic. prs/tests: owner/repo or PR owner/repo#7. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 York. nist: name/CAS triple/boil/fusion/critical. video: topic | creator=X | min=60. public_domain: image/video/audio or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -329,12 +329,16 @@ export function compactTools(server: McpServer, client: LssClient) {
         const reddit = kind === "reddit" ? redditRequest(query) : undefined;
         if (kind === "reddit" && !reddit) return failure("Use a public topic or r/name followed by words or *.");
         const selected = reddit ? [reddit.source] : fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
-        const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
+        const selector = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
+        const [repo, thread, ...extra] = selector?.split("#") ?? [];
         if (repo !== undefined) {
-          const terms = query.slice(repo.length + 1).trim();
+          const terms = query.slice(selector!.length + 1).trim();
+          if (thread !== undefined && (kind !== "prs" || extra.length || !/^[1-9]\d{0,9}$/.test(thread)
+              || Number(thread) > 4294967295 || terms.split(/\s+/).length > 16 || /[\u0000-\u001f\u007f]/.test(terms)))
+            return failure("Use owner/repo#42 and up to 16 terms.");
           if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[\w.-]{1,100}$/.test(repo) || /-\/|\/\.{1,2}$/.test(repo)
               || Buffer.byteLength(terms) > 200 || /[\uFEFF]/.test(query)
-              || (terms && !terms.split(/\s+/).every(s => /^[\p{L}\p{N}_.-]+$/u.test(s) && /[\p{L}\p{N}]/u.test(s)
+              || (thread === undefined && terms && !terms.split(/\s+/).every(s => /^[\p{L}\p{N}_.-]+$/u.test(s) && /[\p{L}\p{N}]/u.test(s)
                   && !/^(?:-|(?:AND|OR|NOT)$)/i.test(s)))) return failure("Use owner/repo with optional plain words.");
         }
         const price = kind === "prices" ? priceRequest(query) : undefined;
@@ -343,10 +347,20 @@ export function compactTools(server: McpServer, client: LssClient) {
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
-          query: reddit?.words ?? query, sources: selected, noCache: !!reddit || kind === "public_domain", limit: kind === "archives" ? 12 : 5,
+          query: reddit?.words ?? query, sources: selected, noCache: !!reddit || kind === "public_domain" || thread !== undefined, limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
           ...(kind === "suppliers" && query.startsWith("fees ") ? { limit: 12 } : {}),
         });
+        if (thread && (res.diagnostics.length !== 1 || res.diagnostics[0]?.source !== selected[0] || !res.diagnostics[0]?.ok))
+          return failure("Incomplete PR discussion. Check public access, size and rate limits.");
+        if (thread) {
+          const id = query.slice(selector!.length).trim();
+          if (/^[1-9]\d*$/.test(id)) {
+            const own = (url: string) => Number(["discussion_r", "discussion-diff-", "issuecomment-", "pullrequestreview-"]
+              .some(prefix => url === "https://github.com/" + repo + "/pull/" + thread + "#" + prefix + id));
+            res.hits.sort((a,b) => own(b.url) - own(a.url));
+          }
+        }
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
         if (kind === "archives") {
@@ -395,6 +409,13 @@ export function compactTools(server: McpServer, client: LssClient) {
                   || new URL(h.url).href !== h.url || /%2f|%5c/i.test(suffix)
                   || /[\u0000-\u001f\u007f\\]/.test(h.title) || h.title.split("/").some(s => !s || s === "." || s === "..")) continue;
               try { if (decodeURIComponent(suffix.slice(46)) !== h.title) continue; } catch { continue; }
+            } else if (thread) {
+              const [path, anchor, ...rest] = suffix.split("#");
+              const parent = h.meta?.reply_to;
+              if (path !== "pull/" + thread || h.meta?.number !== Number(thread) || rest.length ||
+                  !/^(?:issuecomment-|pullrequestreview-|discussion_r|discussion-diff-)[1-9]\d*$/.test(anchor ?? "") ||
+                  (parent !== undefined && (typeof parent !== "number" || !Number.isSafeInteger(parent) ||
+                    parent < 1 || !anchor?.startsWith("discussion")))) continue;
             } else if (!/^pull\/[1-9]\d*$/.test(suffix) || suffix !== "pull/" + h.meta?.number ||
               !Number.isSafeInteger(h.meta?.number) || !z.enum(["open", "merged", "closed"]).safeParse(h.meta?.state).success) continue;
           }
@@ -430,7 +451,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             license: h.meta?.license, license_url: h.meta?.license_url, rights_source: h.meta?.rights_source,
             media_type: z.string().max(64).safeParse(h.meta?.media_type).data,
             rights: z.string().max(560).safeParse(h.meta?.rights).data, runtime: z.string().max(560).safeParse(h.meta?.runtime).data,
-          } : kind === "tests" ? { path: h.title, blob_sha: blob } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
+          } : kind === "tests" ? { path: h.title, blob_sha: blob } : thread ? { number: Number(thread), reply_to: h.meta?.reply_to } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -494,7 +515,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             } else if (h.category !== "supplier_lead") continue;
             Object.assign(details, {handle});
           }
-          const lead = { title: catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
+          const lead = { title: thread || catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
