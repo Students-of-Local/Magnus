@@ -153,12 +153,11 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
         return None;
     }
     let named = |s: &&str| s.starts_with(char::is_uppercase);
-    const NOUNS: &str =
-        "Museum Gallery University Bank Library Institute Archives Agency Ministry Observatory";
-    let mut nouns = words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| NOUNS.split_ascii_whitespace().any(|n| n == **w));
+    let mut nouns = words.iter().enumerate().filter(|(_, w)| {
+        super::sites::ENGLISH_NOUNS
+            .split_ascii_whitespace()
+            .any(|n| n == **w)
+    });
     let end = if let Some((i, _)) = nouns.next() {
         if nouns.next().is_some() || !words[..i].iter().all(named) {
             return None;
@@ -663,10 +662,10 @@ mod tests {
                 let params: std::collections::HashMap<_, _> = request.query_pairs().collect();
                 assert_eq!(request.host_str(), Some("www.wikidata.org"));
                 assert_eq!(params["sites"], "eswiki");
-                let mut names = params["titles"].split('|');
-                assert_eq!(names.next(), Some(full));
-                assert_eq!(names.next(), Some(short));
-                assert!(names.count() <= 4);
+                assert_eq!(
+                    params["titles"],
+                    "Museo Nacional del Puerto|Museo del Puerto|Nacional del Puerto|Museo Nacional"
+                );
                 Ok(body(url, data.clone()))
             })
             .await
@@ -715,6 +714,13 @@ mod tests {
             "Museo del Río",
             "Museo Nacional",
             "Museo Nacional di Roma",
+            "Museo Nacional Di Roma",
+            "Museo Nacional DEGLI Artisti",
+            "Musée Du",
+            "Musée du Порт",
+            "Musée du Pоrt",
+            "Musée Du Port Museum",
+            "Galleria Della",
             "Musée Nacional del Puerto",
             "Musée du Port OR Musée du Quai",
             "Musée en ligne",
@@ -730,6 +736,7 @@ mod tests {
     fn institution_names_route_without_a_site_operator() {
         for (q, source) in [
             ("National Gallery of Art", "builtin:sites:en"),
+            ("Galleria Borghese Museum", "builtin:sites:en"),
             ("Library of Congress American Memory", "builtin:sites:en"),
             ("Pacific Bank annual report", "builtin:sites:en"),
             ("XYZ rainfall data", "builtin:sites:en"),

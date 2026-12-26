@@ -283,6 +283,10 @@ async function legal(client: LssClient, kind: "law" | "licenses", query: string)
   return result({ hits, omitted: res.hits.length - hits.length });
 }
 
+function siteTitle(text: string) {
+  return text.replace(/[_\s]+/gu, " ").trim().toLowerCase();
+}
+
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "law: US 17 USC 107. licenses: SPDX ID/name. Verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
@@ -350,10 +354,12 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!price && hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
           const listedSite = siteLanguage || (selected[0] === "builtin:frontier" &&
-            h.source.split("+").some(s => /^builtin:sites:(en|ja|es|fr|it)$/.test(s)));
+            h.source.split("+").find(s => /^builtin:sites:(en|ja|es|fr|it)$/.test(s))?.slice(-2));
           if (listedSite && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const nameRecord = listedSite ? h.meta?.name_record_url : undefined;
+          if (listedSite && ["es", "fr", "it"].includes(listedSite) && h.meta?.partial === false &&
+              nameRecord === undefined && siteTitle(h.title) !== siteTitle(query)) continue;
           if (nameRecord !== undefined) {
             const item = String(h.meta?.record_url).split("#")[0];
             if (h.meta?.partial !== false ||

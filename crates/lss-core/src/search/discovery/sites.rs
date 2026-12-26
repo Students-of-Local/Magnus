@@ -47,52 +47,54 @@ fn titles(query: &str) -> Vec<String> {
     out
 }
 
+pub(super) const ENGLISH_NOUNS: &str =
+    "Museum Gallery University Bank Library Institute Archives Agency Ministry Observatory";
+
 // "Museo" and "del" occur in both Spanish and Italian. Do not guess a
 // language from either. Require a named word beyond the institution type.
 pub(super) fn museum(words: &[&str]) -> Option<(&'static str, bool)> {
     let [noun, second, ..] = words else {
         return None;
     };
-    if words.len() > 12 || !words.iter().all(|w| w.chars().all(char::is_alphabetic)) {
+    let latin = |c: char| matches!(c, 'A'..='Z' | 'a'..='z' | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ' | 'Œ' | 'œ' | 'Ÿ');
+    if words.len() > 12 || !words.iter().all(|w| w.chars().all(latin)) {
         return None;
     }
+    const FR: &str = "de du des la le les";
+    const IT: &str = "di del della delle dei degli";
+    const ES: &str = "de del la las los";
+    let has = |list: &str, word: &str| {
+        list.split_ascii_whitespace()
+            .any(|c| c.eq_ignore_ascii_case(word))
+    };
     let (lang, national, connectors) = match *noun {
-        "Musée" => ("fr", "national", "de du des la le"),
-        "Galleria" => ("it", "nazionale", "di del della delle dei degli"),
-        "Galería" => ("es", "nacional", "de del la las los"),
-        "Museo" if second.eq_ignore_ascii_case("nacional") || *second == "de" => {
-            ("es", "nacional", "de del la las los")
-        }
-        "Museo"
-            if second.eq_ignore_ascii_case("nazionale")
-                || matches!(*second, "di" | "della" | "delle" | "dei" | "degli") =>
-        {
-            ("it", "nazionale", "di del della delle dei degli")
-        }
+        "Musée" => ("fr", "national", FR),
+        "Galleria" => ("it", "nazionale", IT),
+        "Galería" => ("es", "nacional", ES),
+        "Museo" if has("nacional de", second) => ("es", "nacional", ES),
+        "Museo" if has("nazionale di della delle dei degli", second) => ("it", "nazionale", IT),
         _ => return None,
     };
     let shorten = second.eq_ignore_ascii_case(national);
     let rest = &words[1 + usize::from(shorten)..];
-    if !rest.last()?.starts_with(char::is_uppercase) {
+    if has(connectors, rest.last()?) {
         return None;
     }
     for word in rest {
-        if connectors.split_ascii_whitespace().any(|c| c == *word) {
+        let lower = word.to_lowercase();
+        if has(connectors, &lower) {
             continue;
         }
         if !word.starts_with(char::is_uppercase)
-            || matches!(
-                word.to_lowercase().as_str(),
-                "or" | "and"
-                    | "not"
-                    | "nacional"
-                    | "national"
-                    | "nazionale"
-                    | "museo"
-                    | "musée"
-                    | "galería"
-                    | "galleria"
-            )
+            || [
+                FR,
+                IT,
+                ES,
+                ENGLISH_NOUNS,
+                "of for the or and not national nacional nazionale museo musée galería galleria",
+            ]
+            .iter()
+            .any(|list| has(list, &lower))
         {
             return None;
         }
@@ -339,6 +341,23 @@ mod tests {
             "property":property,"snaktype":"value","datatype":"monolingualtext",
             "datavalue":{"type":"monolingualtext","value":{"text":title,"language":lang}}
         }})
+    }
+
+    #[test]
+    fn alternate_reserves_one_of_six_title_slots() {
+        let q = "Museo Nacional Arte Azul Costa Norte";
+        assert_eq!(titles(q).len(), 6);
+        assert_eq!(
+            candidates("es", q).0,
+            [
+                q,
+                "Museo Arte Azul Costa Norte",
+                "Museo Nacional Arte Azul Costa",
+                "Nacional Arte Azul Costa Norte",
+                "Museo Nacional Arte Azul",
+                "Arte Azul Costa Norte",
+            ]
+        );
     }
 
     #[test]
