@@ -29,10 +29,13 @@ Before sharing a collection, [check for accidental disclosures](../../docs/local
 
 ## Search, narrow, verify
 
+For Reddit, confirm approved access and use public topics only. Plain words use the configured Reddit search, which can also send terms to web indexes and try a related public community. Start with r/name and a space to send the name alone to the archive and match the rest locally across up to 100 posts. Use * after the name to browse. Check route and failed. A web index hit or related community sample is a lead. An empty result with a failure leaves coverage unknown.
+
 For public terms, start with a short compact `search` request. Choose the smallest relevant source.
 
 | Goal | Arguments |
 | --- | --- |
+| Approved public Reddit search | `{"kind":"reddit","query":"r/rust async traits"}` |
 | Original paper | `{"kind":"papers","query":"compute optimal language models"}` |
 | New biomedical work | `{"kind":"recent","query":"retinal imaging"}` |
 | Repository history | `{"kind":"prs","query":"rust-lang/rust borrow checker"}` |

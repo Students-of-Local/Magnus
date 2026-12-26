@@ -40,11 +40,35 @@ pub async fn search_reddit_with_client(
     limit: usize,
     cfg: &Config,
 ) -> Result<RedditSearchResponse> {
+    let mut direct = false;
+    search_with_coverage(client, query, subreddit, sort, limit, cfg, &mut direct).await
+}
+
+// Track whether a direct source answered, independently of fallback hits or note wording.
+pub(crate) async fn search_with_coverage(
+    client: &reqwest::Client,
+    query: &str,
+    subreddit: Option<&str>,
+    sort: &str,
+    limit: usize,
+    cfg: &Config,
+    answered: &mut bool,
+) -> Result<RedditSearchResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
+    *answered = false;
     let limit = limit.clamp(1, 50);
     let clean_sub = subreddit.map(clean_subreddit).filter(|s| !s.is_empty());
     let norm_sort = normalize_search_sort(sort);
+    let response = |mode: &str, posts, notes| RedditSearchResponse {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        query: query.to_string(),
+        subreddit: clean_sub.clone(),
+        mode: mode.to_string(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        posts,
+        notes,
+    };
 
     // Tier 1: Official Reddit OAuth BYOK
     if let Some(token) = cfg
@@ -65,17 +89,13 @@ pub async fn search_reddit_with_client(
         .await
         {
             Ok(posts) if !posts.is_empty() => {
-                return Ok(RedditSearchResponse {
-                    safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                    query: query.to_string(),
-                    subreddit: clean_sub,
-                    mode: "reddit_oauth".to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    posts,
-                    notes,
-                });
+                *answered = true;
+                return Ok(response("reddit_oauth", posts, notes));
             }
-            Ok(_) => notes.push("Reddit OAuth returned 0 posts".to_string()),
+            Ok(_) => {
+                *answered = true;
+                notes.push("Reddit OAuth returned 0 posts".to_string());
+            }
             Err(e) => notes.push(format!("Reddit OAuth unavailable: {e}")),
         }
     }
@@ -90,22 +110,17 @@ pub async fn search_reddit_with_client(
             norm_sort,
             limit,
             &cfg.reddit.user_agent,
+            answered,
         ),
     )
     .await
     {
         Ok(Ok(posts)) if !posts.is_empty() => {
-            return Ok(RedditSearchResponse {
-                safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                query: query.to_string(),
-                subreddit: clean_sub,
-                mode: "reddit_rss".to_string(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                posts,
-                notes,
-            });
+            return Ok(response("reddit_rss", posts, notes));
         }
-        Ok(Ok(_)) => notes.push("Reddit RSS returned 0 posts".to_string()),
+        Ok(Ok(_)) => {
+            notes.push("Reddit RSS returned 0 posts".to_string());
+        }
         Ok(Err(e)) => notes.push(format!("Reddit RSS unavailable: {e}")),
         Err(_) => notes.push("Reddit RSS timed out (3500ms)".to_string()),
     }
@@ -125,15 +140,7 @@ pub async fn search_reddit_with_client(
         .await
         {
             Ok(Ok(posts)) if !posts.is_empty() => {
-                return Ok(RedditSearchResponse {
-                    safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                    query: query.to_string(),
-                    subreddit: clean_sub,
-                    mode: "arctic_shift".to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    posts,
-                    notes,
-                });
+                return Ok(response("arctic_shift", posts, notes));
             }
             Ok(Ok(_)) => notes.push("Arctic Shift returned 0 posts".to_string()),
             Ok(Err(e)) => notes.push(format!("Arctic Shift unavailable: {e}")),
@@ -149,15 +156,7 @@ pub async fn search_reddit_with_client(
     let hits = search_ddg(client, &web_query, limit.min(25)).await?;
     let posts = filter_web_index_reddit_hits(hits, limit);
 
-    Ok(RedditSearchResponse {
-        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-        query: query.to_string(),
-        subreddit: clean_sub,
-        mode: "web_index".to_string(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        posts,
-        notes,
-    })
+    Ok(response("web_index", posts, notes))
 }
 
 /// Browse posts in a subreddit without hitting ban-prone JSON scraping endpoints.
@@ -510,7 +509,25 @@ async fn search_reddit_oauth(
         source_name: "reddit_oauth".to_string(),
         message: e.to_string(),
     })?;
-    Ok(parse_reddit_listing_json(&val, limit, "reddit_oauth"))
+    search_listing(&val, limit)
+}
+
+fn search_listing(val: &Value, limit: usize) -> Result<Vec<RedditPost>> {
+    let posts = parse_reddit_listing_json(val, limit, "reddit_oauth");
+    if val["kind"] != "Listing"
+        || val.get("error").is_some()
+        || val["data"].get("error").is_some()
+        || !val["data"]["children"].as_array().is_some_and(|rows| {
+            rows.len().min(limit) == posts.len()
+                && rows.iter().take(limit).all(|row| row["kind"] == "t3")
+        })
+    {
+        return Err(LssError::Parse {
+            source_name: "reddit_oauth".into(),
+            message: "Invalid search listing".into(),
+        });
+    }
+    Ok(posts)
 }
 
 async fn fetch_subreddit_oauth(
@@ -741,6 +758,7 @@ async fn search_reddit_rss(
     sort: &str,
     limit: usize,
     user_agent: &str,
+    answered: &mut bool,
 ) -> Result<Vec<RedditPost>> {
     pace_host("old.reddit.com", REDDIT_PACING, REDDIT_MAX_WAIT).await?;
     let url = match subreddit {
@@ -754,7 +772,53 @@ async fn search_reddit_rss(
         ),
     };
     let xml = fetch_reddit_rss_xml(client, &url, user_agent).await?;
-    Ok(parse_reddit_atom_posts(&xml, subreddit, limit))
+    parse_search_feed(&xml, subreddit, limit, answered)
+}
+
+pub(crate) fn parse_search_feed(
+    xml: &str,
+    subreddit: Option<&str>,
+    limit: usize,
+    answered: &mut bool,
+) -> Result<Vec<RedditPost>> {
+    let invalid = || LssError::Parse {
+        source_name: "reddit_rss".into(),
+        message: "Invalid search feed".into(),
+    };
+    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid())?;
+    let feed = doc.root_element();
+    let atom = "http://www.w3.org/2005/Atom";
+    let has = |key| {
+        feed.children()
+            .any(|n| n.has_tag_name((atom, key)) && n.text().is_some_and(|v| !v.trim().is_empty()))
+    };
+    if !feed.has_tag_name((atom, "feed"))
+        || !has("id")
+        || !has("title")
+        || !has("updated")
+        || feed
+            .descendants()
+            .any(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("error"))
+    {
+        return Err(invalid());
+    }
+    let posts = parse_reddit_atom_posts(xml, subreddit, limit);
+    let entries = feed
+        .children()
+        .filter(|node| node.has_tag_name((atom, "entry")))
+        .count();
+    if posts.len() != entries.min(limit)
+        || feed
+            .descendants()
+            .filter(|node| node.has_tag_name("entry"))
+            .count()
+            != entries
+    {
+        return Err(invalid());
+    }
+    // Record a valid answer before starting any optional fallback.
+    *answered = true;
+    Ok(posts)
 }
 
 async fn fetch_subreddit_rss(
@@ -1334,6 +1398,34 @@ fn clean_reddit_rss_html(encoded_html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_real_listing_counts_as_an_empty_direct_answer() {
+        let mut value = json!({"kind":"Listing","data":{"children":[]}});
+        assert!(search_listing(&value, 5).unwrap().is_empty());
+        value["error"] = json!(403);
+        assert!(search_listing(&value, 5).is_err());
+        value["kind"] = json!("Error");
+        assert!(search_listing(&value, 5).is_err());
+        assert!(search_listing(&json!({"data":{"children":[]}}), 5).is_err());
+    }
+
+    #[test]
+    fn direct_empty_requires_a_real_feed() {
+        for invalid in [
+            "<html>blocked</html>",
+            "<feed>",
+            "<feed><entry/></feed>",
+            r#"<feed xmlns="urn:error"><error>blocked</error></feed>"#,
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><error>blocked</error></feed>"#,
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"/>"#,
+            "",
+        ] {
+            let mut answered = false;
+            assert!(super::parse_search_feed(invalid, None, 5, &mut answered).is_err());
+            assert!(!answered);
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
