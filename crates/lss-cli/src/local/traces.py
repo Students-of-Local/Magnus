@@ -1,4 +1,4 @@
-"""Index an explicit JSONL export of visible events. Never open a provider store."""
+"""Audit exports or index explicit JSONL session summaries. Never open a provider store."""
 from contextlib import closing
 from datetime import datetime
 import json
@@ -54,17 +54,85 @@ def parse(raw):
     return row
 
 
+def credential_start(text):
+    for field in FIELD.finditer(text):
+        if (text[max(0, field.start() - 24):field.start()].lower().endswith(
+                ("time to first ", "time per ", "latency per ")) and TIMING.match(text, field.start())):
+            continue
+        return field.start()
+    return None
+
+
+HEADER = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", re.I)
+USERINFO = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,20}://[^/?#\s@]+@")
+SIGNED = re.compile(r"(?i)[?&](?:signature|sig|x-amz-signature|access_token|auth|key)=")
+
+
+def audit_text(value, signals):
+    # On ASCII input, skip expensive regex scans only when a required literal is
+    # absent. Use the full Unicode patterns for non-ASCII case and whitespace.
+    lower = value.lower() if value.isascii() else None
+    if lower is None:
+        value.encode("utf-8", errors="strict")  # Reject decoded lone surrogates.
+    if "-----" in value and HEADER.search(" ".join(value.split())):
+        signals.add("key_header")
+    if lower is None or any(s in lower for s in ("sk-", "gh", "github_pat_", "xox", "eyj", "akia")):
+        if TOKEN.search(value):
+            signals.add("token_shape")
+    if ("@" in value and USERINFO.search(value)) or ("=" in value and SIGNED.search(value)):
+        signals.add("credential_link")
+    if lower is None or any(s in lower for s in ("bearer", "auth", "cookie", "pass", "secret",
+                                                  "token", "api", "credential", "private")):
+        if credential_start(" ".join(value.split())) is not None:
+            signals.add("credential_label")
+
+
+def audit_value(value, signals, depth=0):
+    if isinstance(value, (dict, list)):
+        require(depth < 32)
+        if isinstance(value, dict):
+            for key, child in value.items():
+                audit_text(key + "=", signals)
+                audit_value(child, signals, depth + 1)
+        else:
+            for child in value:
+                audit_value(child, signals, depth + 1)
+    elif isinstance(value, str):
+        audit_text(value, signals)
+    elif isinstance(value, float):
+        require(math.isfinite(value))
+
+
+def audit(args):
+    require(args in ([], ["--jsonl"]))
+    findings = []
+    total = flagged = line = 0
+    for line, raw in enumerate(iter(lambda: sys.stdin.buffer.readline(65537), b""), 1):
+        total += len(raw)
+        require(len(raw) <= 65536 and total <= 64 * 1024**2 and line <= 500000)
+        text = raw.decode("utf-8")
+        signals = set()
+        if args:
+            audit_value(json.loads(text, object_pairs_hook=unique), signals)
+        else:
+            audit_text(text, signals)
+        if signals:
+            flagged += 1
+            if len(findings) < 64:
+                findings.append({"line": line, "signals": sorted(signals)})
+    require(line)
+    return {"lines": line, "flagged": flagged, "findings": findings,
+            "omitted": flagged - len(findings),
+            "notice": "Review flagged lines locally. Heuristics can miss secrets or flag harmless examples."}
+
+
 def summary(s):
     text = " ".join(unicodedata.normalize("NFKC", s).split())
     require(text and all(c.isprintable() for c in text))
     require(not re.search(r"(?:BEGIN|END) UNTRUSTED|-----BEGIN", text, re.I))
-    # Drop the entire suffix after a credential label, including quoted or wrapped values.
-    for field in FIELD.finditer(text):
-        prefix = text[:field.start()]
-        if prefix.lower().endswith(("time to first ", "time per ", "latency per ")) and TIMING.match(text, field.start()):
-            continue
-        text = prefix + "[redacted]"
-        break
+    start = credential_start(text)
+    if start is not None:
+        text = text[:start] + "[redacted]"
     return TOKEN.sub("[redacted]", LINK.sub("[link]", text))
 
 
@@ -165,6 +233,9 @@ def encode(result):
 
 def main():
     os.umask(0o077)
+    if sys.argv[0] == "lss local audit":
+        sys.stdout.buffer.write(encode(audit(sys.argv[1:])))
+        return
     op, dest = sys.argv[1:]
     path = Path(dest).absolute()
     private(path.parent, stat.S_ISDIR)

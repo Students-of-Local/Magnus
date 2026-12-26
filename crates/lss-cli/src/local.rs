@@ -3,6 +3,8 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, clap::ValueEnum)]
 pub enum Tool {
+    /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Returns line numbers only.
+    Audit,
     /// Match an image inside a PDF or EPUB. Needs NumPy, OpenCV and Poppler for PDF.
     Book,
     /// Export a page, crop, OCR or ruled table. Needs Pillow and optional Tesseract.
@@ -60,7 +62,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
-        Tool::Traces => include_str!("local/traces.py"),
+        Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
         Tool::Places => include_str!("local/places.py"),
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
@@ -86,7 +88,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .stdin(
         if matches!(
             tool,
-            Tool::Places | Tool::Traces | Tool::Provenance | Tool::Dataset
+            Tool::Places | Tool::Audit | Tool::Traces | Tool::Provenance | Tool::Dataset
         ) {
             Stdio::inherit()
         } else {
