@@ -108,10 +108,25 @@ class Input:
         while raw := sys.stdin.buffer.readline(MIB + 1):
             yield self.decode(raw, MIB)
 
+    def table_lines(self, delimiter):
+        # csv.reader(strict=True) accepts stray quotes inside unquoted cells.
+        quoted = False
+        for line in self.lines():
+            start = 0
+            while (index := line.find('"', start)) >= 0:
+                if quoted and line.startswith('""', index):
+                    start = index + 2
+                    continue
+                require(quoted or index == 0 or line[index - 1] == delimiter, "Quote inside unquoted field.")
+                quoted = not quoted
+                start = index + 1
+            yield line
+
     def records(self, args):
         if args.format in ("csv", "tsv"):
             csv.field_size_limit(MIB)
-            rows = csv.reader(self.lines(), delimiter="," if args.format == "csv" else "\t", strict=True)
+            delimiter = "," if args.format == "csv" else "\t"
+            rows = csv.reader(self.table_lines(delimiter), delimiter=delimiter, strict=True)
             header = next(rows, [])
             require(header and all(k.strip() for k in header) and len(set(header)) == len(header),
                     "Supply unique, nonempty column names.")
@@ -130,6 +145,8 @@ class Input:
             doc = decoder.decode(text)
             if isinstance(doc, dict):
                 self.partial |= incomplete(doc)
+            elif isinstance(doc, list):
+                self.partial |= any(incomplete(item) for item in doc if isinstance(item, dict))
             if args.rows:
                 doc = select(doc, args.rows)
                 require(isinstance(doc, list), "Row path must select an array.")
@@ -192,6 +209,8 @@ def write(args, out):
 
 def collect(args):
     require(os.name == "posix", "Collection requires a private Unix directory.")
+    require(sys.version_info >= (3, 11), "Collection requires Python 3.11 or newer.")
+    require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
     parent, name = os.path.split(args.output)
     directory = os.open(parent or ".", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:

@@ -28,15 +28,15 @@ with tempfile.TemporaryDirectory() as d:
                                        env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
     assert "yamnet.onnx" in json.loads(trailing)
     assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
-    def collect(name, raw, *args, fail=False, local=False):
+    def collect(name, raw, *args, fail=False, local=False, stdin=None):
         cmd = ["local", "dataset"] if local else ["collect"]
         run = subprocess.run([binary, "--config", private, *cmd, name, "--source", "study", *args],
-                             input=raw, env=dict(os.environ, PYTHONPATH=d, LSS_LOCAL_PYTHON=sys.executable),
+                             input=raw, stdin=stdin, env=dict(os.environ, PYTHONPATH=d, LSS_LOCAL_PYTHON=sys.executable),
                              cwd=root, capture_output=True, timeout=10)
         assert bool(run.returncode) == fail and not run.stderr and b"PRIVATE" not in run.stdout, run
         receipt = json.loads(run.stdout)
         if fail:
-            assert receipt["error"] and not list(root.glob(".collect-*"))
+            assert receipt["error"] and not list(root.rglob(".collect-*"))
             return
         content = (root / name).read_bytes()
         assert (root / name).stat().st_mode & 0o777 == 0o600
@@ -73,6 +73,32 @@ with tempfile.TemporaryDirectory() as d:
                        (b'{"s":"'+b"x"*1048576+b'"}', ("--format", "jsonl"))]:
         collect("PRIVATE", bad, *flags, fail=True)
         assert not (root / "PRIVATE").exists()
+    for fmt, sep in (("csv", b","), ("tsv", b"\t")):
+        header = sep.join([b"id", b"title", b"tag"]) + b"\n"
+        malformed = header + sep.join([b"1", b'ab"c', b'd"']) + b"\n"
+        collect("PRIVATE", malformed, "--format", fmt, fail=True)
+        assert not (root / "PRIVATE").exists()
+        valid = header + sep.join([b"1", b'"ab""c\nd"', b"ok"]) + b"\n"
+        assert collect(fmt+"-quotes", valid, "--format", fmt)[1][0]["data"]["title"] == 'ab"c\nd'
+    for ok in (True, False):
+        doc = json.dumps({"diagnostics": [{"ok": ok}], "hits": []}).encode()
+        for i, data in enumerate((doc, b"["+doc+b"]", doc+b"\n")):
+            fmt = "jsonl" if i == 2 else "json"
+            assert collect(f"status-{ok}-{i}", data, "--format", fmt)[0]["partial"] is not ok
+    folder = root/"permissions"
+    folder.mkdir()
+    folder.chmod(0o755)
+    collect("permissions/rows", raw, fail=True)
+    assert not list(folder.iterdir())
+    folder.chmod(0o700)
+    collect("permissions/rows", raw)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as pipe, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        os.set_blocking(read_fd, False)
+        writer.write(b'{"id":1}\n')
+        collect("prefix", None, "--format", "jsonl", fail=True, stdin=pipe)
+        writer.write(b'{"id":2}\n')
+        assert not (root / "prefix").exists()
     (root / "link").symlink_to(root / "absent")
     collect("link", raw, fail=True)
     collect("study", raw, fail=True)

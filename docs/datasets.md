@@ -1,6 +1,6 @@
 # Build a dataset you can check
 
-Use `ms collect` (or `lss collect`) to turn an approved export into one JSON object per line. Collection runs offline on Unix with Python 3.11+ and its standard library. It reads stdin only. Search and crawl producers can use the network. Choose a trusted Python with LSS_LOCAL_PYTHON if needed.
+Use `ms collect` (or `lss collect`) to turn an approved export into one JSON object per line. Collection runs offline on Unix with Python 3.11+ and its standard library. It reads a blocking stdin stream and refuses nonblocking pipes. Search and crawl producers can use the network. Choose a trusted Python with LSS_LOCAL_PYTHON if needed.
 
 ## Start with a local export
 
@@ -46,7 +46,7 @@ Use --format jsonl for multiple pages with one compact response per line. The sa
 
 ## Limits and recovery
 
-Use UTF-8 JSON objects or arrays of objects up to 16 MiB per input. JSONL allows 1 MiB per line. CSV and TSV allow 1 MiB per logical record including quoted newlines. Use unique nonblank headers and consistent column counts. Delimited values stay strings. Send precise decimals as strings when a float would change the value. Duplicate JSON keys, nonfinite numbers, lossy decimals and empty batches fail.
+Use UTF-8 JSON objects or arrays of objects up to 16 MiB per input. JSONL allows 1 MiB per line. CSV and TSV allow 1 MiB per logical record including quoted newlines. Use unique nonblank headers and consistent column counts. Quote cells containing quotes and double each literal quote. Delimited values stay strings. Send precise decimals as strings when a float would change the value. Duplicate JSON keys, nonfinite numbers, lossy decimals and empty batches fail.
 
 Split large jobs into new files at 1 GiB input, one million records, 4 MiB per projected object or 2 GiB total output. JSONL and tables stream. Deduplication keeps one digest per distinct object in memory.
 
