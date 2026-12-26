@@ -286,7 +286,7 @@ async function legal(client: LssClient, kind: "law" | "licenses", query: string)
 function redditRequest(query: string) {
   const scope = /^r\/([a-z0-9_]{2,21})\s+(.+)$/i.exec(query);
   const words = (scope?.[2] ?? query).trim();
-  if (/(?:^|\s)(?:\/?r[\\/]|--(?:private|tor)\b|private:)/iu.test(words) || words.startsWith("-") ||
+  if (/(?:^|[^\p{L}\p{N}_])r\s*[\\/]|--(?:private|tor)\b|\bprivate\s*:/iu.test(words.normalize("NFKC").replace(/\p{Cf}/gu, "")) || words.startsWith("-") ||
       !(scope && words === "*") && !/[\p{L}\p{N}]/u.test(words)) return;
   const sub = scope?.[1]?.toLowerCase();
   return { words, sub, source: sub ? "reddit:" + sub : "reddit" };

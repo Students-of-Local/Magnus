@@ -2246,7 +2246,9 @@ test("compact Reddit search scopes public leads and reports incomplete coverage"
     return JSON.parse(reply.content[0].text.split("\n")[1]);
   }
   for (const query of ["r/", "r/a idea", "r/one/two idea", "r/rust", "r/rust r/js parser",
-      "r/rust -test", "r/rust !!!", "/r/test posts", "r/rust --private code", "--private topic", "private: data", "r/rust private: data"]) {
+      "r/rust -test", "r/rust !!!", "/r/test posts", "r/rust --private code", "--private topic", "private: data", "r/rust private: data",
+      "[private: client acquisition]", "(r/rust) async traits", "r/rust [--private] hello", "x: r /rust help",
+      "[PRIVATE : avoid]", "r/rust (r/js)", "http://reddit.com/r/rust", "a (--tor) question"]) {
     await run(query, true);
   }
   assert.equal(calls.length, 0);

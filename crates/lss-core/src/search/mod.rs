@@ -591,7 +591,7 @@ pub async fn meta_search(
             }
             let t0 = Instant::now();
             let mut reading_archive = false;
-            let mut direct_unavailable = false;
+            let mut reddit_answered = false;
             let fut = async {
                 if let Some(primary) = primary {
                     let mut net = cfg_clone.network.clone();
@@ -680,19 +680,8 @@ pub async fn meta_search(
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
                     "reddit" => {
-                        let result=reddit::search_with_coverage(
-                        &c,
-                        &q,
-                        None,
-                        "relevance",
-                        per_source,
-                        &cfg_clone,
-                    )
-                    .await
-                    .map(|(response, answered)| {
-                        direct_unavailable = !answered;
-                        reddit::to_search_hits(response)
-                    });
+                        let result=reddit::search_with_coverage(&c, &q, None, "relevance",
+                            per_source, &cfg_clone, &mut reddit_answered).await.map(reddit::to_search_hits);
                         match (result,fallback) {
                             (Ok(posts),Some(name)) if posts.is_empty()=>{ reading_archive=true; community::sample(name,&q,per_source,true,async |url|{
                                 crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
@@ -912,10 +901,11 @@ pub async fn meta_search(
                 };
 
             let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let res = keep_direct_empty(res, reddit_answered);
             match res {
                 Ok(hits) => {
                     operators::record_engine_outcome(&src_name, true);
-                    report_hits(src_name, hits, elapsed_ms, direct_unavailable)
+                    report_hits(src_name, hits, elapsed_ms, reddit_answered)
                 }
                 Err(e) => {
                     let caller_error = (src_name.starts_with("local:") || youtube::route(&src_name, true))
@@ -1004,12 +994,22 @@ pub async fn meta_search(
     Ok(response)
 }
 
+// A later optional provider may fail or exhaust the deadline after a valid empty feed.
+fn keep_direct_empty(result: Result<Vec<SearchHit>>, answered: bool) -> Result<Vec<SearchHit>> {
+    if answered && result.is_err() {
+        Ok(vec![])
+    } else {
+        result
+    }
+}
+
 fn report_hits(
     source: String,
     hits: Vec<SearchHit>,
     elapsed_ms: u64,
-    direct_unavailable: bool,
+    reddit_answered: bool,
 ) -> (Vec<SearchHit>, SourceDiagnostic) {
+    let direct_unavailable = source == "reddit" && !reddit_answered;
     let diagnostic = SourceDiagnostic {
         source,
         ok: !direct_unavailable,
@@ -1517,6 +1517,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reddit_optional_failures_preserve_only_valid_direct_answers() {
+        for failure in ["timeout", "web", "reddit_archive"] {
+            let failed = || {
+                Err(crate::error::LssError::Upstream {
+                    provider: failure.into(),
+                    message: String::new(),
+                })
+            };
+            assert!(keep_direct_empty(failed(), true).unwrap().is_empty());
+            assert!(keep_direct_empty(failed(), false).is_err());
+        }
+    }
+
+    #[test]
     fn reddit_fallback_keeps_leads_without_certifying_empty_or_complete_coverage() {
         for n in [0, 1] {
             for unavailable in [true, false] {
@@ -1529,7 +1543,7 @@ mod tests {
                     );
                     n
                 ];
-                let (leads, result) = report_hits("reddit".into(), hits, 1, unavailable);
+                let (leads, result) = report_hits("reddit".into(), hits, 1, !unavailable);
                 assert_eq!(leads.len(), n);
                 assert_eq!(result.hit_count, n);
                 assert_eq!(result.ok, !unavailable);
@@ -1836,6 +1850,34 @@ mod tests {
         let new = key(&filters, &suffix);
         cache::put_cached(&new, &seeded, 60);
         assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
+        // Seed both versions: the old producer treated web-only leads as direct coverage.
+        let mut example = seeded.clone();
+        example.diagnostics[0].source = "reddit".into();
+        example.diagnostics[0].ok = true;
+        example.diagnostics[0].error = None;
+        let reddit_opts = SearchOptions {
+            sources: vec!["reddit".into()],
+            ..Default::default()
+        };
+        for version in ["coverage-v1", "reddit-coverage-v2"] {
+            example.hits[0].title = version.into();
+            let parts = [
+                "map",
+                "reddit",
+                "12",
+                "",
+                r#"[[],[],null]"#,
+                "0",
+                "0",
+                "0",
+                version,
+                "3000",
+            ];
+            cache::put_cached(&cache::cache_key("reddit-direct", &parts), &example, 60);
+        }
+        let cached = meta_search("map", &cfg, None, &reddit_opts).await.unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.hits[0].title, "reddit-coverage-v2");
         let diag = &mut seeded.diagnostics[0];
         diag.ok = true;
         diag.error = None;
