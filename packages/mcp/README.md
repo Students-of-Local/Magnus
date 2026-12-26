@@ -18,6 +18,8 @@ cargo build --locked --release --bin lss
 node packages/mcp/dist/cli.js --compact --print-config
 ```
 
+In current source builds, `--print-config` makes relative executable paths such as `./ms` absolute. This lets the client start in another directory. A bare command like `ms` still uses the client’s PATH. Only use a name you trust. On Linux, the updated printer can also select the bundled executable when no path or Cargo build is available. It checks for the command above in the bundle’s `QUICKSTART.md` (up to 64 KiB). Keep the explicit path above for v0.4.0 or a modified bundle.
+
 To select a specific build, set `LSS_BIN` to its absolute path before printing. On Windows the executable is `lss.exe`. For a standalone SDK install use the installed `local-studio-search-mcp` entry point. Merge the printed entry into your client's `mcpServers`, restart it and list tools. The command leaves settings untouched. Regenerate paths after moving the installation. In v0.4.0, `lss setup --mcp` assumes a separate command on PATH. Use the Node command above for bundles and source builds.
 
 | Profile | What the client sees | First call |
