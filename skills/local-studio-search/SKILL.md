@@ -48,6 +48,8 @@ Check `failed`, `omitted` and source warnings when present. Retry a thin fast se
 3. When `next` is present, pass it as `cursor` with the same URL before opening another page. Note clipping, missing sources and uncertain dates.
 4. Cite the original URL, date or edition and the relevant passage, page or timestamp. Distinguish an index listing from a source you opened. Check disputed claims against an independent source. Report disagreements.
 
+For 1920 US census cards, `ms archive soundex PA T615 --json` sends the state series to Internet Archive and filters codes locally. Check every matching item. Use `ms archive frame ITEM COUNT` offline. Add exclusive `--after` and `--before` bounds only after reading all cards on a sorted image. Confirm names on the original schedule. Treat gaps as unknown.
+
 ## Work offline
 
 Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
