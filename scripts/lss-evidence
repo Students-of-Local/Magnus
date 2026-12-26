@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import closing, contextmanager
+from functools import partial
 import csv
 import hashlib
 import io
@@ -239,7 +240,14 @@ def tree(text):
         if level == 0:
             if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
                 require(key and body)
-                yield f"{key} {kind}", tree_body(body), key
+                # Use the unused, unindexed URL slot for local GEDCOM provenance.
+                # Display and FTS keep the original cleaned title and body. Only
+                # --relatives needs to know which lines were not exact pointers.
+                skip = [i for i, (n, _, tag, value) in enumerate(body)
+                        if n == "1" and tag in {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL"}
+                        and (not safe_id(value) or
+                             (i + 1 < len(body) and body[i + 1][2] in {"CONT", "CONC"}))]
+                yield f"{key} {kind}", tree_body(body), key, json.dumps(skip)
             if line == "0 TRLR":
                 require(next(lines, None) is None)
                 return
@@ -313,23 +321,48 @@ def local_rows(raw, fmt):
             start = end + 1
 
 
-def record_by_id(db, batch, key):
+def record_by_id(db, batch, key, exact_pointers=False):
     # Narrow candidates using the existing indexed title. The tokenizer
     # folds case and punctuation, so exact identity still needs both checks.
-    sql = "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
+    sql = "SELECT body,url FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
     params = [batch, key]
     words = re.findall("[A-Za-z0-9]+", key)
     if words:
         sql += " AND evidence MATCH ?"
         params.append('title:"' + " ".join(words) + '"')
     row = db.execute(sql, params).fetchone()
+    if row and exact_pointers:
+        if row[1] is None:
+            raise SystemExit("Check the LSS response. Reimport this GEDCOM before using --relatives.")
+        lines = row[0].split("\n")
+        for i in json.loads(row[1]):
+            require(type(i) is int and 0 < i < len(lines))
+            lines[i] = " ".join(lines[i].split(" ", 2)[:2]) + " [invalid pointer]"
+        return "\n".join(lines)
     return row[0] if row else None
 
 
 POINTERS = {"FAMC": "FAM", "FAMS": "FAM", "SOUR": "SOUR", "NOTE": "NOTE", "SNOTE": "SNOTE"}
 
 
-def follow_links(db, result):
+def edges(parent, body, relatives):
+    targets, level = POINTERS, r"[1-9][0-9]?"
+    if relatives:
+        level = "1"
+        header = body.partition("\n")[0]
+        if header == f"0 {parent} INDI":
+            targets = {"FAMC": "FAM", "FAMS": "FAM"}
+        elif header == f"0 {parent} FAM":
+            targets = {"HUSB": "INDI", "WIFE": "INDI", "CHIL": "INDI"}
+        else:
+            return
+    for line in body.split("\n") if relatives else body.splitlines():
+        match = re.fullmatch(rf"{level} ([A-Z]+) ({XREF})", line)
+        if match and match[1] in targets and safe_id(match[2]):
+            yield match[1], match[2], targets[match[1]]
+
+
+def follow_links(db, result, relatives, lookup):
     result.update(linked=[], more=False)
     require(len(encode(result)) <= MAX_OUTPUT)
     if not result["record"]:
@@ -338,20 +371,23 @@ def follow_links(db, result):
     queue = [(result["locator"], result["record"], 0)]
     while queue:
         parent, body, depth = queue.pop(0)
-        for line in body.splitlines():
-            match = re.fullmatch(rf"[1-9][0-9]? ([A-Z]+) ({XREF})", line)
-            if not match:
-                continue
-            tag, target = match.groups()
-            if tag not in POINTERS or target in seen or not safe_id(target):
+        for tag, target, expected in edges(parent, body, relatives):
+            if target in seen:
                 continue
             if depth == 2 or len(result["linked"]) == 8:
                 result["more"] = True
                 return
             seen.add(target)
-            record = record_by_id(db, result["batch"], target)
-            if record and record.splitlines()[0].split()[:3] != ["0", target, POINTERS[tag]]:
-                record = None
+            record = None
+            if not (relatives and target == "@VOID@"):
+                record = lookup(db, result["batch"], target)
+            if record:
+                if relatives:
+                    valid = record.partition("\n")[0] == f"0 {target} {expected}"
+                else:
+                    valid = record.splitlines()[0].split()[:3] == ["0", target, expected]
+                if not valid:
+                    record = None
             result["linked"].append({"from": parent, "tag": tag, "locator": target, "record": record})
             if len(encode(result)) > MAX_OUTPUT:
                 result["linked"].pop()
@@ -361,13 +397,14 @@ def follow_links(db, result):
                 queue.append((target, record, depth + 1))
 
 
-def show(path, batch, key, follow=False):
+def show(path, batch, key, follow=False, relatives=False):
     require(safe_id(key))
     with open_db(path, False, True) as db:
         # A concurrent batch replacement must not mix two versions of a tree.
-        result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=record_by_id(db, batch, key))
-        if follow:
-            follow_links(db, result)
+        lookup = partial(record_by_id, exact_pointers=True) if relatives else record_by_id
+        result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=lookup(db, batch, key))
+        if follow or relatives:
+            follow_links(db, result, relatives, lookup)
         return result
 
 
@@ -410,11 +447,11 @@ def replace(path, label, fmt=None):
     records = []
     if fmt:
         total = 0
-        for title, body, locator in local_rows(raw, fmt):
+        for title, body, locator, *meta in local_rows(raw, fmt):
             size = len(encode(body))
             total += size
             require(size <= 12 * 1024 and total <= 16 * 1024 * 1024 and len(records) < 20000)
-            records.append((fmt, None, title, body, locator, label))
+            records.append((fmt, meta[0] if meta else None, title, body, locator, label))
         require(records)
     else:
         for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
@@ -442,7 +479,7 @@ def match_query(text, exact, near=None):
     return phrase if exact else " AND ".join(f'"{w}"' for w in terms)
 
 
-EXCERPT = "source,url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
+EXCERPT = "source,CASE WHEN source='gedcom' THEN NULL ELSE url END AS url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
 
 
 def page_start(local, order, after):
@@ -644,10 +681,12 @@ def main():
     load.add_argument("--format", choices=LOCAL, required=True)
     page = actions.add_parser("show-page", help="reopen cleaned local page text using a hit's page_ref")
     page.add_argument("ref")
-    exact = actions.add_parser("show", help="open a GEDCOM record by tree batch and exact ID")
+    exact = actions.add_parser("show", allow_abbrev=False, help="open a GEDCOM record by tree batch and exact ID")
     exact.add_argument("batch")
     exact.add_argument("id")
-    exact.add_argument("--follow", action="store_true", help="include linked families, citations and notes")
+    links = exact.add_mutually_exclusive_group()
+    links.add_argument("--relatives", action="store_true", help="include people and families linked in this tree")
+    links.add_argument("--follow", "--f", "--fo", "--fol", "--foll", "--follo", action="store_true", help="include linked families, citations and notes")
     actions.add_parser(
         "search-stream", help="query private records over a pipe, one JSON object per line",
         description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "
@@ -688,7 +727,7 @@ def main():
                 result = read_page(db, page_key(a.ref), a.ref)
         elif a.action == "show":
             require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", a.batch) and clean(a.batch) == a.batch)
-            result = show(a.db, a.batch, a.id, a.follow)
+            result = show(a.db, a.batch, a.id, a.follow, a.relatives)
         else:
             result = replace(a.db, a.batch, getattr(a, "format", None))
         output = encode(result)
