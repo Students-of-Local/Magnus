@@ -2004,6 +2004,18 @@ test("offline audit locates possible disclosures without repeating any input", {
   assert.equal(run("a".repeat(65536)).lines,1);
   for (const invalid of [row+"\n{",row+"\n\n", '{"a":1,"\\u0061":2}',nested(33),'{"x":"\\ud800"}',"NaN","1e999"]) run(invalid,args,true);
   for (const input of ["",Buffer.from([0xff]),"x".repeat(65537)]) run(input,[],true);
+  assert.equal(run("ＡＰＩ＿ＫＥＹ=CANARY").flagged,1);
+  assert.equal(run('{"\\uff21\\uff30\\uff29\\uff3f\\uff2b\\uff25\\uff39":"CANARY"}',args).flagged,1);
+  assert.equal(run('{"time per token":"2.5 s"}',args).flagged,0);
+  assert.equal(run('{"time per token":"2.5 s secret=CANARY"}',args).flagged,1);
+  const stream = Buffer.alloc(64 * 1024 * 1024 + 1, 46);
+  stream.write("token=CANARY ");
+  for (let i=65535; i<stream.length; i+=65536) stream[i]=10;
+  assert.equal(run(stream.subarray(0,-1)).lines,1024);
+  run(stream,[],true);
+  const linesAtLimit="token=CANARY\n"+"\n".repeat(499999);
+  assert.equal(run(linesAtLimit).flagged,1);
+  run(linesAtLimit+"\n",[],true);
   run(row,["private-value"],true);
 });
 

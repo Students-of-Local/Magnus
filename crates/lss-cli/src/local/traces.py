@@ -71,6 +71,8 @@ SIGNED = re.compile(r"(?i)[?&](?:signature|sig|x-amz-signature|access_token|auth
 def audit_text(value, signals):
     # On ASCII input, skip expensive regex scans only when a required literal is
     # absent. Use the full Unicode patterns for non-ASCII case and whitespace.
+    if not value.isascii():
+        value = unicodedata.normalize("NFKC", value)
     lower = value.lower() if value.isascii() else None
     if lower is None:
         value.encode("utf-8", errors="strict")  # Reject decoded lone surrogates.
@@ -92,7 +94,11 @@ def audit_value(value, signals, depth=0):
         require(depth < 32)
         if isinstance(value, dict):
             for key, child in value.items():
-                audit_text(key + "=", signals)
+                timing = (isinstance(child, str) and key.lower() in
+                          ("time per token", "time to first token", "latency per token") and
+                          TIMING.fullmatch("token=" + child.strip()))
+                if not timing:
+                    audit_text(key + "=", signals)
                 audit_value(child, signals, depth + 1)
         else:
             for child in value:
@@ -114,7 +120,7 @@ def audit(args):
         signals = set()
         if args:
             audit_value(json.loads(text, object_pairs_hook=unique), signals)
-        else:
+        elif text.strip():
             audit_text(text, signals)
         if signals:
             flagged += 1

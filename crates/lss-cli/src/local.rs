@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, clap::ValueEnum)]
 pub enum Tool {
-    /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Returns line numbers only.
+    /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Match an image inside a PDF or EPUB. Needs NumPy, OpenCV and Poppler for PDF.
     Book,
