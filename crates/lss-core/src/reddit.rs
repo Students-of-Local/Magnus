@@ -110,16 +110,15 @@ pub(crate) async fn search_with_coverage(
             norm_sort,
             limit,
             &cfg.reddit.user_agent,
+            answered,
         ),
     )
     .await
     {
         Ok(Ok(posts)) if !posts.is_empty() => {
-            *answered = true;
             return Ok(response("reddit_rss", posts, notes));
         }
         Ok(Ok(_)) => {
-            *answered = true;
             notes.push("Reddit RSS returned 0 posts".to_string());
         }
         Ok(Err(e)) => notes.push(format!("Reddit RSS unavailable: {e}")),
@@ -759,6 +758,7 @@ async fn search_reddit_rss(
     sort: &str,
     limit: usize,
     user_agent: &str,
+    answered: &mut bool,
 ) -> Result<Vec<RedditPost>> {
     pace_host("old.reddit.com", REDDIT_PACING, REDDIT_MAX_WAIT).await?;
     let url = match subreddit {
@@ -772,10 +772,15 @@ async fn search_reddit_rss(
         ),
     };
     let xml = fetch_reddit_rss_xml(client, &url, user_agent).await?;
-    parse_search_feed(&xml, subreddit, limit)
+    parse_search_feed(&xml, subreddit, limit, answered)
 }
 
-fn parse_search_feed(xml: &str, subreddit: Option<&str>, limit: usize) -> Result<Vec<RedditPost>> {
+pub(crate) fn parse_search_feed(
+    xml: &str,
+    subreddit: Option<&str>,
+    limit: usize,
+    answered: &mut bool,
+) -> Result<Vec<RedditPost>> {
     let invalid = || LssError::Parse {
         source_name: "reddit_rss".into(),
         message: "Invalid search feed".into(),
@@ -811,6 +816,8 @@ fn parse_search_feed(xml: &str, subreddit: Option<&str>, limit: usize) -> Result
     {
         return Err(invalid());
     }
+    // Record a valid answer before starting any optional fallback.
+    *answered = true;
     Ok(posts)
 }
 
@@ -1404,15 +1411,6 @@ mod tests {
 
     #[test]
     fn direct_empty_requires_a_real_feed() {
-        assert!(
-            super::parse_search_feed(
-                r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>search</title><id>search/foo</id><updated>2026-12-24T21:30:00Z</updated></feed>"#,
-                None,
-                5
-            )
-            .unwrap()
-            .is_empty()
-        );
         for invalid in [
             "<html>blocked</html>",
             "<feed>",
@@ -1422,7 +1420,9 @@ mod tests {
             r#"<feed xmlns="http://www.w3.org/2005/Atom"/>"#,
             "",
         ] {
-            assert!(super::parse_search_feed(invalid, None, 5).is_err());
+            let mut answered = false;
+            assert!(super::parse_search_feed(invalid, None, 5, &mut answered).is_err());
+            assert!(!answered);
         }
     }
 

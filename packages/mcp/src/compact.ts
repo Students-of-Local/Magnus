@@ -286,7 +286,7 @@ async function legal(client: LssClient, kind: "law" | "licenses", query: string)
 function redditRequest(query: string) {
   const scope = /^r\/([a-z0-9_]{2,21})\s+(.+)$/i.exec(query);
   const words = (scope?.[2] ?? query).trim();
-  if (/(?:^|[^\p{L}\p{N}_])r\s*[\\/]|--(?:private|tor)\b|\bprivate\s*:/iu.test(words.normalize("NFKC").replace(/\p{Cf}/gu, "")) || words.startsWith("-") ||
+  if (/(?:^|[^\p{L}\p{N}_])r\s*[\\/]|--(?:private|tor)\b|\b(?:private|reddit)\s*:|[\[({<]\s*private\b/iu.test(words.normalize("NFKC").replace(/\p{Cf}/gu, "")) || words.startsWith("-") ||
       !(scope && words === "*") && !/[\p{L}\p{N}]/u.test(words)) return;
   const sub = scope?.[1]?.toLowerCase();
   return { words, sub, source: sub ? "reddit:" + sub : "reddit" };
@@ -294,8 +294,14 @@ function redditRequest(query: string) {
 
 function redditRoute(url: string, source: string, meta: Record<string, unknown> | undefined,
                      request: NonNullable<ReturnType<typeof redditRequest>>) {
-  const thread = /^https:\/\/(?:(?:www|old|new|np)\.)?reddit\.com\/r\/([a-z0-9_]{2,21})\/comments\/[a-z0-9]{2,12}(?:\/[a-z0-9_-]*)*\/?$/i.exec(url);
+  const thread = /^https:\/\/(?:(?:www|old|new|np)\.)?reddit\.com\/r\/([a-z0-9_]{2,21})\/comments\/[a-z0-9]{2,12}(?:\/([^\s?#\\]*))?$/i.exec(url);
   if (!thread) return;
+  // Decode each segment once. Encoded separators and traversal must stay invalid.
+  try {
+    for (const part of (thread[2] ?? "").split("/")) {
+      if (!/^[\p{L}\p{M}\p{N}\p{So}_-]*$/u.test(decodeURIComponent(part))) return;
+    }
+  } catch { return; }
   const sub = thread[1]!.toLowerCase();
   if (request.sub && sub !== request.sub) return;
   if (source === "reddit:" + sub && meta?.archive === "Arctic Shift") {
@@ -312,7 +318,7 @@ export function compactTools(server: McpServer, client: LssClient) {
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("reddit: topic or r/name words. prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("reddit: [r/name] topic. prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");

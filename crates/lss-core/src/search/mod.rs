@@ -1518,22 +1518,41 @@ mod tests {
 
     #[test]
     fn reddit_optional_failures_preserve_only_valid_direct_answers() {
+        let mut answered = false;
+        let empty = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>search</title><id>search/foo</id><updated>2026-12-24T21:30:00Z</updated></feed>"#;
+        assert!(
+            reddit::parse_search_feed(empty, None, 5, &mut answered)
+                .unwrap()
+                .is_empty()
+        );
         for failure in ["timeout", "web", "reddit_archive"] {
-            let failed = || {
-                Err(crate::error::LssError::Upstream {
-                    provider: failure.into(),
-                    message: String::new(),
-                })
-            };
-            assert!(keep_direct_empty(failed(), true).unwrap().is_empty());
-            assert!(keep_direct_empty(failed(), false).is_err());
+            let failed = Err(crate::error::LssError::Upstream {
+                provider: failure.into(),
+                message: String::new(),
+            });
+            let hits = keep_direct_empty(failed, answered).unwrap();
+            let (leads, report) = report_hits("reddit".into(), hits, 1, answered);
+            assert!(leads.is_empty() && report.ok);
         }
+        // A subsequent invalid feed must not invalidate an earlier valid OAuth answer.
+        assert!(reddit::parse_search_feed("<html/>", None, 5, &mut answered).is_err());
+        assert!(answered);
     }
 
     #[test]
     fn reddit_fallback_keeps_leads_without_certifying_empty_or_complete_coverage() {
         for n in [0, 1] {
             for unavailable in [true, false] {
+                let mut answered = false;
+                let feed = if unavailable {
+                    "<html/>"
+                } else {
+                    r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>search</title><id>search/abc</id><updated>2026-12-24T21:30:00Z</updated></feed>"#
+                };
+                assert_eq!(
+                    reddit::parse_search_feed(feed, None, 5, &mut answered).is_err(),
+                    unavailable
+                );
                 let hits = vec![
                     mk_hit(
                         "thread",
@@ -1543,7 +1562,12 @@ mod tests {
                     );
                     n
                 ];
-                let (leads, result) = report_hits("reddit".into(), hits, 1, !unavailable);
+                let (leads, result) = report_hits(
+                    "reddit".into(),
+                    keep_direct_empty(Ok(hits), answered).unwrap(),
+                    1,
+                    answered,
+                );
                 assert_eq!(leads.len(), n);
                 assert_eq!(result.hit_count, n);
                 assert_eq!(result.ok, !unavailable);

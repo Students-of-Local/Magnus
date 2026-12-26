@@ -2248,7 +2248,8 @@ test("compact Reddit search scopes public leads and reports incomplete coverage"
   for (const query of ["r/", "r/a idea", "r/one/two idea", "r/rust", "r/rust r/js parser",
       "r/rust -test", "r/rust !!!", "/r/test posts", "r/rust --private code", "--private topic", "private: data", "r/rust private: data",
       "[private: client acquisition]", "(r/rust) async traits", "r/rust [--private] hello", "x: r /rust help",
-      "[PRIVATE : avoid]", "r/rust (r/js)", "http://reddit.com/r/rust", "a (--tor) question"]) {
+      "[private] client acquisition", "reddit:rust async traits", "r/rust [private] a", "r/rust reddit:other a",
+      "(PRIVATE) query", "［ＰＲＩＶＡＴＥ］ client", "reddit :rust help", "[PRIVATE : avoid]", "r/rust (r/js)", "http://reddit.com/r/rust", "a (--tor) question"]) {
     await run(query, true);
   }
   assert.equal(calls.length, 0);
@@ -2264,6 +2265,18 @@ test("compact Reddit search scopes public leads and reports incomplete coverage"
   const partial = await run("async");
   assert.deepEqual(partial.failed, ["reddit"]);
   assert.deepEqual(partial.hits.map(h=>[h.url,h.route]), [[url,"web_index"]]);
+  const international = "https://www.reddit.com/r/france/comments/abc123/caf%C3%A9/";
+  const unsafe = ["%2fadmin", "path%5c", "%2e%2e", "%252f", "%00", "%x0", "%ff", "hey%23x"];
+  response.hits = [{...hit, url:international}, ...unsafe.map(slug => ({...hit, url:url+slug+"/"}))];
+  assert.deepEqual((await run("café")).hits.map(h=>h.url), [international]);
+  response.hits = Array.from({length:6}, (_,i) => ({ ...hit, title:"新".repeat(200), snippet:"田".repeat(240),
+    url:url+"%C3%A9".repeat(140)+i+"/" }));
+  const large = await run("café");
+  assert.ok(large.hits.length && large.omitted > 0);
+  assert.equal(large.hits.length + large.omitted, 6);
+  assert.deepEqual(large.failed, ["reddit"]);
+  response = {hits:[{...hit,url:international,meta:{reddit_mode:"reddit_rss"}}],diagnostics:[{source:"reddit",ok:true}]};
+  assert.deepEqual((await run("café")).hits.map(h=>[h.url,h.route]), [[international,"reddit_rss"]]);
   const source = "reddit:rust";
   const sample = { ...hit, source, meta:{archive:"Arctic Shift"} };
   response.hits = [sample];
