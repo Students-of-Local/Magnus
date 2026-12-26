@@ -49,3 +49,20 @@ Try alternate terms, names, languages, dates, indexes or manual inspection. Log 
 - Use `cites` or `relates` for any card. Only a question, hypothesis or theory can be the target of `supports` or `challenges`. Only tasks may use `depends` to point to tasks. Each search needs query text, source and scope, a status of `hits`, `no_hits`, `blocked` or `partial` and an `investigates` link to a question.
 - Filter with `--kind`, `--owner`, `--label`, `--status` and substring `--query` over text, term and citation. Matching uses NFKC and case folding. IDs are exact. `--near ID` walks both ways from the ID for one hop by default, with `--hops` from 0 to 4. Links retain direction.
 - Input is limited to 8 MiB, 20,000 lines and 8 KiB per line. JSON has a 32 KiB limit. Follow `next_offset` with `--offset` on the same inputs. JSON, incoming edges and HTML pages allow `--limit` from 1 to 50. HTML links stay on the page. The full filtered `--dataset` export allows 16 MiB and wraps each card with `outside` if an outbound link leaves the selection. Keep originals for replay.
+
+## Gather leads from a report
+
+Pipe one UTF-8 transcription to `report`. Supply the ID of an existing question and a fresh run ID. Only combine complete contributions. A successful import emits a search card plus up to 50 unverified hints. Each hint cites its search and links to its question. Check the original before creating an evidence or definition card. Confirm the definition in an independent source or repeat the search under another documented definition.
+
+~~~bash
+set -euo pipefail
+umask 077
+ms local board report --question q1 --run r2 --source "Annual report 2024" --owner archive --query "repeat appointments" < report.txt > second.jsonl
+cat desk.jsonl archive.jsonl second.jsonl | ms local board gaps
+~~~
+
+Use fresh filenames. Make sure the input and the output belong in a private workspace. The query and labels are visible in process arguments. The log includes a SHA-256 digest of the exact input bytes. It counts matching lines, including matches omitted from the hints. Pages and physical lines start at one. LF, CR and CRLF each count as one line break. A form feed starts another page. A single final form feed terminates the last page. Page positions in text can differ from printed labels.
+
+Matching uses a literal substring within a single line. Both the query and the text ignore soft hyphens and collapse tabs and Unicode spaces before NFKC normalization and case folding. Only the first 50 matching lines qualify for hints. Lines over 3,000 cleaned UTF-8 bytes still count toward that limit but produce no hint. Empty input, a blank page or any omitted match marks the log partial. Check missing scans, OCR mistakes, alternate languages and phrases split across lines. No matches applies only to that text and wording.
+
+Supply at most 8 MiB, 20,000 pages and 250,000 line breaks. Use at most 48 characters for the run ID, 200 for owner and query and 512 for source. Control characters outside the supported whitespace, colliding IDs and cards larger than 8 KiB fail the entire command. Keep the original graph and resulting input within the board limits.
