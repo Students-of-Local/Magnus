@@ -265,6 +265,7 @@ with tempfile.TemporaryDirectory() as d:
     sentence = "Statement with a long source name. " * 4 + "Four other residents."
     assert board([q, dict(ev, text=sentence)], "show", "--html").count(sentence.encode()) == 2
     assert b'Supported by</b><a href="#c-e2">' in html and b'Challenged by</b><a href="#c-e">' in html
+    assert b'challenges</b><a href="#c-q">' in html and b'investigates</b><a href="#c-q">' in html
     assert b'No search logged' in html and b'No hits in checked scope' in html
     assert b'Search (blocked)' in html and b'href="#top"' in html
     ids = re.findall(b' id="([^"]+)"', html)
@@ -282,7 +283,12 @@ with tempfile.TemporaryDirectory() as d:
     page1 = board([q, ev], "show", "--limit", "1", "--html")
     assert b"another page" in page1 and b'href="#c-q"' not in page1
     page2 = board([q, ev], "show", "--offset", "1", "--html")
-    assert b"1 more incoming" in page2 and b'href="#c-e"' not in page2
+    assert b"1 more incoming on another page" in page2 and b'href="#c-e"' not in page2
+    record = dict(ev, id="x", owner="A", links=[dict(rel="supports", to="q")])
+    mixed = board([q, record, dict(record, id="y", owner="B")],
+                  "show", "--owner", "A", "--limit", "1", "--html")
+    assert b"1 more incoming on another page" in mixed and b"1 more incoming outside filter" in mixed
+    assert b"#c-x" not in mixed and b"#c-y" not in mixed and b"register" not in mixed
     bundle = board(cards, "show", "--kind", "evidence", "--dataset")
     assert bundle == board(cards[::-1], "show", "--kind", "evidence", "--dataset")
     assert list(map(json.loads, bundle.splitlines())) == [

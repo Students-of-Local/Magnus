@@ -131,12 +131,8 @@ def page(rows, options):
     return result
 
 
-def html(result, selected):
+def html(result, selected, backlinks):
     visible = {r["card"]["id"]: r for r in result["items"]}
-    back = defaultdict(list)
-    for key, row in visible.items():
-        for edge in row["card"].get("links", []):
-            back[edge["to"]].append((edge["rel"], key))
 
     def title(c):
         if c["kind"] == "definition":
@@ -232,10 +228,18 @@ footer{margin-top:16px}footer a{float:right}footer:after{content:"";display:bloc
             parts.append('<ul>')
             for edge in c.get("links", []):
                 parts.append(f'<li><b>{edge["rel"]}</b>{ref(edge["to"])}</li>')
-            for rel, origin in sorted(back[key], key=lambda e: e[0] not in ("supports", "challenges")):
+            here = []
+            hidden = Counter()
+            for edge in backlinks[key]:
+                origin = edge["from"]
+                if origin in visible:
+                    here.append((edge["rel"], origin))
+                else:
+                    hidden["on another page" if origin in selected else "outside filter"] += 1
+            for rel, origin in sorted(here, key=lambda e: e[0] not in ("supports", "challenges")):
                 parts.append(f'<li><b>{incoming[rel]}</b>{ref(origin)}</li>')
-            if absent := row["inbound"] - len(back[key]):
-                parts.append(f'<li>{absent} more incoming outside this view</li>')
+            for scope, amount in hidden.items():
+                parts.append(f'<li>{amount} more incoming {scope}</li>')
             parts.append(f'</ul><footer><a href="#top">Overview ↑</a>#{key} · {escape(c["owner"])}</footer></article>')
         parts.append('</div>')
     return "".join(parts + ["</main></html>\n"]).encode()
@@ -387,7 +391,7 @@ def run():
             row["coverage"] = coverage(cards, incoming[key])
         rows.append(row)
     result = page(rows, a)
-    return html(result, selected) if a.html else encode(result)
+    return html(result, selected, incoming) if a.html else encode(result)
 
 
 if __name__ == "__main__":
