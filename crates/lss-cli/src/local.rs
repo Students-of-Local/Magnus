@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
-    /// Join research cards from JSON Lines stdin. Use show or gaps.
+    /// Read research cards with show or gaps. Collect report text with report.
     Board,
     /// Match an image inside a PDF or EPUB. Needs NumPy, OpenCV and Poppler for PDF.
     Book,
@@ -120,6 +120,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     #[cfg(not(unix))]
     if let Ok(status) = cmd.status() {
         return status.code().unwrap_or(2);
+    }
+    if matches!(tool, Tool::Board) {
+        eprintln!("Check LSS_LOCAL_PYTHON and Python 3.11+.");
+        return 2;
     }
     error()
 }

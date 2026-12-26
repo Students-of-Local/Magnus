@@ -173,8 +173,66 @@ class Parser(argparse.ArgumentParser):
         raise ValueError
 
 
+def report():
+    import hashlib
+
+    p = Parser(description="Collect matching text lines as unverified hints.", allow_abbrev=False)
+    for opt in ("question", "run", "source", "owner", "query"):
+        p.add_argument("--" + opt, required=True)
+    a = p.parse_args(sys.argv[2:])
+    a.query = a.query.replace("\u00ad", "")
+    name(a.question)
+    name(a.run)
+    require(a.run != a.question and len(a.run) <= 48)
+    require(len(a.owner) <= 200 and len(a.query) <= 200 and len(a.source) <= 512)
+    require(all(v.isprintable() and v.strip() for v in (a.owner, a.source, a.query)))
+    token = norm(" ".join(a.query.split()))
+    require(token)
+    raw = sys.stdin.buffer.read((8 << 20) + 1)
+    require(0 < len(raw) <= 8 << 20)
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").removesuffix("\f")
+    require(text.count("\f") < 20000 and text.count("\n") <= 250000)
+    hits, count, partial = [], 0, False
+    for n, page_text in enumerate(text.split("\f"), 1):
+        readable = False
+        for i, line in enumerate(page_text.split("\n"), 1):
+            require(len(line) <= 65536)
+            line = line.replace("\u00ad", "").replace("\t", " ").replace("\u00a0", " ")
+            require(line.isprintable() or not line)
+            clean = " ".join(line.split())
+            if not clean:
+                continue
+            readable = True
+            if token not in norm(clean):
+                continue
+            count += 1
+            if len(hits) == 50 or len(clean.encode()) > 3000:
+                partial = True
+                continue
+            key = f"{a.run}.{n}.{i}"
+            require(key != a.question)
+            hits.append(dict(id=key, kind="hint", owner=a.owner, text=clean, labels=["unverified"],
+                             source=a.source, locator=f"page {n}, line {i}",
+                             links=[dict(rel="cites", to=a.run), dict(rel="relates", to=a.question)]))
+        partial |= not readable
+    scope = f"{n} text pages, {count} matching lines, {len(hits)} supplied, SHA-256 {hashlib.sha256(raw).hexdigest()}"
+    log = dict(id=a.run, owner=a.owner, kind="search", source=a.source, locator=scope, text=a.query,
+               status="partial" if partial else "hits" if count else "no_hits",
+               links=[dict(rel="investigates", to=a.question)])
+    out = bytearray()
+    for card in [log, *hits]:
+        validate(card)
+        row = encode(card)
+        require(len(row) <= 8192)
+        out.extend(row)
+    return out
+
+
 def run():
-    p = Parser(description=__doc__, allow_abbrev=False)
+    require(not sys.stdin.isatty())
+    if sys.argv[1:2] == ["report"]:
+        return report()
+    p = Parser(description=__doc__, epilog="Use report --help to collect hints.", allow_abbrev=False)
     p.add_argument("view", choices=["show", "gaps"], nargs="?", default="show")
     for arg in ("kind", "owner", "label", "status", "query", "near", "backlinks"):
         p.add_argument("--" + arg)
@@ -187,7 +245,6 @@ def run():
     a = p.parse_args()
     require(a.limit is None or a.limit > 0)
     require(a.hops is None or a.near is not None)
-    require(not sys.stdin.isatty())
     cards, incoming = read(sys.stdin.buffer)
     if a.backlinks is not None:
         require(a.backlinks in cards and not a.dataset and not a.html and a.view == "show")
