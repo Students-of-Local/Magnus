@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import closing, contextmanager
+from functools import partial
 import csv
 import hashlib
 import io
@@ -221,6 +222,9 @@ def tree_body(parts):
                 value = "[redacted]"
             elif value and not safe_id(value):
                 value = clean(value)
+                # Never turn an invalid reference into an exact ID by cleaning it.
+                if tag in {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL"} and safe_id(value):
+                    value = "[invalid pointer]"
             lines.append(" ".join(p for p in (level, key, tag, value) if p))
         start = end
     return "\n".join(lines)
@@ -239,7 +243,8 @@ def tree(text):
         if level == 0:
             if kind in {"INDI", "FAM", "SOUR", "NOTE", "SNOTE"}:
                 require(key and body)
-                yield f"{key} {kind}", tree_body(body), key
+                # Parenthesized types distinguish pointer-checked imports. FTS tokens stay the same.
+                yield f"{key} ({kind})", tree_body(body), key
             if line == "0 TRLR":
                 require(next(lines, None) is None)
                 return
@@ -313,16 +318,18 @@ def local_rows(raw, fmt):
             start = end + 1
 
 
-def record_by_id(db, batch, key):
+def record_by_id(db, batch, key, exact_pointers=False):
     # Narrow candidates using the existing indexed title. The tokenizer
     # folds case and punctuation, so exact identity still needs both checks.
-    sql = "SELECT body FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
+    sql = "SELECT body,title FROM evidence WHERE source='gedcom' AND batch=? AND locator=?"
     params = [batch, key]
     words = re.findall("[A-Za-z0-9]+", key)
     if words:
         sql += " AND evidence MATCH ?"
         params.append('title:"' + " ".join(words) + '"')
     row = db.execute(sql, params).fetchone()
+    if row and exact_pointers and row[1] not in {f"{key} ({t})" for t in ("FAM", "INDI", "SOUR", "NOTE", "SNOTE")}:
+        raise SystemExit("Check the LSS response. Reimport this GEDCOM before using --relatives.")
     return row[0] if row else None
 
 
@@ -346,7 +353,7 @@ def edges(parent, body, relatives):
             yield match[1], match[2], targets[match[1]]
 
 
-def follow_links(db, result, relatives=False):
+def follow_links(db, result, relatives, lookup):
     result.update(linked=[], more=False)
     require(len(encode(result)) <= MAX_OUTPUT)
     if not result["record"]:
@@ -364,7 +371,7 @@ def follow_links(db, result, relatives=False):
             seen.add(target)
             record = None
             if not (relatives and target == "@VOID@"):
-                record = record_by_id(db, result["batch"], target)
+                record = lookup(db, result["batch"], target)
             if record:
                 if relatives:
                     valid = record.partition("\n")[0] == f"0 {target} {expected}"
@@ -385,9 +392,10 @@ def show(path, batch, key, follow=False, relatives=False):
     require(safe_id(key))
     with open_db(path, False, True) as db:
         # A concurrent batch replacement must not mix two versions of a tree.
-        result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=record_by_id(db, batch, key))
+        lookup = partial(record_by_id, exact_pointers=True) if relatives else record_by_id
+        result = dict(safety_notice=NOTICE, batch=batch, locator=key, record=lookup(db, batch, key))
         if follow or relatives:
-            follow_links(db, result, relatives)
+            follow_links(db, result, relatives, lookup)
         return result
 
 
@@ -669,7 +677,7 @@ def main():
     exact.add_argument("id")
     links = exact.add_mutually_exclusive_group()
     links.add_argument("--relatives", action="store_true", help="include people and families linked in this tree")
-    links.add_argument("--follow", action="store_true", help="include linked families, citations and notes")
+    links.add_argument("--follow", "--f", "--fo", "--fol", "--foll", "--follo", action="store_true", help="include linked families, citations and notes")
     actions.add_parser(
         "search-stream", help="query private records over a pipe, one JSON object per line",
         description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "

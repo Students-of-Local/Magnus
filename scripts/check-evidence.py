@@ -473,6 +473,21 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         item, = self.cli("show", "tree", "@F@", "--relatives")["linked"]
         self.assertIsNone(item["record"])
 
+    def test_relatives_require_exact_original_pointers(self):
+        raw = "0 HEAD\n0 @F@ FAM\n1 CHIL @I\u200b1@\n0 @I1@ INDI\n1 NAME Unrelated\n0 TRLR"
+        self.load("gedcom", raw.encode())
+        self.assertEqual(self.cli("show", "tree", "@F@", "--relatives")["linked"], [])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE evidence SET title='@F@ FAM',body=? WHERE locator='@F@'",
+                       ("0 @F@ FAM\n1 CHIL @I1@",))
+        self.assertIn("Reimport", self.cli("show", "tree", "@F@", "--relatives", ok=False).decode())
+        self.assertIn("CHIL", self.cli("show", "tree", "@F@", "--fol")["record"])
+        self.cli("show", "tree", "@F@", "--rel", ok=False)
+        raw = b"0 HEAD\n0 @I@ INDI\n1 FAMC @C@\n1 FAMS @S@\n0 @C@ FAM\n1 CHIL @I@\n0 @S@ FAM\n1 HUSB @I@\n0 TRLR"
+        self.load("gedcom", raw)
+        self.assertEqual([r["tag"] for r in self.cli("show", "tree", "@I@", "--relatives")["linked"]],
+                         ["FAMC", "FAMS"])
+
     def test_relatives_enforce_limits(self):
         root = "0 HEAD\n0 @F@ FAM\n"
         self.load("gedcom", (root + "".join(f"1 CHIL @I{i}@\n" for i in range(9)) + "0 TRLR").encode())
