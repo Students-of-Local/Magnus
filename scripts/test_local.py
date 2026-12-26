@@ -199,4 +199,92 @@ with tempfile.TemporaryDirectory() as d:
     collect("link", raw, fail=True)
     collect("study", raw, fail=True)
     assert not (root / "absent").exists() and (root/"study").read_bytes() == (root/"copy").read_bytes()
+
+    def board(data, *options, fail=False):
+        if isinstance(data, list):
+            data = b"".join(json.dumps(c).encode() + b"\n" for c in data)
+        run = subprocess.run([binary, "local", "board", *options], cwd=root, input=data,
+                             env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
+                             timeout=10, capture_output=True)
+        assert bool(run.returncode) == fail, run
+        assert run.stderr == (diagnostic if fail else b""), run
+        if fail:
+            assert not run.stdout
+        elif "--dataset" in options or "--html" in options:
+            return run.stdout
+        else:
+            assert len(run.stdout) <= 32768
+            return json.loads(run.stdout)
+
+    import pty
+    diagnostic = b"Check board options, limits, card fields and references.\n"
+    master, slave = pty.openpty()
+    try:
+        script = Path(__file__).resolve().parent / "lss-board"
+        for cmd in ([binary, "local", "board"], [sys.executable, "-I", script]):
+            r = subprocess.run(cmd, stdin=slave, cwd=root, capture_output=True,
+                               env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), timeout=5)
+            assert r.returncode == 2 and not r.stdout and r.stderr == diagnostic, r
+    finally:
+        os.close(master)
+        os.close(slave)
+
+    q = dict(id="q", kind="question", text="Match?", owner="A")
+    log = dict(id="s", kind="search", owner="B", source="Index", locator="p. 8", text="name",
+               status="blocked", links=[dict(rel="investigates", to="q")])
+    ev = dict(id="e", kind="evidence", text="</p><script>", owner="B", source="register",
+              locator="row 2", links=[dict(rel="challenges", to="q")])
+    cards = [q, dict(q, id="n"), dict(q, id="u"), dict(q, id="l"), ev, log,
+             dict(log, id="l1", links=[dict(rel="investigates", to="l")]),
+             dict(log, id="n1", status="no_hits", links=[dict(rel="investigates", to="n")]),
+             dict(log, id="s2", status="hits"), dict(log, id="s3", status="no_hits"),
+             dict(ev, id="e2", links=[dict(rel="supports", to="q")])]
+    gaps = board(cards + [dict(q, id="b", owner="B")], "gaps", "--owner", "a")
+    assert gaps == board(cards[::-1] + [q], "gaps")
+    stats = [row["coverage"] for row in gaps["items"]]
+    assert [r["state"] for r in stats] == ["limited_attempts", "no_hits_in_scope", "hits_to_assess", "unsearched"]
+    assert stats[2]["supports"] == stats[2]["challenges"] == stats[2]["incomplete"] == 1
+    assert board(cards, "show", "--near", "q", "--hops", "0")["items"] == gaps["items"][2:3]
+    assert board(cards, "show", "--near", "e", "--kind", "question")["total"] == 1
+    assert board(cards, "show", "--status", "BLOCKED", "--query", "INDEX")["total"] == 2
+    definition = dict(q, kind="definition", term="Witness")
+    assert board([dict(definition, labels=["working"])], "show", "--label", "WORKING")["total"] == 1
+    html = board(cards, "show", "--html")
+    assert b"<script>" not in html and b"&lt;script&gt;" in html and b'href="#c-q"' in html
+    bundle = board(cards, "show", "--kind", "evidence", "--dataset")
+    assert bundle == board(cards[::-1], "show", "--kind", "evidence", "--dataset")
+    assert list(map(json.loads, bundle.splitlines())) == [
+        {"card": c, "outside": True} for c in cards if c["kind"] == "evidence"]
+    for rel in ("supports", "challenges"):
+        linked = dict(ev, links=[dict(rel=rel, to="q")])
+        for kind in ("question", "theory", "hypothesis"):
+            pair = [linked, dict(q, kind=kind)]
+            rows = board(pair, "show", "--dataset").splitlines()
+            assert list(map(json.loads, rows)) == [dict(card=c, outside=False) for c in pair]
+        board([q, dict(q, id="t", kind="task"), dict(ev, links=[dict(rel=rel, to="t")])],
+              "show", "--dataset", fail=True)
+    cycle = [dict(q, id=k, links=[dict(rel="relates", to=t)]) for k, t in zip("abc", "bca")]
+    assert board(cycle, "show", "--near", "a", "--hops", "4")["total"] == 3
+    many = [q] + [dict(ev, id=f"r{i:03}", text="a" * 6500) for i in range(213)]
+    assert board(many, "show", "--kind", "question")["items"][0]["inbound"] == 213
+    board(many, "show", "--backlinks", "q", "--limit", "51", fail=True)
+    for args, count in [(("--backlinks", "q"), 213), (("--kind", "evidence"), 13)]:
+        offset, ids = 0, []
+        while True:
+            batch = board(many[:count + 1], "show", *args, "--offset", str(offset))
+            assert batch["total"] == count
+            if "--backlinks" in args:
+                assert len(batch["items"]) == min(50, count - offset)
+            ids += [r["from"] if "from" in r else r["card"]["id"] for r in batch["items"]]
+            if not batch["more"]:
+                assert batch["next_offset"] is None
+                break
+            assert batch["next_offset"] == len(ids) > offset
+            offset = len(ids)
+        assert ids == [c["id"] for c in many[1:count + 1]]
+    for bad in ([q, dict(q, text="collision")], [log], [q, dict(ev, source="")], [definition],
+                b'{"id":"x","id":"y","kind":"hint","owner":"A","text":"test"}',
+                json.dumps(q).encode() + b'\n' + json.dumps(ev).replace('"to":', '"to":"u","to":').encode(),
+                b"{}", b'{"PRIVATE":', [dict(q, text="x"*8192)], [q]*20001, many * 7):
+        board(bad, "show", fail=True)
     print("Portable local CLI passed")
