@@ -7,6 +7,8 @@ pub enum Tool {
     Book,
     /// Export a page, crop, OCR or ruled table. Needs Pillow and optional Tesseract.
     Capture,
+    /// Collect stdin as a private JSON Lines file. Also available as lss collect.
+    Dataset,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
@@ -52,6 +54,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let program = match tool {
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
+        Tool::Dataset => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
@@ -81,7 +84,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .args(args)
     .env_remove("FFREPORT")
     .stdin(
-        if matches!(tool, Tool::Places | Tool::Traces | Tool::Provenance) {
+        if matches!(
+            tool,
+            Tool::Places | Tool::Traces | Tool::Provenance | Tool::Dataset
+        ) {
             Stdio::inherit()
         } else {
             Stdio::null()

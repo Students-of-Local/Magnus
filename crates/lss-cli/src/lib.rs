@@ -65,6 +65,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
+    #[command(disable_help_flag = true)]
+    Collect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Check a suspect link offline. Pipe JSON with url and optional expected_host, title and snippet.
     CheckSource,
     /// Read one query from a pipe. Use only the configured loopback SOCKS5h listener.
@@ -1041,7 +1047,12 @@ pub fn start(name: &'static str) {
                         true,
                     );
                 }
-                Err(e) if e.use_stderr() && is_command("local", std::env::args_os().skip(1)) => {
+                Err(e)
+                    if e.use_stderr()
+                        && ["local", "collect"]
+                            .iter()
+                            .any(|name| is_command(name, std::env::args_os().skip(1))) =>
+                {
                     return local::error();
                 }
                 Err(e)
@@ -1061,6 +1072,9 @@ pub fn start(name: &'static str) {
                         )
                     });
                 return finish(result.map(|v| println!("{v}")), true);
+            }
+            if let Commands::Collect { args } = &cli.command {
+                return local::run(&local::Tool::Dataset, args);
             }
             if let Commands::Local { tool, args } = &cli.command {
                 return local::run(tool, args);
@@ -1167,6 +1181,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::CheckSource
         | Commands::Files { .. }
+        | Commands::Collect { .. }
         | Commands::Local { .. }
         | Commands::PrivateSearch(_) => {
             unreachable!()
