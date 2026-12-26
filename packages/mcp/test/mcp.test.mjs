@@ -573,6 +573,32 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           {...record, url:"https://other.org/"}, {...record, snippet:"x".repeat(9000)}] }));
         return;
       }
+      if (body.query === "Museo Nacional del Puerto") {
+        const source = "builtin:sites:es";
+        assert.ok(["builtin:frontier", source].includes(body.sources[0]));
+        const item = "https://www.wikidata.org/wiki/Q55";
+        const hit = { title: "Museo del Puerto", source, url: "https://example.org/", snippet: "Recorded name" };
+        const listed = (proof, partial = false) => ({ ...hit,
+          meta: { record_url: item + "#P856", partial, name_record_url: proof } });
+        res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
+          listed(undefined), listed(undefined, true), { ...listed(undefined), title: body.query },
+          { ...listed(undefined, true), title: "Nacional del Puerto" },
+          listed("https://www.wikidata.org/wiki/Q56#P1448"), listed(item + "#P856"),
+          listed(item + "#P1705", true), listed(item + "#P1448"), listed(item + "#P1705")] }));
+        return;
+      }
+      if (body.query === "Pacific Bank annual report") {
+        assert.deepEqual(body.sources, ["builtin:frontier"]);
+        const source = "builtin:sites:en";
+        const link = { title: "Pacific Bank", source, url: "https://example.org/", snippet: "Partial title" };
+        const record_url = "https://www.wikidata.org/wiki/Q42#P856";
+        res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
+          { ...link, source: "ddg", meta: { record_url, partial: true } }, link,
+          { ...link, title: body.query, url: "https://example.org/Visit", source: "ddg+" + source, meta: { record_url, partial: true, listed_url: "https://example.org/visit" } },
+          { ...link, meta: { record_url: "invalid", partial: true } },
+          { ...link, meta: { record_url, partial: true } }] }));
+        return;
+      }
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
@@ -816,6 +842,26 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(site.omitted, 3);
     assert.equal(site.hits[0].title.length, 130);
     assert.equal(budgets.length, 4);
+    const broad = await call("search", { query: "Pacific Bank annual report" });
+    assert.equal(broad.hits[0].record, undefined);
+    assert.equal(broad.hits[1].record, "https://www.wikidata.org/wiki/Q42#P856");
+    assert.equal(broad.hits[1].title, "Pacific Bank annual report");
+    assert.equal(broad.hits[1].url, "https://example.org/Visit");
+    assert.equal(broad.hits[1].listedUrl, "https://example.org/visit");
+    assert.equal(broad.hits[1].partial, true);
+    assert.equal(broad.hits[2].partial, true);
+    assert.equal(broad.omitted, 2);
+    for (const extra of [{}, { siteLanguage: "es" }]) {
+      const page = await call("search", { query: "Museo Nacional del Puerto", ...extra });
+      assert.equal(page.omitted, 5);
+      assert.equal(page.hits[0].title, "Museo Nacional del Puerto");
+      assert.equal(page.hits[0].nameRecord, undefined);
+      assert.equal(page.hits[1].title, "Nacional del Puerto");
+      assert.equal(page.hits[1].partial, true);
+      assert.equal(page.hits[2].title, "Museo del Puerto");
+      assert.equal(page.hits[0].record, "https://www.wikidata.org/wiki/Q55#P856");
+      assert.deepEqual(page.hits.slice(2).map(h => h.nameRecord), ["P1448", "P1705"].map(p => "https://www.wikidata.org/wiki/Q55#" + p));
+    }
     const beforeLaw = requests;
     for (const query of ["XX directory","17 USC 107","OH"]) await call("search",{kind:"law",query},true);
     assert.equal(requests,beforeLaw);

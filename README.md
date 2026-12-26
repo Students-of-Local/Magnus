@@ -21,7 +21,7 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 
 Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
-**Prefer a shorter command?** The v0.5.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
+**Prefer a shorter command?** The v0.6.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
 
 ```sh
 cargo build --locked --release -p lss-cli --bins
@@ -31,6 +31,26 @@ cargo build --locked --release -p lss-cli --bins
 Use `ms.exe` on Windows. If another program uses `ms`, keep using the explicit path or `lss`. Existing scripts and MCP settings still work.
 
 **Already downloaded v0.4.0?** The Linux archives ship `lss` alone. In the extracted directory, `ln -sT lss ms` creates a shortcut without replacing an existing file. Run `./ms --help` to try it. The shortcut reports `lss` for `--version`.
+
+## Trace a report passage offline
+
+Did a town reopen its reading room? Try this fictional two-page report in Bash from the extracted Linux folder with Python 3.11 or later. The example creates a private folder and stops if it already exists.
+
+```bash
+(
+  set -eo pipefail
+  umask 077
+  mkdir research
+  printf '%s\n' '{"id":"room","kind":"question","owner":"desk","text":"Did the reading room reopen?"}' > research/question.jsonl
+  printf 'Town minutes\fLibrary\nThe reading room reopened in May.\n' |
+    ./ms local board report --question room --run minutes --owner desk \
+      --source "Town minutes" --query "reading room" > research/leads.jsonl
+  cat research/question.jsonl research/leads.jsonl |
+    ./ms local board show --html > research/board.html
+)
+```
+
+Open `research/board.html` and follow the question to **page 2, line 2**. The match is an unverified hint. Check the original before citing it as evidence. See [research boards](docs/research-board.md) to compare sources or [family and household searches](docs/local.md#find-family-and-household-leads) to trace names in your own records.
 
 ## Search the web and Reddit together
 
@@ -98,11 +118,11 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-On Linux, open **Releases** in this repository and choose **v0.5.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+On Linux, open **Releases** in this repository and choose **v0.6.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
 (
-  set -- ./*-0.5.0-linux-"$(uname -m)".tar.gz
+  set -- ./*-0.6.0-linux-"$(uname -m)".tar.gz
   file=${1#./}
   test "$#" -eq 1 &&
   awk -v file="$file" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
@@ -390,6 +410,19 @@ python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a
 - Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
 - Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
 
+## Find a card in an unindexed census reel
+
+For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
+
+```sh
+ms archive soundex PA T-615 --json
+ms archive frame soundex1920pa650 2379 --after 222 --before 297
+```
+
+Inspect every matching range, including both sides of a shared boundary. Open the suggested viewer or JPEG only when authorized. Read the whole image. Set `--after` only if **all** cards there precede the target, or `--before` if all follow it. Repeat with both known bounds. These are exclusive zero-based image positions. The example suggests image 259. Counts can include covers. Check adjacent frames for duplicate names and mixed cards. Never discard a range on uncertain OCR or an unsorted reel.
+
+Catalogs vary by state. A null `roll` means the label lacks a reel number. Check the original before citing it. `incomplete` flags gaps, unreadable labels, duplicates, missing counts, empty series or limits (5,000 catalog items, 20 matches). Even a complete response covers only returned metadata. Verify the district, sheet and line on the original population schedule.
+
 ## Find a dated archival record
 
 Use compact search with `{"kind":"uk_records","query":"1200-1299 Waleton Botle"}` or the CLI.
@@ -430,6 +463,10 @@ LSS asks the first Wikipedia edition for its top 10 to 30 matches and keeps only
 Choose two different codes from `ar bn cs da de el en es fa fi fr he hi hu id it ja ko nl no pl pt ro ru sv th tr uk ur vi zh`. The first is the query language and the second is the article language.
 
 ## Find a publisher or institution
+
+Start with a name like `東京国立博物館` or a name and topic like `World Bank population data`. Compact search and `builtin:frontier` can use one of their six slots to ask Wikidata for a website instead of searching Hacker News. This applies to direct public searches without filters for some English and Japanese institution names and for data queries starting with an acronym. A partial name match follows the best regular result or shares its citation if the links match. Check the publisher’s site for the specific document.
+
+For a museum or gallery, try its full Spanish, French or Italian name. For example, search for `Museo Nacional del Prado`. When the article uses a shorter name, the lookup can try that title in the same request. It accepts the shorter form only if the same Wikidata item lists the full name in that language. Follow `nameRecord` (CLI `meta.name_record_url`) for the name and `record` for the website. Check the site itself before relying on either statement.
 
 If broad results miss the source, try compact search with `{"query":"東京国立博物館","siteLanguage":"ja"}`. Use one code from the list above. In the CLI or full MCP, select the source alone.
 

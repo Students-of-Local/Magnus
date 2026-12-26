@@ -17,6 +17,8 @@ Check which tools the host exposes. Keep private queries, paths and file content
 - **Private MCP** offers only `private_search`. Use the operator's trusted Tor listener. Stop on route failure. Never retry over a public connection or promise anonymity.
 - **Local** uses only approved resources. For `local_find` use the assigned resource ID. Without a grant, ask for the specific file or index. Never send local results to a provider as a fallback.
 
+For an authorized family CSV use [local genealogy](../../docs/local.md#find-family-and-household-leads). Pipe a request line such as `{"name":"Example","year":1920}` then the CSV to `ms local genealogy`. Follow the row references. Keep namesakes separate and verify relationships in the originals. Never send private records to public search.
+
 No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. Use the repository README’s `--compact --print-config` command for bundles and source builds. The older `lss setup --mcp` expects a global entry point.
 
 If the host supplies `ms` from this project, it accepts the same arguments as `lss`. Use the trusted executable path. Other programs can have the same short name.
@@ -48,6 +50,8 @@ Check `failed`, `omitted` and source warnings when present. Retry a thin fast se
 2. Use `read` with a public `url` and one of `find` for a literal passage or `links` for a labeled destination. For captions add `captions` and `find` to a YouTube watch URL. Inspect the time range against the recording.
 3. When `next` is present, pass it as `cursor` with the same URL before opening another page. Note clipping, missing sources and uncertain dates.
 4. Cite the original URL, date or edition and the relevant passage, page or timestamp. Distinguish an index listing from a source you opened. Check disputed claims against an independent source. Report disagreements.
+
+For 1920 US census cards, `ms archive soundex PA T615 --json` sends the state series to Internet Archive and filters codes locally. Check every matching item. Use `ms archive frame ITEM COUNT` offline. Add exclusive `--after` and `--before` bounds only after reading all cards on a sorted image. Confirm names on the original schedule. Treat gaps as unknown.
 
 ## Work offline
 

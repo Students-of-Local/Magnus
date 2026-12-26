@@ -2,6 +2,7 @@ mod doctor;
 mod extra_cmds;
 mod files;
 mod local;
+mod microfilm;
 mod private_search;
 mod server;
 
@@ -799,6 +800,10 @@ enum MediaAction {
 
 #[derive(Subcommand)]
 enum ArchiveAction {
+    /// Find 1920 US census index reels by state and Soundex code, e.g. PA T615.
+    Soundex { state: String, code: String },
+    /// Pick the next frame in a sorted scan range offline, using zero-based positions.
+    Frame(microfilm::Frame),
     Wikileaks {
         query: String,
         #[arg(long, short, default_value_t = 12)]
@@ -1078,6 +1083,12 @@ pub fn start(name: &'static str) {
             }
             if let Commands::Local { tool, args } = &cli.command {
                 return local::run(tool, args);
+            }
+            if let Commands::Archive {
+                action: ArchiveAction::Frame(frame),
+            } = &cli.command
+            {
+                return finish(frame.next().map(|v| println!("{v}")), true);
             }
             let json_mode = cli.json;
             if let Commands::Files {
@@ -2088,6 +2099,12 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Archive { action } => {
+            let series = match &action {
+                ArchiveAction::Soundex { state, code } => {
+                    Some(microfilm::Series::new(state, code)?)
+                }
+                _ => None,
+            };
             let transport = resolve_transport(
                 global_private,
                 global_tor,
@@ -2097,12 +2114,25 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(&proxies),
             )
             .await?;
+            if let Some(series) = series {
+                let report = series.search(&cfg.network, &transport).await?;
+                if cli.json {
+                    println!("{report}");
+                } else {
+                    println!(
+                        "{}",
+                        wrap_untrusted_content("census_catalog", &format!("{report:#}"))
+                    );
+                }
+                return Ok(());
+            }
             let client = build_client_with_privacy(
                 &cfg.network,
                 transport.proxy_url.as_deref(),
                 transport.private_mode,
             )?;
             let hits = match action {
+                ArchiveAction::Frame(_) | ArchiveAction::Soundex { .. } => unreachable!(),
                 ArchiveAction::Wikileaks { query, limit } => {
                     archives::search_wikileaks(&client, &query, limit).await?
                 }

@@ -312,6 +312,10 @@ function redditRoute(url: string, source: string, meta: Record<string, unknown> 
       ["reddit_rss", "reddit_oauth", "web_index"].includes(meta.reddit_mode)) return meta.reddit_mode;
 }
 
+function siteTitle(text: string) {
+  return text.replace(/[_\s]+/gu, " ").trim().toLowerCase();
+}
+
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "law: US 17 USC 107. licenses: SPDX ID/name. Verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
@@ -382,8 +386,22 @@ export function compactTools(server: McpServer, client: LssClient) {
         for (const h of res.hits.slice(0, 12)) {
           if (!price && hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
-          if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
+          const listedSite = siteLanguage || (selected[0] === "builtin:frontier" &&
+            h.source.split("+").find(s => /^builtin:sites:(en|ja|es|fr|it)$/.test(s))?.slice(-2));
+          if (listedSite && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const nameRecord = listedSite ? h.meta?.name_record_url : undefined;
+          if (listedSite && ["es", "fr", "it"].includes(listedSite) && nameRecord === undefined) {
+            // Ordinary partial titles can only remove words from one end.
+            const full = siteTitle(query), title = siteTitle(h.title);
+            if (h.meta?.partial ? !(full.startsWith(title + " ") || full.endsWith(" " + title)) : title !== full)
+              continue;
+          }
+          if (nameRecord !== undefined) {
+            const item = String(h.meta?.record_url).split("#")[0];
+            if (h.meta?.partial !== false ||
+              (nameRecord !== item + "#P1448" && nameRecord !== item + "#P1705")) continue;
+          }
           const route = reddit && redditRoute(h.url, h.source, h.meta, reddit);
           if (reddit && !route) continue;
           const audio = kind === "radio" || kind === "music";
@@ -515,11 +533,12 @@ export function compactTools(server: McpServer, client: LssClient) {
             } else if (h.category !== "supplier_lead") continue;
             Object.assign(details, {handle});
           }
-          const lead = { title: thread || catalog || nist || editions || siteLanguage || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
+          const lead = { title: thread || catalog || nist || editions || listedSite || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
-            ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
+            ...(listedSite ? { record: h.meta?.record_url, partial: h.meta?.partial, nameRecord,
+              listedUrl: readUrl.safeParse(h.meta?.listed_url).data } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...(route ? { route } : {}), ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: nist || catalog || kind === "suppliers" ? h.snippet : short(h.snippet, 240) };

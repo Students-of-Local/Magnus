@@ -6,6 +6,8 @@ const GITHUB: &str = "github-repository";
 pub(in crate::search) struct Lookup {
     pub(in crate::search) source: &'static str,
     query: String,
+    // Minimum English name length. The listing supplies the actual word boundary.
+    min_prefix: Option<usize>,
 }
 
 fn hub_id(id: &str) -> bool {
@@ -113,7 +115,93 @@ fn repository_request(words: &[&str]) -> Option<String> {
     (github_id(&id) && !slash_idiom(&id)).then_some(id)
 }
 
+fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
+    if let Some((lang, _)) = super::sites::museum(words) {
+        let source = match lang {
+            "es" => "builtin:sites:es",
+            "fr" => "builtin:sites:fr",
+            "it" => "builtin:sites:it",
+            _ => return None,
+        };
+        return Some(Lookup {
+            source,
+            query: q.into(),
+            min_prefix: None,
+        });
+    }
+    if let [name] = words
+        && ["博物館", "美術館", "図書館", "大学", "研究所"]
+            .iter()
+            .any(|suffix| name.strip_suffix(suffix).is_some_and(|p| !p.is_empty()))
+        && name
+            .chars()
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿' | 'ー' | '々'))
+    {
+        return Some(Lookup {
+            source: "builtin:sites:ja",
+            query: q.into(),
+            min_prefix: None,
+        });
+    }
+    if !(2..=12).contains(&words.len())
+        || !q.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+        || !words[0].starts_with(char::is_uppercase)
+        || words
+            .iter()
+            .any(|w| matches!(*w, "OR" | "AND" | "NOT" | "or" | "and"))
+    {
+        return None;
+    }
+    let named = |s: &&str| s.starts_with(char::is_uppercase);
+    let mut nouns = words.iter().enumerate().filter(|(_, w)| {
+        super::sites::ENGLISH_NOUNS
+            .split_ascii_whitespace()
+            .any(|n| n == **w)
+    });
+    let end = if let Some((i, _)) = nouns.next() {
+        if nouns.next().is_some() || !words[..i].iter().all(named) {
+            return None;
+        }
+        let mut end = i + 1;
+        if matches!(words.get(end), Some(&"of" | &"for")) {
+            end += 1;
+            if words.get(end) == Some(&"the") {
+                end += 1;
+            }
+            if !words.get(end).is_some_and(named) {
+                return None;
+            }
+            end += 1;
+        }
+        if end == 1 {
+            return None;
+        }
+        end
+    } else if (3..=6).contains(&words[0].len())
+        && words[0].bytes().all(|b| b.is_ascii_uppercase())
+        && words.len() >= 3
+        && words[1..].iter().all(|w| w.starts_with(char::is_lowercase))
+        && words[1..]
+            .iter()
+            .any(|w| matches!(*w, "data" | "dataset" | "datasets" | "statistics"))
+    {
+        1
+    } else {
+        return None;
+    };
+    Some(Lookup {
+        source: "builtin:sites:en",
+        query: q.into(),
+        min_prefix: (end < words.len()).then(|| words[..end].join(" ").len()),
+    })
+}
+
+#[cfg(test)]
 pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
+    plan_for(q, true)
+}
+
+pub(in crate::search) fn plan_for(q: &str, infer_sites: bool) -> Option<Lookup> {
     if q.len() > 512 || q.contains(char::is_control) {
         return None;
     }
@@ -121,7 +209,13 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     let words: Vec<_> = q.split_whitespace().collect();
     let lower = q.to_ascii_lowercase();
     let mut candidates = Vec::new();
-    let mut add = |source, query: String| candidates.push(Lookup { source, query });
+    let mut add = |source, query: String| {
+        candidates.push(Lookup {
+            source,
+            query,
+            min_prefix: None,
+        })
+    };
     if let Some(name) = q.strip_suffix("公式サイト") {
         add("builtin:sites:ja", name.trim().into());
     }
@@ -236,6 +330,9 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
     {
         add(GITHUB, id);
     }
+    if candidates.is_empty() && infer_sites && !github && !hub && projects.is_empty() {
+        candidates.push(institution(q, &words)?);
+    }
     if candidates.len() != 1 {
         return None;
     }
@@ -247,6 +344,10 @@ pub(in crate::search) fn plan(q: &str) -> Option<Lookup> {
 }
 
 impl Lookup {
+    pub(in crate::search) fn for_slot(&self, source: &str) -> Option<&Self> {
+        (source == "hn").then_some(self)
+    }
+
     #[cfg(test)]
     async fn search(
         &self,
@@ -292,9 +393,20 @@ impl Lookup {
         // The symbol parser compares full or project-relative names on dotted
         // lookups. Two matching definitions are enough to establish ambiguity.
         let mut rows = super::search_with_index(reuse, self.source, &self.query, 30, fetch).await?;
+        let prefix = self
+            .min_prefix
+            .filter(|_| !rows.iter().any(|h| h.meta["partial"] == false));
         rows.retain(|h| match self.source {
             symbols::SOURCE => true,
-            "builtin:sites:ja" | "builtin:sites:en" => h.meta["partial"] == false,
+            s if s.starts_with(super::sites::PREFIX) => {
+                let n = h.title.len();
+                h.meta["partial"] == false
+                    || prefix.is_some_and(|min| {
+                        n >= min
+                            && self.query.as_bytes().get(n) == Some(&b' ')
+                            && self.query[..n].eq_ignore_ascii_case(&h.title)
+                    })
+            }
             _ => h.title.eq_ignore_ascii_case(&self.query),
         });
         if rows.len() != 1 {
@@ -312,9 +424,7 @@ pub(in crate::search) fn is_lookup(source: &str) -> bool {
             | "builtin:hf:models"
             | "builtin:hf:datasets"
             | "builtin:hf:spaces"
-            | "builtin:sites:en"
-            | "builtin:sites:ja"
-    )
+    ) || source.starts_with(super::sites::PREFIX)
 }
 
 #[cfg(test)]
@@ -525,6 +635,244 @@ mod tests {
             content_type: "application/json".into(),
             bytes: serde_json::to_vec(&data).unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn one_museum_request_rejects_competing_matches_and_preserves_failure() {
+        let full = "Museo Nacional del Puerto";
+        let short = "Museo del Puerto";
+        let lookup = plan(full).unwrap();
+        let item = |id: &str, title: &str| {
+            serde_json::json!({"id":id,"type":"item",
+            "sitelinks":{"eswiki":{"site":"eswiki","title":title}},
+            "claims":{
+                "P1448":[{"type":"statement","rank":"preferred","mainsnak":{"property":"P1448",
+                    "snaktype":"value","datatype":"monolingualtext","datavalue":{"type":"monolingualtext",
+                    "value":{"text":full,"language":"es"}}}}],
+                "P856":[{"rank":"normal","mainsnak":{"property":"P856","snaktype":"value",
+                    "datatype":"url","datavalue":{"type":"string","value":"https://example.org/"}}}]
+            }})
+        };
+        let mut data = serde_json::json!({"success":1,"entities":{"Q1":item("Q1",short)}});
+        let mut calls = 0;
+        let hits = lookup
+            .search(async |url| {
+                calls += 1;
+                let request = url::Url::parse(&url).unwrap();
+                let params: std::collections::HashMap<_, _> = request.query_pairs().collect();
+                assert_eq!(request.host_str(), Some("www.wikidata.org"));
+                assert_eq!(params["sites"], "eswiki");
+                assert_eq!(
+                    params["titles"],
+                    "Museo Nacional del Puerto|Museo del Puerto|Nacional del Puerto|Museo Nacional"
+                );
+                Ok(body(url, data.clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(hits.len(), 1);
+        data["entities"]["Q2"] = item("Q2", full);
+        assert!(
+            lookup
+                .search(async |url| Ok(body(url, data.clone())))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        data["entities"]["Q1"]["claims"]["P1448"] = serde_json::json!([]);
+        let hits = lookup
+            .search(async |url| Ok(body(url, data)))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, full);
+        assert!(!hits[0].meta.contains_key("name_record_url"));
+        assert!(
+            lookup
+                .search(async |url| Ok(body(url, serde_json::json!({"error":{}}))))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn local_museum_names_require_a_distinct_language() {
+        for (name, source) in [
+            ("Museo Nacional del Puerto", "builtin:sites:es"),
+            ("Museo de Bellas Artes", "builtin:sites:es"),
+            ("Musée du Fleuve", "builtin:sites:fr"),
+            ("Galleria degli Artisti", "builtin:sites:it"),
+            ("Museo Nazionale di Roma", "builtin:sites:it"),
+        ] {
+            assert_eq!(plan(name).map(|p| p.source), Some(source), "{name}");
+            assert!(plan_for(name, false).is_none());
+            assert!(is_lookup(source));
+        }
+        for name in [
+            "Museo Aurora",
+            "Museo del Río",
+            "Museo Nacional",
+            "Museo Nacional di Roma",
+            "Museo Nacional Di Roma",
+            "Museo Nacional DEGLI Artisti",
+            "Musée Du",
+            "Musée du Порт",
+            "Musée du Pоrt",
+            "Musée Du Port Museum",
+            "Galleria Della",
+            "Musée Nacional del Puerto",
+            "Musée du Port OR Musée du Quai",
+            "Musée en ligne",
+            "Musée En Ligne",
+            "Musée National En Ligne",
+            "Musée National EN LIGNE",
+            "Museo Nacional En Línea",
+            "Galleria Nazionale Online",
+            "Musée Ouvert Maintenant",
+            "Musée du Port site:example.org",
+            "Galleria di Python",
+            "Museo de ab/cd",
+        ] {
+            assert!(plan(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn institution_names_route_without_a_site_operator() {
+        for (q, source) in [
+            ("National Gallery of Art", "builtin:sites:en"),
+            ("Galleria Borghese Museum", "builtin:sites:en"),
+            ("Library of Congress American Memory", "builtin:sites:en"),
+            ("Pacific Bank annual report", "builtin:sites:en"),
+            ("XYZ rainfall data", "builtin:sites:en"),
+            ("京都国立博物館", "builtin:sites:ja"),
+        ] {
+            assert_eq!(plan(q).map(|l| l.source), Some(source), "{q}");
+        }
+    }
+
+    #[test]
+    fn software_libraries_do_not_trigger_institution_search() {
+        for q in [
+            "Python Standard Library",
+            "NumPy Library",
+            "Pandas Library",
+            "SciPy Library",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+        assert_eq!(plan("NumPy numpy.zeros").unwrap().source, symbols::SOURCE);
+    }
+
+    #[test]
+    fn inference_requires_a_public_unambiguous_name() {
+        for q in [
+            "museum near me",
+            "Library",
+            "Bank of",
+            "National Bank OR University",
+            "Ocean Museum and Sky Gallery",
+            "Museum of art",
+            "JSON data",
+            "ABC XYZ data",
+            "a@b.org Museum",
+            "a/b Museum",
+            "Lake Museum -site:example.org",
+            "博物館",
+            "東京゠大学",
+            "GitHub Sample Library",
+            "Hugging Face Library",
+            "FAQ: Lake Museum",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn institution_slot_keeps_only_a_full_or_unique_prefix_listing() {
+        let q = "Hill Museum Summer Program";
+        let lookup = plan(q).unwrap();
+        let slots = crate::search::frontier::plan(&["builtin:frontier".into()], q).unwrap();
+        let routed: Vec<_> = slots
+            .iter()
+            .map(|s| lookup.for_slot(s).map_or(s.as_str(), |p| p.source))
+            .collect();
+        assert_eq!(routed.len(), 6);
+        assert_eq!(routed.iter().filter(|s| **s == lookup.source).count(), 1);
+        assert!(!routed.contains(&"hn"));
+        let response = |titles: &[&str]| {
+            let mut entities = serde_json::json!({});
+            for (i, title) in titles.iter().enumerate() {
+                let id = format!("Q{}", i + 1);
+                entities[&id] = serde_json::json!({
+                    "id":id, "type":"item", "sitelinks":{"enwiki":{"site":"enwiki","title":title}},
+                    "claims":{"P856":[{"rank":"normal","mainsnak":{"property":"P856","snaktype":"value",
+                        "datatype":"url","datavalue":{"type":"string","value":format!("https://museum{i}.org/")}}}]}
+                });
+            }
+            serde_json::json!({"success":1,"entities":entities})
+        };
+        let mut calls = vec![];
+        let rows = lookup
+            .search(async |url| {
+                calls.push(url.clone());
+                Ok(body(url, response(&["Hill Museum", "Summer Program"])))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("https://www.wikidata.org/w/api.php?"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Hill Museum");
+        assert_eq!(rows[0].meta["partial"], true);
+        assert_eq!(
+            rows[0].meta["record_url"],
+            "https://www.wikidata.org/wiki/Q1#P856"
+        );
+        for titles in [
+            vec!["Summer Program"],
+            vec!["Hill Museum", "Hill Museum"],
+            vec![q, q],
+        ] {
+            assert!(
+                lookup
+                    .search(async |url| Ok(body(url, response(&titles))))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let school = plan("New York University tuition").unwrap();
+        for (name, n) in [("New York", 0), ("New York University", 1)] {
+            let hits = school
+                .search(async |url| Ok(body(url, response(&[name]))))
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), n);
+            assert!(hits.iter().all(|h| h.meta["partial"] == true));
+        }
+        let multi = plan("University of New Mexico tuition").unwrap();
+        let title = "University of New Mexico";
+        for (titles, n) in [(vec![title], 1), (vec!["University of New", title], 0)] {
+            let hits = multi
+                .search(async |url| Ok(body(url, response(&titles))))
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), n);
+        }
+        let exact = lookup
+            .search(async |url| Ok(body(url, response(&["Hill Museum", q]))))
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].meta["partial"], false);
+        assert!(
+            lookup
+                .search(async |url| Ok(body(url, serde_json::json!({}))))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

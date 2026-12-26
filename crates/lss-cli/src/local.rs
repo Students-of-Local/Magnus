@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
+    /// Read research cards with show or gaps. Collect report text with report.
+    Board,
     /// Match an image inside a PDF or EPUB. Needs NumPy, OpenCV and Poppler for PDF.
     Book,
     /// Export a page, crop, OCR or ruled table. Needs Pillow and optional Tesseract.
@@ -13,6 +15,8 @@ pub enum Tool {
     Dataset,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
+    /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
+    Genealogy,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
     /// Inspect csv FILE COLUMN, python FILE or stl FILE [--near X Y Z].
@@ -54,10 +58,12 @@ sys.exit(2)
 pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     use clap::ValueEnum;
     let program = match tool {
+        Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
         Tool::Dataset => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
+        Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
@@ -88,7 +94,12 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .stdin(
         if matches!(
             tool,
-            Tool::Places | Tool::Audit | Tool::Traces | Tool::Provenance | Tool::Dataset
+            Tool::Places
+                | Tool::Audit
+                | Tool::Genealogy
+                | Tool::Traces
+                | Tool::Provenance
+                | Tool::Dataset
         ) {
             Stdio::inherit()
         } else {
@@ -96,6 +107,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         },
     )
     .stderr(Stdio::null());
+    // Board stdout can be a dataset. Keep its sanitized diagnostics separate.
+    if matches!(tool, Tool::Board) {
+        cmd.stdin(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     // Keep one PID so the client deadline also stops the interpreter.
     #[cfg(unix)]
     {
@@ -105,6 +120,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     #[cfg(not(unix))]
     if let Ok(status) = cmd.status() {
         return status.code().unwrap_or(2);
+    }
+    if matches!(tool, Tool::Board) {
+        eprintln!("Check LSS_LOCAL_PYTHON and Python 3.11+.");
+        return 2;
     }
     error()
 }
