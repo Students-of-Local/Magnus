@@ -10,7 +10,7 @@ const KEEP: usize = 60;
 
 // Preserve whole BM25 tokens. Also allow boundaries within scripts that
 // use substring matching. Keep signs and decimal points inside numbers.
-fn gap(c: char) -> bool {
+pub(super) fn gap(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
@@ -19,9 +19,9 @@ fn gap(c: char) -> bool {
         || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
 }
 
-pub(super) fn bounded(text: &str) -> (&str, bool) {
-    if text.len() > PAGE_CHARS
-        && let Some((end, next)) = text.char_indices().nth(PAGE_CHARS)
+pub(super) fn bounded(text: &str, cap: usize, gap: fn(char) -> bool) -> (&str, bool) {
+    if text.len() > cap
+        && let Some((end, next)) = text.char_indices().nth(cap)
     {
         // The sentinel distinguishes a complete final token from a cut
         // through a longer word. Do not score a truncated prefix as a word.
@@ -39,36 +39,46 @@ pub(super) fn bounded(text: &str) -> (&str, bool) {
 
 // A sentence can span an entire OCR page. Keep enough overlap for a measurement
 // or a phrase crossing a boundary. Strip link targets before cutting through one.
-fn windows(text: &str, mut emit: impl FnMut(&str)) {
-    if text.len() <= 700 || text.chars().nth(700).is_none() {
+pub(super) fn windows(text: &str, width: usize, gap: fn(char) -> bool, mut emit: impl FnMut(&str)) {
+    if text.len() <= width || text.chars().nth(width).is_none() {
         emit(text);
         return;
     }
     let plain = inline_links(text, 0);
     let mut rest = plain.trim();
     let mut prefix = "";
-    while let Some((end, _)) = rest.char_indices().nth(698) {
+    while let Some((end, _)) = rest.char_indices().nth(width - 2) {
         let head = &rest[..end];
         let overlap = head.char_indices().rev().nth(127).unwrap().0;
         // Do not turn a token suffix into a whole word, or end with a
         // measurement just before its unit. Ellipses suppress comparisons.
-        let cut = head
+        // Dotted identifiers have word boundaries, decimal measurements do not.
+        let boundary = |i: usize, c: char| {
+            gap(c) && (c != '.' || !rest[i + 1..].starts_with(char::is_numeric))
+        };
+        let mut cuts = head
             .char_indices()
             .rev()
-            .find_map(|(i, c)| {
-                (i > 0 && gap(c) && !head[..i].ends_with(char::is_numeric)).then_some(i)
-            })
-            .or_else(|| head.rfind(gap).filter(|&i| i > 0));
+            .filter_map(|(i, c)| (i > 0 && boundary(i, c)).then_some(i));
+        let cut = cuts
+            .clone()
+            .find(|&i| !head[..i].ends_with(char::is_numeric))
+            .or_else(|| cuts.next());
         let start = if let Some(cut) = cut {
             emit(&format!("{prefix}{}…", head[..cut].trim_end()));
             head[..cut]
                 .char_indices()
                 .rev()
-                .find_map(|(i, c)| (i <= overlap && i >= overlap / 2 && gap(c)).then_some(i))
+                .find_map(|(i, c)| {
+                    (i <= overlap && i >= overlap / 2 && boundary(i, c)).then_some(i)
+                })
                 .unwrap_or(cut)
         } else {
             // An opaque token too large for a citation cannot safely be split.
-            let Some(next) = rest[end..].find(gap) else {
+            let Some(next) = rest[end..]
+                .char_indices()
+                .find_map(|(i, c)| boundary(end + i, c).then_some(i))
+            else {
                 return;
             };
             end + next
@@ -108,7 +118,7 @@ pub(super) fn select(query: &str, markdown: &str) -> Vec<String> {
                 seen.clear();
                 readings_only = false;
             }
-            windows(&passage, |piece| {
+            windows(&passage, 700, gap, |piece| {
                 let visible = visible_prose(piece);
                 if visible.is_empty() || seen.contains(&visible) {
                     return;

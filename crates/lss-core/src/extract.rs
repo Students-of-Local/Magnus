@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::answer::extract_bm25_highlights;
+use crate::answer::Passages;
 use crate::config::Config;
 use crate::crawl::{ScrapeOptions, scrape_url};
 use crate::error::Result;
@@ -111,6 +111,7 @@ pub fn extract_fields_from_page(
     let mut provenance = BTreeMap::new();
     let entities = extract_entities(&page.markdown);
     let kv_map = parse_markdown_key_values(&page.markdown);
+    let mut passages = None;
 
     for raw_field in fields {
         let field = raw_field.trim();
@@ -120,7 +121,8 @@ pub fn extract_fields_from_page(
         let norm = normalize_key(field);
 
         // Layer 1: Direct structured page/product fields
-        if let Some((val, method, conf)) = match_builtin_field(&norm, page, &entities) {
+        let lookup = match_builtin_field(&norm, page, &entities);
+        if let Lookup::Builtin(Some((val, method, conf))) = lookup {
             data.insert(field.to_string(), val);
             provenance.insert(
                 field.to_string(),
@@ -133,7 +135,9 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 2: JSON-LD recursive property lookup
-        if let Some(val) = lookup_json_ld(&page.json_ld, &norm) {
+        if !norm.is_empty()
+            && let Some(val) = lookup_json_ld(&page.json_ld, &norm)
+        {
             data.insert(field.to_string(), sanitize_json_value(val));
             provenance.insert(
                 field.to_string(),
@@ -146,12 +150,14 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 3: Markdown table or `Key: Value` spec row
-        if let Some(val) = kv_map.get(&norm).or_else(|| {
-            kv_map
-                .iter()
-                .find(|(k, _)| k.contains(&norm) || norm.contains(k.as_str()))
-                .map(|(_, v)| v)
-        }) {
+        if !norm.is_empty()
+            && let Some(val) = kv_map.get(&norm).or_else(|| {
+                kv_map
+                    .iter()
+                    .find(|(k, _)| k.contains(&norm) || norm.contains(k.as_str()))
+                    .map(|(_, v)| v)
+            })
+        {
             data.insert(
                 field.to_string(),
                 Value::String(sanitize_external_text(val, 400)),
@@ -167,8 +173,13 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 4: BM25-targeted passage extraction for arbitrary semantic field names
-        let highlights = extract_bm25_highlights(field, &page.markdown, 1);
-        if let Some(best) = highlights.into_iter().next() {
+        // A mention in the body cannot establish missing page metadata.
+        if matches!(lookup, Lookup::Custom)
+            && let Some(best) = passages
+                .get_or_insert_with(|| Passages::new(&page.markdown))
+                .highlights(field, 1)
+                .pop()
+        {
             data.insert(field.to_string(), Value::String(best));
             provenance.insert(
                 field.to_string(),
@@ -192,40 +203,48 @@ pub fn extract_fields_from_page(
     (data, provenance)
 }
 
+// A recognized field with no value can still match JSON-LD or a table.
+enum Lookup {
+    Builtin(Option<(Value, &'static str, f64)>),
+    Custom,
+}
+
 fn match_builtin_field(
     norm: &str,
     page: &ScrapeResult,
     entities: &crate::ingest::ExtractedEntities,
-) -> Option<(Value, &'static str, f64)> {
-    match norm {
-        "title" | "name" | "headline" if !page.title.is_empty() => {
-            Some((Value::String(page.title.clone()), "page_meta", 0.98))
+) -> Lookup {
+    let list = |items: &[String], confidence| {
+        (!items.is_empty()).then(|| (json!(items), "entity_regex", confidence))
+    };
+    let value = match norm {
+        "author" | "creator" => None,
+        "title" | "name" | "headline" => {
+            (!page.title.is_empty()).then(|| (Value::String(page.title.clone()), "page_meta", 0.98))
         }
         "description" | "summary" => {
             if let Some(d) = page.description.as_deref()
                 && !d.is_empty()
             {
-                return Some((Value::String(d.to_string()), "page_meta", 0.92));
+                return Lookup::Builtin(Some((Value::String(d.to_string()), "page_meta", 0.92)));
             }
             let first = page
                 .markdown
                 .split("\n\n")
                 .find(|p| p.trim().len() >= 40)
-                .map(|p| sanitize_external_text(p.trim(), 450))?;
-            Some((Value::String(first), "lead_paragraph", 0.78))
+                .map(|p| sanitize_external_text(p.trim(), 450));
+            first.map(|text| (Value::String(text), "lead_paragraph", 0.78))
         }
         "price" | "cost" => {
             if let Some(p) = page.product.as_ref().and_then(|pr| pr.price.as_deref()) {
-                return Some((Value::String(p.to_string()), "product_meta", 0.97));
+                return Lookup::Builtin(Some((Value::String(p.to_string()), "product_meta", 0.97)));
             }
             entities
                 .money_amounts
                 .first()
                 .map(|m| (Value::String(m.clone()), "entity_regex", 0.82))
         }
-        "prices" | "money" if !entities.money_amounts.is_empty() => {
-            Some((json!(entities.money_amounts), "entity_regex", 0.85))
-        }
+        "prices" | "money" => list(&entities.money_amounts, 0.85),
         "brand" => page
             .product
             .as_ref()
@@ -246,37 +265,30 @@ fn match_builtin_field(
             .as_ref()
             .and_then(|pr| pr.availability.as_deref())
             .map(|a| (Value::String(a.to_string()), "product_meta", 0.95)),
-        "email" | "emails" if !entities.emails.is_empty() => {
-            Some((json!(entities.emails), "entity_regex", 0.94))
-        }
+        "email" | "emails" => list(&entities.emails, 0.94),
         "date" | "published" | "publishedat" | "datepublished" => {
             if let Some(v) = lookup_json_ld(&page.json_ld, "datepublished") {
-                return Some((sanitize_json_value(v), "json_ld", 0.96));
+                return Lookup::Builtin(Some((sanitize_json_value(v), "json_ld", 0.96)));
             }
             entities
                 .dates
                 .first()
                 .map(|d| (Value::String(d.clone()), "entity_regex", 0.85))
         }
-        "dates" if !entities.dates.is_empty() => {
-            Some((json!(entities.dates), "entity_regex", 0.88))
-        }
-        "dois" | "doi" if !entities.dois.is_empty() => {
-            Some((json!(entities.dois), "entity_regex", 0.98))
-        }
-        "isbns" | "isbn" if !entities.isbns.is_empty() => {
-            Some((json!(entities.isbns), "entity_regex", 0.98))
-        }
-        "arxiv" | "arxivids" if !entities.arxiv_ids.is_empty() => {
-            Some((json!(entities.arxiv_ids), "entity_regex", 0.98))
-        }
-        "links" | "urls" if !page.links.is_empty() => Some((
-            json!(page.links.iter().take(25).collect::<Vec<_>>()),
-            "page_meta",
-            0.95,
-        )),
-        _ => None,
-    }
+        "dates" => list(&entities.dates, 0.88),
+        "dois" | "doi" => list(&entities.dois, 0.98),
+        "isbns" | "isbn" => list(&entities.isbns, 0.98),
+        "arxiv" | "arxivids" => list(&entities.arxiv_ids, 0.98),
+        "links" | "urls" => (!page.links.is_empty()).then(|| {
+            (
+                json!(page.links.iter().take(25).collect::<Vec<_>>()),
+                "page_meta",
+                0.95,
+            )
+        }),
+        _ => return Lookup::Custom,
+    };
+    Lookup::Builtin(value)
 }
 
 fn lookup_json_ld(nodes: &[Value], norm_key: &str) -> Option<Value> {
@@ -363,9 +375,9 @@ fn parse_markdown_key_values(markdown: &str) -> BTreeMap<String, String> {
 
 fn normalize_key(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn sanitize_json_value(val: Value) -> Value {
@@ -382,9 +394,8 @@ fn sanitize_json_value(val: Value) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extracts_json_ld_spec_table_entities_and_bm25_fields_without_llm() {
-        let page = ScrapeResult {
+    fn example() -> ScrapeResult {
+        ScrapeResult {
             safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
             url: "https://example.org/tool".to_string(),
             final_url: "https://example.org/tool".to_string(),
@@ -409,8 +420,12 @@ mod tests {
             elapsed_ms: 5,
             untrusted_source: true,
             raw_html: None,
-        };
+        }
+    }
 
+    #[test]
+    fn extracts_json_ld_spec_table_entities_and_bm25_fields_without_llm() {
+        let page = example();
         let fields = vec![
             "title".to_string(),
             "author".to_string(),
@@ -428,5 +443,63 @@ mod tests {
         assert_eq!(data["emails"], json!(["security@example.org"]));
         assert_eq!(data["price"], "$0");
         assert!(data["rate limits"].as_str().unwrap().contains("locally"));
+    }
+
+    #[test]
+    fn fields_share_late_evidence_without_unrelated_table_matches() {
+        let mut page = example();
+        page.markdown = format!(
+            "| Color | Blue |\n\n| 重量 | 42 kg |\n\n{}The flywheel clearance is 32 microns with the retaining clip in place.\n\n東京の気象観測所は午後から雨が降る予報です。",
+            "Refer to the hand drawn diagram for the two locking pins.\n\n".repeat(150)
+        );
+        let fields = ["重量", "東京", "flywheel", "温度", "??", "title"].map(String::from);
+        let (data, prov) = extract_fields_from_page(&page, &fields);
+        assert_eq!(data["重量"], "42 kg");
+        assert_eq!(prov["重量"].method, "spec_table");
+        assert!(data["東京"].as_str().unwrap().contains("気象"));
+        assert!(data["flywheel"].as_str().unwrap().contains("32 microns"));
+        assert_eq!(prov["flywheel"].method, "bm25_passage");
+        assert_eq!(prov["title"].method, "page_meta");
+        for key in ["温度", "??"] {
+            assert!(data[key].is_null());
+            assert_eq!(prov[key].method, "not_found");
+        }
+    }
+
+    #[test]
+    fn custom_fields_preserve_dotted_identifiers_and_ignore_destination_noise() {
+        let mut page = example();
+        page.markdown = format!(
+            "{}actuator\n\nMount the [valve](https://example.org/........) using the lower bracket before testing.",
+            "assembly.".repeat(60)
+        );
+        let (data, _) = extract_fields_from_page(&page, &["actuator".into(), "valve".into()]);
+        assert!(data["actuator"].as_str().unwrap().ends_with(".actuator"));
+        assert!(data["valve"].as_str().unwrap().contains("Mount the valve"));
+    }
+
+    #[test]
+    fn one_index_per_used_tokenizer_and_none_for_missing_metadata() {
+        use crate::answer::INDEX_BUILDS;
+        let mut page = example();
+        page.json_ld.clear();
+        page.markdown = format!(
+            "{}actuator\n\nThe price and cost will be announced after the installation manual is published.\n\nAn author documented the use of VR and AI for valve calibration in this book.",
+            "part-".repeat(90)
+        );
+        INDEX_BUILDS.set(0);
+        let (meta, prov) = extract_fields_from_page(
+            &page,
+            &["author", "price", "cost", "title"].map(String::from),
+        );
+        for field in ["author", "price", "cost"] {
+            assert!(meta[field].is_null());
+            assert_eq!(prov[field].method, "not_found");
+        }
+        assert_eq!(INDEX_BUILDS.get(), 0);
+        let (data, _) =
+            extract_fields_from_page(&page, &["actuator", "valve", "VR", "AI"].map(String::from));
+        assert!(data["actuator"].as_str().unwrap().ends_with("-actuator"));
+        assert_eq!(INDEX_BUILDS.get(), 2);
     }
 }

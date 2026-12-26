@@ -1148,16 +1148,32 @@ async fn search_highlights_stay_with_their_hit_when_another_url_fails() {
     use lss_core::search::{SearchOptions, meta_search};
 
     let passage = "The survey measured snowpack at the northern end of the valley in March.";
-    let pages =
-        start_test_server(Router::new().route("/survey", get(move || async move { passage })))
-            .await;
+    let pages = start_test_server(
+        Router::new()
+            .route(
+                "/survey",
+                get(move || async move {
+                    format!(
+                        "{}{passage}",
+                        "The weather office records seasonal changes at this station.\n\n"
+                            .repeat(300)
+                    )
+                }),
+            )
+            .route(
+                "/missing",
+                get(move || async move { (StatusCode::NOT_FOUND, passage) }),
+            ),
+    )
+    .await;
     let url = format!("http://{pages}/survey");
     let source = start_test_server(Router::new().route(
         "/search",
         get(move || async move {
             Json(json!({"results": [
                 {"title": "Snowpack", "url": url},
-                {"title": "Broken link", "url": "invalid-url"}
+                {"title": "Broken link", "url": "invalid-url"},
+                {"title": "Missing", "url": format!("http://{pages}/missing")}
             ]}))
         }),
     ))
@@ -1172,13 +1188,17 @@ async fn search_highlights_stay_with_their_hit_when_another_url_fails() {
         ..Default::default()
     };
     let result = meta_search("snowpack", &cfg, None, &opts).await.unwrap();
-    assert_eq!(result.hits.len(), 2);
+    assert_eq!(result.hits.len(), 3);
     assert_eq!(result.hits[0].title, "Snowpack");
     assert_eq!(
         result.hits[0].meta.get("highlights"),
         Some(&json!([passage]))
     );
-    assert!(!result.hits[1].meta.contains_key("highlights"));
+    assert!(
+        result.hits[1..]
+            .iter()
+            .all(|hit| !hit.meta.contains_key("highlights"))
+    );
 }
 
 #[tokio::test]
