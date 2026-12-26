@@ -546,23 +546,25 @@ pub async fn meta_search(
         transport.private_mode,
     )?;
 
+    let restricted = opts.use_proxy
+        || transport.private_mode
+        || transport.via_tor
+        || transport.proxy_url.is_some()
+        || parsed_q.has_filters();
     let lookup = wide
-        .then(|| discovery::pinpoint::plan(&parsed_q.clean_query))
+        .then(|| {
+            discovery::pinpoint::plan_for(
+                &parsed_q.clean_query,
+                !restricted && opts.time_range.is_none() && query.trim() == parsed_q.clean_query,
+            )
+        })
         .flatten();
-    let inferred = community::inferred(
-        &opts.sources,
-        query,
-        opts.use_proxy
-            || transport.private_mode
-            || transport.via_tor
-            || transport.proxy_url.is_some()
-            || parsed_q.has_filters(),
-    );
+    let inferred = community::inferred(&opts.sources, query, restricted);
     let futures = sources.iter().map(|src| {
         let filters = &parsed_q;
         let fallback=inferred.as_deref();
         let capture = capture.as_ref();
-        let primary = lookup.as_ref().filter(|_| src == "hn");
+        let primary = lookup.as_ref().filter(|p| p.replaces(src));
         let src_name = primary.map_or_else(||src.clone(), |p|p.source.to_string());
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
@@ -1213,6 +1215,9 @@ async fn collect_planned(
     }
     let mut hits = rank_hits(&parsed_q.clean_query, by_key, opts.hidden_gems);
     if wide {
+        // Preserve a topical result when it already links to the same website.
+        let partial =
+            lead.take_if(|h| h.meta.get("partial").and_then(|v| v.as_bool()) == Some(true));
         if let Some(ref primary) = lead {
             let key = canonical_url_key(&primary.url);
             hits.retain(|h| canonical_url_key(&h.url) != key);
@@ -1221,6 +1226,15 @@ async fn collect_planned(
         if let Some(mut primary) = lead {
             primary.score = 1.;
             hits.insert(0, primary);
+        } else if let Some(site) = partial {
+            let key = canonical_url_key(&site.url);
+            if hits
+                .first()
+                .is_none_or(|h| canonical_url_key(&h.url) != key)
+            {
+                hits.retain(|h| canonical_url_key(&h.url) != key);
+                hits.insert(hits.len().min(1), site);
+            }
         }
     }
     (hits, diagnostics)
@@ -2240,6 +2254,64 @@ mod tests {
         assert_eq!(hits.len(), 1);
         frontier::order("unrelated", &mut hits);
         assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frontier_preserves_the_best_topic_ahead_of_partial_site_leads() {
+        let opts = SearchOptions {
+            sources: vec!["builtin:frontier".into()],
+            ..Default::default()
+        };
+        let q = "Island Museum summer hours";
+        let parsed = operators::ParsedQuery::parse(q, &[], &[], None);
+        let site = "builtin:sites:en";
+        for (first_is_site, ok) in [(true, true), (false, true), (false, false)] {
+            let pending = [site, "ddg"]
+                .into_iter()
+                .map(|source| async move {
+                    let url = "https://island.org/";
+                    let mut lead = mk_hit("Island Museum", url, site, "listed_site");
+                    lead.meta.insert("partial".into(), true.into());
+                    let hits = if source == site {
+                        vec![lead]
+                    } else {
+                        vec![
+                            mk_hit(
+                                q,
+                                if first_is_site {
+                                    url
+                                } else {
+                                    "https://summer.org/"
+                                },
+                                source,
+                                "web",
+                            ),
+                            mk_hit("Island Museum hours", "https://details.org/", source, "web"),
+                            mk_hit("Island", url, source, "web"),
+                        ]
+                    };
+                    let diag = SourceDiagnostic {
+                        source: source.into(),
+                        ok: ok || source != site,
+                        elapsed_ms: 1,
+                        hit_count: hits.len(),
+                        error: None,
+                    };
+                    (hits, diag)
+                })
+                .collect();
+            let (rows, diagnostics) = collect_sources(pending, &parsed, &opts).await;
+            assert_eq!(rows[0].source, "ddg");
+            assert_eq!(rows[0].title, q);
+            assert_eq!(rows[1].source == site, ok && !first_is_site);
+            assert_eq!(
+                rows.iter()
+                    .filter(|h| h.url == "https://island.org/")
+                    .count(),
+                1
+            );
+            assert_eq!(diagnostics.iter().all(|d| d.ok), ok);
+        }
     }
 
     #[tokio::test]

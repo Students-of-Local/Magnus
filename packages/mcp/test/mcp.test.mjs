@@ -573,6 +573,17 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           {...record, url:"https://other.org/"}, {...record, snippet:"x".repeat(9000)}] }));
         return;
       }
+      if (body.query === "Pacific Bank annual report") {
+        assert.deepEqual(body.sources, ["builtin:frontier"]);
+        const source = "builtin:sites:en";
+        const link = { title: "Pacific Bank", source, url: "https://example.org/", snippet: "Partial title" };
+        const record_url = "https://www.wikidata.org/wiki/Q42#P856";
+        res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
+          { ...link, source: "ddg", meta: { record_url, partial: true } }, link,
+          { ...link, meta: { record_url: "invalid", partial: true } },
+          { ...link, meta: { record_url, partial: true } }] }));
+        return;
+      }
       if (body.query === "東京国立博物館") {
         assert.deepEqual(body.sources, ["builtin:sites:ja"]);
         const link = { title: "東".repeat(130), source: body.sources[0], url: "https://www.tnm.jp/", snippet: "Lead" };
@@ -816,6 +827,11 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(site.omitted, 3);
     assert.equal(site.hits[0].title.length, 130);
     assert.equal(budgets.length, 4);
+    const broad = await call("search", { query: "Pacific Bank annual report" });
+    assert.equal(broad.hits[0].record, undefined);
+    assert.equal(broad.hits[1].record, "https://www.wikidata.org/wiki/Q42#P856");
+    assert.equal(broad.hits[1].partial, true);
+    assert.equal(broad.omitted, 2);
     const beforeLaw = requests;
     for (const query of ["XX directory","17 USC 107","OH"]) await call("search",{kind:"law",query},true);
     assert.equal(requests,beforeLaw);
