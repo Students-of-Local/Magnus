@@ -2339,9 +2339,9 @@ mod tests {
         let parsed = operators::ParsedQuery::parse(q, &[], &[], None);
         let site = "builtin:sites:en";
         for (first_is_site, ok) in [(true, true), (false, true), (false, false)] {
-            let url = "https://island.org/";
+            let url = "https://island.org/visit";
             let top = if first_is_site {
-                url
+                "https://island.org/Visit"
             } else {
                 "https://summer.org/"
             };
@@ -2376,7 +2376,8 @@ mod tests {
                 let listing = &rows[usize::from(!first_is_site)];
                 assert_eq!(listing.meta["partial"], true);
                 if first_is_site {
-                    assert_eq!(listing.meta["listed_url"], "https://island.org/");
+                    assert_eq!(listing.url, top);
+                    assert_eq!(listing.meta["listed_url"], url);
                 }
                 assert_eq!(
                     listing.meta["record_url"],
@@ -2386,7 +2387,12 @@ mod tests {
             } else {
                 assert!(rows.iter().all(|h| !h.meta.contains_key("record_url")));
             }
-            assert_eq!(rows.iter().filter(|h| h.url == url).count(), 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|h| canonical_url_key(&h.url) == url)
+                    .count(),
+                1
+            );
             assert_eq!(diagnostics.iter().all(|d| d.ok), ok);
         }
     }

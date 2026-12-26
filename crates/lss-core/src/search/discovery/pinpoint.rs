@@ -122,7 +122,7 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
             .any(|suffix| name.strip_suffix(suffix).is_some_and(|p| !p.is_empty()))
         && name
             .chars()
-            .all(|c| matches!(c, 'ぁ'..='ヺ' | '一'..='鿿' | 'ー' | '々'))
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '一'..='鿿' | 'ー' | '々'))
     {
         return Some(Lookup {
             source: "builtin:sites:ja",
@@ -318,7 +318,7 @@ pub(in crate::search) fn plan_for(q: &str, infer_sites: bool) -> Option<Lookup> 
     {
         add(GITHUB, id);
     }
-    if candidates.is_empty() && infer_sites && !github && !hub {
+    if candidates.is_empty() && infer_sites && !github && !hub && projects.is_empty() {
         candidates.push(institution(q, &words)?);
     }
     if candidates.len() != 1 {
@@ -641,6 +641,19 @@ mod tests {
     }
 
     #[test]
+    fn software_libraries_do_not_trigger_institution_search() {
+        for q in [
+            "Python Standard Library",
+            "NumPy Library",
+            "Pandas Library",
+            "SciPy Library",
+        ] {
+            assert!(plan(q).is_none(), "{q}");
+        }
+        assert_eq!(plan("NumPy numpy.zeros").unwrap().source, symbols::SOURCE);
+    }
+
+    #[test]
     fn inference_requires_a_public_unambiguous_name() {
         for q in [
             "museum near me",
@@ -655,6 +668,7 @@ mod tests {
             "a/b Museum",
             "Lake Museum -site:example.org",
             "博物館",
+            "東京゠大学",
             "GitHub Sample Library",
             "Hugging Face Library",
             "FAQ: Lake Museum",
@@ -716,6 +730,15 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+        }
+        let school = plan("New York University tuition").unwrap();
+        for (name, n) in [("New York", 0), ("New York University", 1)] {
+            let hits = school
+                .search(async |url| Ok(body(url, response(&[name]))))
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), n);
+            assert!(hits.iter().all(|h| h.meta["partial"] == true));
         }
         let multi = plan("University of New Mexico tuition").unwrap();
         let title = "University of New Mexico";

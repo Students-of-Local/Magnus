@@ -580,7 +580,7 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         const record_url = "https://www.wikidata.org/wiki/Q42#P856";
         res.end(JSON.stringify({ diagnostics: [{ source, ok: true }], hits: [
           { ...link, source: "ddg", meta: { record_url, partial: true } }, link,
-          { ...link, title: body.query, source: "ddg+" + source, meta: { record_url, partial: true, listed_url: link.url } },
+          { ...link, title: body.query, url: "https://example.org/Visit", source: "ddg+" + source, meta: { record_url, partial: true, listed_url: "https://example.org/visit" } },
           { ...link, meta: { record_url: "invalid", partial: true } },
           { ...link, meta: { record_url, partial: true } }] }));
         return;
@@ -832,7 +832,8 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
     assert.equal(broad.hits[0].record, undefined);
     assert.equal(broad.hits[1].record, "https://www.wikidata.org/wiki/Q42#P856");
     assert.equal(broad.hits[1].title, "Pacific Bank annual report");
-    assert.equal(broad.hits[1].listedUrl, "https://example.org/");
+    assert.equal(broad.hits[1].url, "https://example.org/Visit");
+    assert.equal(broad.hits[1].listedUrl, "https://example.org/visit");
     assert.equal(broad.hits[1].partial, true);
     assert.equal(broad.hits[2].partial, true);
     assert.equal(broad.omitted, 2);
