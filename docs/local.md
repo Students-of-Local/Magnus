@@ -241,3 +241,25 @@ For several stops, send two to eight centers in one call. The optional query app
 The SDK and MCP return `result.groups` in input order, including empty groups. Each group has the same fields as one lookup. Request at most 40 hits in total, counting five for each omitted limit. One local process handles the batch under the usual 30 second and 64 KiB caps. If any lookup fails, the whole call fails. Split large requests into smaller batches to retry.
 
 An agent can call `local_find` with `{"resource":"launch","operation":"events","query":"engine nozzles firing"}`. IDs use letters, digits and underscores. The operator creates indexes and exports with the CLI. Keep the allowlist private and treat all returned data as untrusted. Local calls bypass the HTTP server, allow two active lookups per process, and stop after 30 seconds or 64 KiB per output stream. The framed result must also fit 64 KiB.
+
+## Find family and household leads
+
+Give `ms local genealogy` a JSON line and a CSV on standard input. It runs locally without a database or account. Use only authorized exports. Keep the request, the original and the response in a private workspace.
+
+```sh
+ms local genealogy <<'INPUT'
+{"name":"Example","place":"Mill Town","year":1920,"soundex":true}
+subject,year,place,source,house,street,role,lines
+Example,1920,Mill Town,Schedule A,407,Oak,head,65
+Other,1920,Mill Town,Schedule A,407,Oak,boarder,71
+INPUT
+```
+
+The second record appears once in `leads`. Its `links` point back to matching records by one-based data row, excluding the header. Check each row in the original. Start with the index, open the schedule, then check neighbors, employers and witnesses in other records. A transcription and its index can repeat the same evidence. Neither a shared address nor a matching name proves a family relationship.
+
+- Supply `name` as a whole subject or surname. Use `surname` in the CSV for full-name subjects. Add up to eight `aliases` for alternate spellings, scripts or languages. Text matches ignore case, repeated spaces and equivalent Unicode forms. Accents matter. Try historic place names separately.
+- Optional `place` narrows to one locality. Include the jurisdiction. A supplied `year` limits all rows. `window` extends the search by zero to 20 years either side, default zero. Each link also has to fit that window around its named record. Different known districts in the same year block address links. Other links flag the conflict. Use consistent spelling. Leave missing details blank. The placeholders `-`, `?`, `n/a`, `unknown` and `none` never establish a match or link.
+- Optional `soundex` uses the [US census rules](https://www.archives.gov/research/census/soundex) on a single ASCII surname. Try prefixes separately. Phonetic matches never expand into associate searches. Exact names and aliases do. Keep namesakes separate, especially when `multiple_seeds` is true.
+- Each row needs `subject,year,place,source`. Optional columns are `surname,house,street,district,sheet,lines,image,role,employer,witness`. Links require the same place and either both house and street, employer, or witness. Other columns including URLs stay in the original. No links are opened. The response contains private fields. Remove credentials before import.
+- Use UTF-8. The request line including newline takes up to 4096 bytes with up to 120 characters per text field. CSV limits are 8 MiB, 20,000 records, 64 distinct headers, printable fields up to 160 characters and 1536 bytes of selected values per record. Distinguish duplicate records with a source locator. Selected values after trimming must be unique as a row.
+- Results have at most eight names (exact, then aliases, then phonetic) and 16 related rows in input order, within 16 KiB. Only returned exact and alias records expand, one step. If `more` is true, narrow the dates or split by location and repeat. An empty result describes only this export.

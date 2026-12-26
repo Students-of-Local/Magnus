@@ -11,6 +11,8 @@ pub enum Tool {
     Dataset,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
+    /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
+    Genealogy,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
     /// Inspect csv FILE COLUMN, python FILE or stl FILE [--near X Y Z].
@@ -56,6 +58,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Capture => include_str!("local/capture.py"),
         Tool::Dataset => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
+        Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
@@ -86,7 +89,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .stdin(
         if matches!(
             tool,
-            Tool::Places | Tool::Traces | Tool::Provenance | Tool::Dataset
+            Tool::Places | Tool::Genealogy | Tool::Traces | Tool::Provenance | Tool::Dataset
         ) {
             Stdio::inherit()
         } else {
