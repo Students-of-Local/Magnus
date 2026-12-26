@@ -343,6 +343,17 @@ with tempfile.TemporaryDirectory() as d:
     assert report(b"other")[0]["status"] == "no_hits"
     over, = report(b"a"*3000 + b"Family")
     assert over["status"] == "partial" and "1 matching lines, 0 supplied" in over["locator"]
+    exact = report((b"a"*2994 + b"family\n")*50)
+    assert len(exact) == 51 and exact[0]["status"] == "hits"
+    mixed = report(b"a"*3000 + b"family\n" + b"family\n"*50)
+    assert mixed[0]["status"] == "partial" and "51 matching lines, 49 supplied" in mixed[0]["locator"]
+    assert [card["locator"] for card in mixed[1:]] == [f"page 1, line {i}" for i in range(2, 51)]
+    for at_limit in (b"a"*(8 << 20), b"x\f"*20000, b"x\n"*250000):
+        assert report(at_limit)[0]["status"] == "no_hits"
+    across = ("x"*1023 + "e\u0301\u0316\ufb01").encode()
+    assert report(across, "é\u0316fi")[0]["status"] == "hits"
+    reordered, = report(("a" + "\u0301"*1000000 + "\u0316"*1000000 + " family").encode())
+    assert reordered["status"] == "partial" and "1 matching lines" in reordered["locator"]
     cap = report(b"family\n"*51)
     assert len(cap) == 51 and cap[0]["status"] == "partial"
     for bad in (b"family\n\xff", b"family\rPRIVATE\0", b"\f"*20001, b"\n"*250001, b"x"*(8388608+1)):

@@ -181,6 +181,34 @@ def report_line(value):
     return text
 
 
+def report_norm(text):
+    if len(text) <= 1024 or text.isascii():
+        return norm(text)
+    # Older Python versions reorder long runs of combining marks quadratically.
+    # Decompose in small blocks, stably order each run even across block boundaries,
+    # then compose the already ordered text. This preserves whole-line NFKC.
+    from io import StringIO
+    ordered = StringIO()
+    marks = defaultdict(StringIO)
+
+    def flush():
+        for rank in sorted(marks):
+            ordered.write(marks[rank].getvalue())
+        marks.clear()
+
+    for start in range(0, len(text), 256):
+        for char in unicodedata.normalize("NFKD", text[start:start + 256]):
+            rank = unicodedata.combining(char)
+            if rank:
+                marks[rank].write(char)
+            else:
+                if marks:
+                    flush()
+                ordered.write(char)
+    flush()
+    return unicodedata.normalize("NFC", ordered.getvalue()).casefold()
+
+
 def report():
     import hashlib
 
@@ -209,10 +237,10 @@ def report():
             if not clean:
                 continue
             readable = True
-            if token not in norm(clean):
+            if token not in report_norm(clean):
                 continue
             count += 1
-            if len(hits) == 50 or len(clean.encode()) > 3000:
+            if count > 50 or len(clean.encode()) > 3000:
                 partial = True
                 continue
             key = f"{a.run}.{n}.{i}"
