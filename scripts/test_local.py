@@ -260,6 +260,29 @@ with tempfile.TemporaryDirectory() as d:
     assert board([dict(definition, labels=["working"])], "show", "--label", "WORKING")["total"] == 1
     html = board(cards, "show", "--html")
     assert b"<script>" not in html and b"&lt;script&gt;" in html and b'href="#c-q"' in html
+    import re
+    assert b"no_hits" not in html and b"offset 0" not in html
+    sentence = "Statement with a long source name. " * 4 + "Four other residents."
+    assert board([q, dict(ev, text=sentence)], "show", "--html").count(sentence.encode()) == 2
+    assert b'Supported by</b><a href="#c-e2">' in html and b'Challenged by</b><a href="#c-e">' in html
+    assert b'No search logged' in html and b'No hits in checked scope' in html
+    assert b'Search (blocked)' in html and b'href="#top"' in html
+    ids = re.findall(b' id="([^"]+)"', html)
+    assert len(ids) == len(set(ids)) and set(re.findall(b'href="#([^"]+)"', html)) <= set(ids)
+    source = dict(definition, id="src", source="Ledger", locator="p. 7", links=[dict(rel="cites", to="hint")])
+    hint = dict(q, id="hint", kind="hint", text="A"*4000, source="Text", locator="page 7, line 1")
+    task = dict(q, id="job", kind="task", owner="A & B", text="Check census")
+    view = board([source, hint, dict(definition, labels=["working"]), task], "show", "--html")
+    for part in (b"Working definition", b"Sourced definition", b"Ledger<small>p. 7",
+                 b"Unverified hint", b"Search hint, page 7", b"Task", b"A &amp; B", b"#c-job"):
+        assert part in view
+    subset = board([q, dict(q, id="r"), dict(ev, links=[dict(rel="cites", to="q"), dict(rel="cites", to="r")])],
+                   "show", "--limit", "1", "--owner", "B", "--html")
+    assert b"outside filter" in subset and b'href="#c-q"' not in subset
+    page1 = board([q, ev], "show", "--limit", "1", "--html")
+    assert b"another page" in page1 and b'href="#c-q"' not in page1
+    page2 = board([q, ev], "show", "--offset", "1", "--html")
+    assert b"1 more incoming" in page2 and b'href="#c-e"' not in page2
     bundle = board(cards, "show", "--kind", "evidence", "--dataset")
     assert bundle == board(cards[::-1], "show", "--kind", "evidence", "--dataset")
     assert list(map(json.loads, bundle.splitlines())) == [

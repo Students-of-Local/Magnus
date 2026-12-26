@@ -66,3 +66,9 @@ Use fresh filenames. Make sure the input and the output belong in a private work
 Matching uses a literal substring within a single line. Both the query and the text ignore soft hyphens and collapse tabs and Unicode spaces before NFKC normalization and case folding. Only the first 50 matching lines qualify for hints. Lines over 3,000 cleaned UTF-8 bytes still count toward that limit but produce no hint. Empty input, a blank page or any omitted match marks the log partial. Check missing scans, OCR mistakes, alternate languages and phrases split across lines. No matches applies only to that text and wording.
 
 Supply at most 8 MiB, 20,000 pages and 250,000 line breaks. Use at most 48 characters for the run ID, 200 for owner and query and 512 for source. Control characters outside the supported whitespace, colliding IDs and cards larger than 8 KiB fail the entire command. Keep the original graph and resulting input within the board limits.
+
+## Read an offline HTML page
+
+Use the overview to jump to a question or assignment. Follow **Supported by** and **Challenged by** to compare records. Each card links back to the overview. The same link works in both directions when both cards appear on the page. A working definition is provisional. A sourced definition has a citation but still needs review. Search hints point to passages to check.
+
+A target on another page needs a different offset. A target outside the filter needs a broader selection. Use `show --backlinks ID` on the original graph for the complete list of incoming links. HTML escapes untrusted text and makes only same-page links active.
