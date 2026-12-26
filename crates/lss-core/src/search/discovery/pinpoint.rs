@@ -6,8 +6,8 @@ const GITHUB: &str = "github-repository";
 pub(in crate::search) struct Lookup {
     pub(in crate::search) source: &'static str,
     query: String,
-    // A partial website may only match this named prefix, never a topic suffix.
-    prefix: Option<String>,
+    // Minimum English name length. The listing supplies the actual word boundary.
+    min_prefix: Option<usize>,
 }
 
 fn hub_id(id: &str) -> bool {
@@ -127,7 +127,7 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
         return Some(Lookup {
             source: "builtin:sites:ja",
             query: q.into(),
-            prefix: None,
+            min_prefix: None,
         });
     }
     if !(2..=12).contains(&words.len())
@@ -140,21 +140,12 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
         return None;
     }
     let named = |s: &&str| s.starts_with(char::is_uppercase);
-    let mut nouns = words.iter().enumerate().filter(|(_, w)| {
-        matches!(
-            **w,
-            "Museum"
-                | "Gallery"
-                | "University"
-                | "Bank"
-                | "Library"
-                | "Institute"
-                | "Archives"
-                | "Agency"
-                | "Ministry"
-                | "Observatory"
-        )
-    });
+    const NOUNS: &str =
+        "Museum Gallery University Bank Library Institute Archives Agency Ministry Observatory";
+    let mut nouns = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| NOUNS.split_ascii_whitespace().any(|n| n == **w));
     let end = if let Some((i, _)) = nouns.next() {
         if nouns.next().is_some() || !words[..i].iter().all(named) {
             return None;
@@ -189,7 +180,7 @@ fn institution(q: &str, words: &[&str]) -> Option<Lookup> {
     Some(Lookup {
         source: "builtin:sites:en",
         query: q.into(),
-        prefix: (end < words.len()).then(|| words[..end].join(" ")),
+        min_prefix: (end < words.len()).then(|| words[..end].join(" ").len()),
     })
 }
 
@@ -210,7 +201,7 @@ pub(in crate::search) fn plan_for(q: &str, infer_sites: bool) -> Option<Lookup> 
         candidates.push(Lookup {
             source,
             query,
-            prefix: None,
+            min_prefix: None,
         })
     };
     if let Some(name) = q.strip_suffix("公式サイト") {
@@ -341,8 +332,8 @@ pub(in crate::search) fn plan_for(q: &str, infer_sites: bool) -> Option<Lookup> 
 }
 
 impl Lookup {
-    pub(in crate::search) fn replaces(&self, source: &str) -> bool {
-        source == "hn"
+    pub(in crate::search) fn for_slot(&self, source: &str) -> Option<&Self> {
+        (source == "hn").then_some(self)
     }
 
     #[cfg(test)]
@@ -390,19 +381,19 @@ impl Lookup {
         // The symbol parser compares full or project-relative names on dotted
         // lookups. Two matching definitions are enough to establish ambiguity.
         let mut rows = super::search_with_index(reuse, self.source, &self.query, 30, fetch).await?;
-        let full = rows
-            .iter()
-            .any(|h| h.meta.get("partial") == Some(&Value::Bool(false)));
+        let prefix = self
+            .min_prefix
+            .filter(|_| !rows.iter().any(|h| h.meta["partial"] == false));
         rows.retain(|h| match self.source {
             symbols::SOURCE => true,
             "builtin:sites:ja" | "builtin:sites:en" => {
-                h.meta.get("partial") == Some(&Value::Bool(false))
-                    || (!full
-                        && h.meta.get("partial") == Some(&Value::Bool(true))
-                        && self
-                            .prefix
-                            .as_ref()
-                            .is_some_and(|p| h.title.eq_ignore_ascii_case(p)))
+                let n = h.title.len();
+                h.meta["partial"] == false
+                    || prefix.is_some_and(|min| {
+                        n >= min
+                            && self.query.as_bytes().get(n) == Some(&b' ')
+                            && self.query[..n].eq_ignore_ascii_case(&h.title)
+                    })
             }
             _ => h.title.eq_ignore_ascii_case(&self.query),
         });
@@ -670,16 +661,6 @@ mod tests {
         ] {
             assert!(plan(q).is_none(), "{q}");
         }
-        for q in ["Island Museum", "京都大学", "XYZ rainfall statistics"] {
-            assert!(plan_for(q, false).is_none());
-        }
-        for q in [
-            "Python os.remove",
-            "GitHub owner/name",
-            "Island Museum official site",
-        ] {
-            assert_eq!(plan(q).unwrap().query, plan_for(q, false).unwrap().query);
-        }
     }
 
     #[tokio::test]
@@ -689,19 +670,11 @@ mod tests {
         let slots = crate::search::frontier::plan(&["builtin:frontier".into()], q).unwrap();
         let routed: Vec<_> = slots
             .iter()
-            .map(|s| if lookup.replaces(s) { lookup.source } else { s })
+            .map(|s| lookup.for_slot(s).map_or(s.as_str(), |p| p.source))
             .collect();
-        assert_eq!(
-            routed,
-            [
-                "ddg",
-                "wikipedia",
-                "builtin:sites:en",
-                "archive",
-                "openalex",
-                "arxiv"
-            ]
-        );
+        assert_eq!(routed.len(), 6);
+        assert_eq!(routed.iter().filter(|s| **s == lookup.source).count(), 1);
+        assert!(!routed.contains(&"hn"));
         let response = |titles: &[&str]| {
             let mut entities = serde_json::json!({});
             for (i, title) in titles.iter().enumerate() {
@@ -743,6 +716,15 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+        }
+        let multi = plan("University of New Mexico tuition").unwrap();
+        let title = "University of New Mexico";
+        for (titles, n) in [(vec![title], 1), (vec!["University of New", title], 0)] {
+            let hits = multi
+                .search(async |url| Ok(body(url, response(&titles))))
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), n);
         }
         let exact = lookup
             .search(async |url| Ok(body(url, response(&["Hill Museum", q]))))

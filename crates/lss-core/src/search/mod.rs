@@ -340,6 +340,32 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
     dedup
 }
 
+fn inferred_lookups(
+    query: &str,
+    parsed_q: &operators::ParsedQuery,
+    opts: &SearchOptions,
+    transport: &crate::http::ResolvedTransport,
+) -> (Option<discovery::pinpoint::Lookup>, Option<String>) {
+    let restricted = opts.use_proxy
+        || transport.private_mode
+        || transport.via_tor
+        || transport.proxy_url.is_some()
+        || parsed_q.has_filters();
+    let lookup = frontier::selected(&opts.sources)
+        .then(|| {
+            discovery::pinpoint::plan_for(
+                &parsed_q.clean_query,
+                !restricted
+                    && !opts.with_highlights
+                    && opts.time_range.is_none()
+                    && query.trim() == parsed_q.clean_query,
+            )
+        })
+        .flatten();
+    let inferred = community::inferred(&opts.sources, query, restricted);
+    (lookup, inferred)
+}
+
 /// Parallel multi-engine search with bounded per-source deadlines, disk+memory TTL cache,
 /// Reciprocal Rank Fusion + BM25 lexical scoring, hidden-gem boosting, and optional Liquid d1 reranking.
 pub async fn meta_search(
@@ -546,25 +572,12 @@ pub async fn meta_search(
         transport.private_mode,
     )?;
 
-    let restricted = opts.use_proxy
-        || transport.private_mode
-        || transport.via_tor
-        || transport.proxy_url.is_some()
-        || parsed_q.has_filters();
-    let lookup = wide
-        .then(|| {
-            discovery::pinpoint::plan_for(
-                &parsed_q.clean_query,
-                !restricted && opts.time_range.is_none() && query.trim() == parsed_q.clean_query,
-            )
-        })
-        .flatten();
-    let inferred = community::inferred(&opts.sources, query, restricted);
+    let (lookup, inferred) = inferred_lookups(query, &parsed_q, opts, &transport);
     let futures = sources.iter().map(|src| {
         let filters = &parsed_q;
         let fallback=inferred.as_deref();
         let capture = capture.as_ref();
-        let primary = lookup.as_ref().filter(|p| p.replaces(src));
+        let primary = lookup.as_ref().and_then(|p| p.for_slot(src));
         let src_name = primary.map_or_else(||src.clone(), |p|p.source.to_string());
         // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
@@ -1228,10 +1241,17 @@ async fn collect_planned(
             hits.insert(0, primary);
         } else if let Some(site) = partial {
             let key = canonical_url_key(&site.url);
-            if hits
-                .first()
-                .is_none_or(|h| canonical_url_key(&h.url) != key)
+            if let Some(first) = hits
+                .first_mut()
+                .filter(|h| canonical_url_key(&h.url) == key)
             {
+                first.source.push('+');
+                first.source.push_str(&site.source);
+                first.meta.extend(site.meta);
+                // Canonicalization drops tracking parameters and folds path case.
+                // Retain the exact listed URL separately from the topical link.
+                first.meta.insert("listed_url".into(), site.url.into());
+            } else {
                 hits.retain(|h| canonical_url_key(&h.url) != key);
                 hits.insert(hits.len().min(1), site);
             }
@@ -2256,6 +2276,59 @@ mod tests {
         assert!(hits.is_empty());
     }
 
+    #[test]
+    fn site_inference_only_replaces_hn_for_direct_unfiltered_frontier() {
+        let q = "Hill Museum";
+        use crate::http::ResolvedTransport;
+        let mut direct = ResolvedTransport {
+            label: "direct".into(),
+            proxy_url: None,
+            private_mode: false,
+            via_tor: false,
+        };
+        let mut opts = SearchOptions {
+            sources: vec!["builtin:frontier".into()],
+            ..Default::default()
+        };
+        let route = |q: &str, opts: &SearchOptions, t: &ResolvedTransport| {
+            let parsed = operators::ParsedQuery::parse(
+                q,
+                &opts.include_domains,
+                &opts.exclude_domains,
+                None,
+            );
+            inferred_lookups(q, &parsed, opts, t)
+                .0
+                .and_then(|p| p.for_slot("hn").map(|p| p.source))
+        };
+        assert_eq!(route(q, &opts, &direct), Some("builtin:sites:en"));
+        direct.private_mode = true;
+        assert_eq!(route(q, &opts, &direct), None);
+        assert_eq!(
+            route("Python os.remove", &opts, &direct),
+            Some("builtin:docs")
+        );
+        direct.private_mode = false;
+        direct.via_tor = true;
+        assert_eq!(route(q, &opts, &direct), None);
+        direct.via_tor = false;
+        direct.proxy_url = Some("http://localhost".into());
+        assert_eq!(route(q, &opts, &direct), None);
+        direct.proxy_url = None;
+        assert_eq!(route("Hill Museum site:example.org", &opts, &direct), None);
+        opts.include_domains.push("example.org".into());
+        assert_eq!(route(q, &opts, &direct), None);
+        opts.include_domains.clear();
+        opts.use_proxy = true;
+        assert_eq!(route(q, &opts, &direct), None);
+        opts.use_proxy = false;
+        opts.time_range = Some("week".into());
+        assert_eq!(route(q, &opts, &direct), None);
+        opts.time_range = None;
+        opts.sources = vec!["hn".into()];
+        assert_eq!(route(q, &opts, &direct), None);
+    }
+
     #[tokio::test]
     async fn frontier_preserves_the_best_topic_ahead_of_partial_site_leads() {
         let opts = SearchOptions {
@@ -2266,33 +2339,29 @@ mod tests {
         let parsed = operators::ParsedQuery::parse(q, &[], &[], None);
         let site = "builtin:sites:en";
         for (first_is_site, ok) in [(true, true), (false, true), (false, false)] {
-            let pending = [site, "ddg"]
+            let url = "https://island.org/";
+            let top = if first_is_site {
+                url
+            } else {
+                "https://summer.org/"
+            };
+            let mut lead = mk_hit("Island Museum", url, site, "listed_site");
+            lead.meta.insert("partial".into(), true.into());
+            lead.meta.insert(
+                "record_url".into(),
+                "https://www.wikidata.org/wiki/Q42#P856".into(),
+            );
+            let web = vec![
+                mk_hit(q, top, "ddg", "web"),
+                mk_hit("Island Museum hours", "https://details.org/", "ddg", "web"),
+                mk_hit("Island", url, "ddg", "web"),
+            ];
+            let pending = [(site, vec![lead], ok), ("ddg", web, true)]
                 .into_iter()
-                .map(|source| async move {
-                    let url = "https://island.org/";
-                    let mut lead = mk_hit("Island Museum", url, site, "listed_site");
-                    lead.meta.insert("partial".into(), true.into());
-                    let hits = if source == site {
-                        vec![lead]
-                    } else {
-                        vec![
-                            mk_hit(
-                                q,
-                                if first_is_site {
-                                    url
-                                } else {
-                                    "https://summer.org/"
-                                },
-                                source,
-                                "web",
-                            ),
-                            mk_hit("Island Museum hours", "https://details.org/", source, "web"),
-                            mk_hit("Island", url, source, "web"),
-                        ]
-                    };
+                .map(|(source, hits, ok)| async move {
                     let diag = SourceDiagnostic {
                         source: source.into(),
-                        ok: ok || source != site,
+                        ok,
                         elapsed_ms: 1,
                         hit_count: hits.len(),
                         error: None,
@@ -2301,15 +2370,23 @@ mod tests {
                 })
                 .collect();
             let (rows, diagnostics) = collect_sources(pending, &parsed, &opts).await;
-            assert_eq!(rows[0].source, "ddg");
+            assert!(rows[0].source.starts_with("ddg"));
             assert_eq!(rows[0].title, q);
-            assert_eq!(rows[1].source == site, ok && !first_is_site);
-            assert_eq!(
-                rows.iter()
-                    .filter(|h| h.url == "https://island.org/")
-                    .count(),
-                1
-            );
+            if ok {
+                let listing = &rows[usize::from(!first_is_site)];
+                assert_eq!(listing.meta["partial"], true);
+                if first_is_site {
+                    assert_eq!(listing.meta["listed_url"], "https://island.org/");
+                }
+                assert_eq!(
+                    listing.meta["record_url"],
+                    "https://www.wikidata.org/wiki/Q42#P856"
+                );
+                assert!(listing.source.split('+').any(|s| s == site));
+            } else {
+                assert!(rows.iter().all(|h| !h.meta.contains_key("record_url")));
+            }
+            assert_eq!(rows.iter().filter(|h| h.url == url).count(), 1);
             assert_eq!(diagnostics.iter().all(|d| d.ok), ok);
         }
     }

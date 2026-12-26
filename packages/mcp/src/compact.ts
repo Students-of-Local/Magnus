@@ -350,7 +350,7 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!price && hits.length === 5) break;
           if (!readUrl.safeParse(h.url).success) continue;
           const listedSite = siteLanguage || (selected[0] === "builtin:frontier" &&
-            (h.source === "builtin:sites:en" || h.source === "builtin:sites:ja"));
+            h.source.split("+").some(s => s === "builtin:sites:en" || s === "builtin:sites:ja"));
           if (listedSite && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
           const audio = kind === "radio" || kind === "music";
@@ -486,7 +486,8 @@ export function compactTools(server: McpServer, client: LssClient) {
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
-            ...(listedSite ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
+            ...(listedSite ? { record: h.meta?.record_url, partial: h.meta?.partial,
+              listedUrl: readUrl.safeParse(h.meta?.listed_url).data } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
             ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: nist || catalog || kind === "suppliers" ? h.snippet : short(h.snippet, 240) };
