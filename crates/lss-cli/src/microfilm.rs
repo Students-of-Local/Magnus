@@ -194,6 +194,9 @@ impl Series {
             response: Page { total, start, docs },
         } = read_object(&mut input).map_err(|_| unavailable())?;
         input.end().map_err(|_| unavailable())?;
+        // Skipped metadata strings can contain invalid bytes. Check them only
+        // after the bounded decoder has rejected oversized catalogs.
+        std::str::from_utf8(bytes).map_err(|_| unavailable())?;
         if start != 0 || docs.len() as u64 > total {
             return Err(unavailable());
         }
@@ -491,12 +494,22 @@ mod tests {
             r#"[{"numFound":0,"start":0,"docs":[]}]"#,
             r#"{"response":[0,0,[]]}"#,
             r#"{"response":{"numFound":0,"start":0,"docs":[],"docs":[]}}"#,
+            r#"{"response":{"numFound":0,"start":0,"start":0,"docs":[]}}"#,
+            r#"{"response":{"numFound":1,"start":1,"docs":[]}}"#,
             r#"{"response":{"numFound":0,"start":0,"docs":[{}]}}"#,
             r#"{"response":{"numFound":0,"docs":[]}}"#,
             r#"{"response":{"numFound":0,"start":0,"docs":[]}} {}"#,
         ] {
             assert!(s.parse(invalid.as_bytes()).is_err(), "{invalid}");
         }
+        assert!(
+            s.select(&json!({"start":1,"numFound":2,"docs":[reel(1,"T-614 A - T-620 B")]}))
+                .is_err()
+        );
+        assert!(
+            s.parse(b"{\"other\":\"\xff\",\"response\":{\"numFound\":0,\"start\":0,\"docs\":[]}}")
+                .is_err()
+        );
         let repeated = s.parse(br#"{"responseHeader":{},"response":{"start":0,"numFound":2,"docs":[
             {"volume":"Test Reel 1. T-614 A - T-620 B","imagecount":10,"identifier":"soundex1920pa001"},
             {"identifier":"soundex1920pa001","volume":"Test Reel 1. T-614 A - T-620 B","imagecount":10}
