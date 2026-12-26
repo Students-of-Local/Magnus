@@ -86,7 +86,7 @@ const sources = {
   goodreads: ["builtin:goodreads"],
   prs: ["builtin:prs"], tests: ["builtin:tests"],
   github: ["github"],
-  social: ["bluesky", "hn"],
+  social: ["bluesky", "hn"], reddit: ["reddit"],
   papers: ["arxiv", "openalex", "pmc"],
   public_domain: ["builtin:public_domain"], clips: ["archive_video", "wikimedia_video"],
   images: ["wikimedia", "openverse"],
@@ -283,13 +283,36 @@ async function legal(client: LssClient, kind: "law" | "licenses", query: string)
   return result({ hits, omitted: res.hits.length - hits.length });
 }
 
+function redditRequest(query: string) {
+  const scope = /^r\/([a-z0-9_]{2,21})\s+(.+)$/i.exec(query);
+  const words = (scope?.[2] ?? query).trim();
+  if (/(?:^|\s)(?:\/?r[\\/]|--(?:private|tor)\b|private:)/iu.test(words) || words.startsWith("-") ||
+      !(scope && words === "*") && !/[\p{L}\p{N}]/u.test(words)) return;
+  const sub = scope?.[1]?.toLowerCase();
+  return { words, sub, source: sub ? "reddit:" + sub : "reddit" };
+}
+
+function redditRoute(url: string, source: string, meta: Record<string, unknown> | undefined,
+                     request: NonNullable<ReturnType<typeof redditRequest>>) {
+  const thread = /^https:\/\/(?:(?:www|old|new|np)\.)?reddit\.com\/r\/([a-z0-9_]{2,21})\/comments\/[a-z0-9]{2,12}(?:\/[a-z0-9_-]*)*\/?$/i.exec(url);
+  if (!thread) return;
+  const sub = thread[1]!.toLowerCase();
+  if (request.sub && sub !== request.sub) return;
+  if (source === "reddit:" + sub && meta?.archive === "Arctic Shift") {
+    if (request.sub) return "archive_sample";
+    if (sub === request.words.replace(/\s+/gu, "").toLowerCase()) return "related_community";
+  }
+  if (!request.sub && source === "reddit" && typeof meta?.reddit_mode === "string" &&
+      ["reddit_rss", "reddit_oauth", "web_index"].includes(meta.reddit_mode)) return meta.reddit_mode;
+}
+
 export function compactTools(server: McpServer, client: LssClient) {
   server.tool("search", "law: US 17 USC 107. licenses: SPDX ID/name. Verify leads.",
     { query: z.string().trim().min(1).max(512).regex(/^[^-]/),
       siteLanguage: z.string().regex(/^[a-z]{2}$/).optional().describe("Wikidata (ja)"),
       fast: z.boolean().optional().describe("Broad 1.2s/source or unfiltered video"),
       kind: z.enum(Object.keys(sources) as [keyof typeof sources, ...(keyof typeof sources)[]]).optional()
-        .describe("prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
+        .describe("reddit: topic or r/name words. prs/tests: owner/repo words. jobs: NYC or Ashby slug | terms. uk_records: 1200-1299 Waleton. nist: name/CAS triple/boil/fusion/critical. video: YouTube | creator=X | min=60. public_domain: image/video/audio words or verify ID. scans: lang phrase. docs: Python/NumPy/SciPy/pandas symbol. hf_*: repo or arxiv:ID."),
       editions: z.string().regex(/^[a-z]{2}:[a-z]{2}$/).optional().describe("en:ja") },
     async ({ query, editions, kind, fast, siteLanguage }) => {
       if (siteLanguage && (fast || kind || editions)) return failure("Use siteLanguage alone with a public name.");
@@ -297,7 +320,9 @@ export function compactTools(server: McpServer, client: LssClient) {
       if (kind && editions) return failure("Choose kind or editions, not both.");
       try {
         if (kind === "law" || kind === "licenses") return await legal(client, kind, query);
-        const selected = fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
+        const reddit = kind === "reddit" ? redditRequest(query) : undefined;
+        if (kind === "reddit" && !reddit) return failure("Use a public topic or r/name followed by words or *.");
+        const selected = reddit ? [reddit.source] : fast && kind === "video" ? ["builtin:youtube-fast"] : siteLanguage ? [`builtin:sites:${siteLanguage}`] : kind ? sources[kind] : [editions ? `builtin:wiki:${editions}` : "builtin:frontier"];
         const repo = kind === "tests" || kind === "prs" ? query.split(/\s/)[0] : undefined;
         if (repo !== undefined) {
           const terms = query.slice(repo.length + 1).trim();
@@ -312,7 +337,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const opportunity = kind && Object.hasOwn(opportunities, kind) ? opportunities[kind as keyof typeof opportunities] : undefined;
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
-          query, sources: selected, noCache: kind === "public_domain", limit: kind === "archives" ? 12 : 5,
+          query: reddit?.words ?? query, sources: selected, noCache: !!reddit || kind === "public_domain", limit: kind === "archives" ? 12 : 5,
           timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
           ...(kind === "suppliers" && query.startsWith("fees ") ? { limit: 12 } : {}),
         });
@@ -330,6 +355,8 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (res.hits.length > 12) return failure("Too many price observations.");
           res.hits.sort((a, b) => period(b).localeCompare(period(a)));
         }
+        if (reddit && (res.diagnostics.length !== 1 || res.diagnostics[0]?.source !== reddit.source ||
+            typeof res.diagnostics[0]?.ok !== "boolean")) return failure("Missing Reddit coverage report.");
         const failed = res.diagnostics.filter(d => !d.ok).map(d => d.source);
         const hits = [];
         for (const h of res.hits.slice(0, 12)) {
@@ -337,6 +364,8 @@ export function compactTools(server: McpServer, client: LssClient) {
           if (!readUrl.safeParse(h.url).success) continue;
           if (siteLanguage && (typeof h.meta?.record_url !== "string" || typeof h.meta.partial !== "boolean" ||
             !/^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d*#P856$/.test(h.meta.record_url))) continue;
+          const route = reddit && redditRoute(h.url, h.source, h.meta, reddit);
+          if (reddit && !route) continue;
           const audio = kind === "radio" || kind === "music";
           if (audio) {
             if (kind === "radio") {
@@ -465,7 +494,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
             ...(siteLanguage ? { record: h.meta?.record_url, partial: h.meta?.partial } : {}),
             ...(hub ? { papers, access: h.meta?.access === "ungated" || h.meta?.access === "gated" ? h.meta.access : "unknown" } : {}),
-            ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
+            ...(route ? { route } : {}), ...details, ...related, author: kind && h.author ? short(h.author, 100) : undefined,
             date: h.published_at, snippet: nist || catalog || kind === "suppliers" ? h.snippet : short(h.snippet, 240) };
           if (fits(result({ hits: [...hits, lead], failed, omitted: res.hits.length }))) hits.push(lead);
         }

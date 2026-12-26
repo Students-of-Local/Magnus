@@ -447,7 +447,11 @@ pub async fn meta_search(
             } else {
                 "0"
             },
-            "coverage-v1",
+            if sources.iter().any(|s| s == "reddit") {
+                "reddit-coverage-v2"
+            } else {
+                "coverage-v1"
+            },
             &src_timeout.as_millis().to_string(),
         ],
     );
@@ -587,6 +591,7 @@ pub async fn meta_search(
             }
             let t0 = Instant::now();
             let mut reading_archive = false;
+            let mut direct_unavailable = false;
             let fut = async {
                 if let Some(primary) = primary {
                     let mut net = cfg_clone.network.clone();
@@ -675,7 +680,7 @@ pub async fn meta_search(
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                     }).await,
                     "reddit" => {
-                        let result=reddit::search_reddit_with_client(
+                        let result=reddit::search_with_coverage(
                         &c,
                         &q,
                         None,
@@ -684,7 +689,10 @@ pub async fn meta_search(
                         &cfg_clone,
                     )
                     .await
-                    .map(reddit::to_search_hits);
+                    .map(|(response, answered)| {
+                        direct_unavailable = !answered;
+                        reddit::to_search_hits(response)
+                    });
                         match (result,fallback) {
                             (Ok(posts),Some(name)) if posts.is_empty()=>{ reading_archive=true; community::sample(name,&q,per_source,true,async |url|{
                                 crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
@@ -907,17 +915,7 @@ pub async fn meta_search(
             match res {
                 Ok(hits) => {
                     operators::record_engine_outcome(&src_name, true);
-                    let hit_count = hits.len();
-                    (
-                        hits,
-                        SourceDiagnostic {
-                            source: src_name,
-                            ok: true,
-                            elapsed_ms,
-                            hit_count,
-                            error: None,
-                        },
-                    )
+                    report_hits(src_name, hits, elapsed_ms, direct_unavailable)
                 }
                 Err(e) => {
                     let caller_error = (src_name.starts_with("local:") || youtube::route(&src_name, true))
@@ -1004,6 +1002,24 @@ pub async fn meta_search(
     }
 
     Ok(response)
+}
+
+fn report_hits(
+    source: String,
+    hits: Vec<SearchHit>,
+    elapsed_ms: u64,
+    direct_unavailable: bool,
+) -> (Vec<SearchHit>, SourceDiagnostic) {
+    let diagnostic = SourceDiagnostic {
+        source,
+        ok: !direct_unavailable,
+        elapsed_ms,
+        hit_count: hits.len(),
+        error: direct_unavailable.then(|| {
+            "Direct Reddit search unavailable. Only fallback leads could be checked.".into()
+        }),
+    };
+    (hits, diagnostic)
 }
 
 // Plans are deduplicated. Matching every name also rules out duplicate diagnostics.
@@ -1499,6 +1515,28 @@ pub fn canonical_url_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reddit_fallback_keeps_leads_without_certifying_empty_or_complete_coverage() {
+        for n in [0, 1] {
+            for unavailable in [true, false] {
+                let hits = vec![
+                    mk_hit(
+                        "thread",
+                        "https://www.reddit.com/r/rust/comments/abc123/",
+                        "reddit",
+                        "community"
+                    );
+                    n
+                ];
+                let (leads, result) = report_hits("reddit".into(), hits, 1, unavailable);
+                assert_eq!(leads.len(), n);
+                assert_eq!(result.hit_count, n);
+                assert_eq!(result.ok, !unavailable);
+                assert_eq!(result.error.is_some(), unavailable);
+            }
+        }
+    }
 
     fn mk_hit(title: &str, url: &str, source: &str, category: &str) -> SearchHit {
         SearchHit {

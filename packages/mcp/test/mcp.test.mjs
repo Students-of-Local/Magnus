@@ -2227,3 +2227,57 @@ test("check-source uses only stdin, with no requests or raw echoes", async () =>
     assert.equal(requests, 0);
   } finally { server.close(); }
 });
+
+test("compact Reddit search scopes public leads and reports incomplete coverage", async () => {
+  const { compactTools } = await import("../dist/compact.js");
+  let search, response;
+  const calls = [];
+  compactTools({ tool(name, _, schema, handler) {
+    if (name === "search") {
+      assert.equal(schema.kind.parse("reddit"), "reddit");
+      search = handler;
+    }
+  } }, { async search(args) { calls.push(args); return response; } });
+  async function run(query, error = false) {
+    const reply = await search({ query, kind: "reddit" });
+    assert.equal(reply.isError, error);
+    assert.ok(Buffer.byteLength(JSON.stringify(reply)) <= 8192);
+    assert.match(reply.content[0].text, /^\[BEGIN UNTRUSTED/);
+    return JSON.parse(reply.content[0].text.split("\n")[1]);
+  }
+  for (const query of ["r/", "r/a idea", "r/one/two idea", "r/rust", "r/rust r/js parser",
+      "r/rust -test", "r/rust !!!", "/r/test posts", "r/rust --private code", "--private topic", "private: data", "r/rust private: data"]) {
+    await run(query, true);
+  }
+  assert.equal(calls.length, 0);
+  const url = "https://www.reddit.com/r/rust/comments/abc123/";
+  const hit = { title: "Async", snippet: "Thread", source: "reddit", url, meta: {reddit_mode:"web_index"} };
+  response = { hits: [], diagnostics: [{source:"reddit", ok:true}] };
+  assert.deepEqual((await run("async")).failed, []);
+  assert.deepEqual(calls.at(-1).sources, ["reddit"]);
+  response.diagnostics[0].ok = false;
+  assert.deepEqual((await run("async", true)).failed, ["reddit"]);
+  response.hits = [hit, {...hit,url:"https://reddit.com.example.org/r/rust/comments/abc123/"},
+    {...hit,url:"https://www.reddit.com@evil.example.org/"}, {...hit,source:"ddg"}];
+  const partial = await run("async");
+  assert.deepEqual(partial.failed, ["reddit"]);
+  assert.deepEqual(partial.hits.map(h=>[h.url,h.route]), [[url,"web_index"]]);
+  const source = "reddit:rust";
+  const sample = { ...hit, source, meta:{archive:"Arctic Shift"} };
+  response.hits = [sample];
+  assert.equal((await run("rust")).hits[0].route, "related_community");
+  await run("unrelated topic", true);
+  response = { diagnostics: [{source, ok:true}], hits: [sample,
+    {...sample,url:url.replace("/rust/","/other/")}, {...sample,url:url+"../../../../r/other/comments/abc123/"},
+    {...sample,url:url.replace("/rust/","/rust%2Fother/")}, hit] };
+  for (const words of ["async traits", "*"]) {
+    const result = await run("r/Rust " + words);
+    assert.deepEqual(calls.at(-1).sources, [source]);
+    assert.equal(calls.at(-1).query, words);
+    assert.deepEqual(result.hits.map(h=>[h.url,h.route]), [[url,"archive_sample"]]);
+  }
+  response = { hits: [], diagnostics: [] };
+  await run("r/rust async", true);
+  response = { hits: [], diagnostics: [{source,ok:false,error:"PRIVATE timeout"}] };
+  assert.deepEqual((await run("r/rust timeout", true)).failed, [source]);
+});
