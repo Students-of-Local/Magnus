@@ -8,7 +8,7 @@ import unicodedata
 
 REQUIRED = {"year", "place", "subject", "source"}
 FIELDS = REQUIRED | {"surname", "house", "street", "district", "sheet", "lines", "image",
-                     "role", "employer", "witness"}
+                     "role", "employer", "witness", "scan"}
 MISSING = {"-", "?", "n/a", "unknown", "none"}
 CODES = {letter: str(i) for i, group in enumerate(("BFPV", "CGJKQSXZ", "DT", "L", "MN", "R"), 1)
          for letter in group}
@@ -48,8 +48,8 @@ def unique(items):
 
 
 def request(stream):
-    raw = stream.readline(4097)
-    require(len(raw) <= 4096 and raw.endswith(b"\n"))
+    raw = stream.readline(4096)
+    require(raw.endswith(b"\n"))
     q = json.loads(raw.decode(), object_pairs_hook=unique)
     require(isinstance(q, dict) and q.keys() <= {"name", "aliases", "place", "year", "window", "soundex"})
     aliases = q.get("aliases", [])
@@ -69,9 +69,26 @@ def request(stream):
 def read_rows(stream):
     raw = stream.read(8388609)
     require(0 < len(raw) <= 8388608 and b"\x00" not in raw)
-    reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
-    columns = [key(c) for c in next(reader)]
-    require(len(columns) <= 64 and len(set(columns)) == len(columns) and all(columns) and REQUIRED <= set(columns))
+    text = raw.decode("utf-8-sig")
+    # csv.reader(strict=True) still accepts a quote inside an unquoted field.
+    # Check field starts, skipping complete quoted spans and doubled quotes.
+    pos = 0
+    while (start := text.find('"', pos)) >= 0:
+        require(start == 0 or text[start-1] in ",\r\n")
+        pos = start + 1
+        while True:
+            end = text.find('"', pos)
+            require(end >= 0)
+            pos = end + 1
+            if not text.startswith('"', pos):
+                require(pos == len(text) or text[pos] in ",\r\n")
+                break
+            pos += 1
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+    header = next(reader)
+    require(len(header) <= 64 and all(0 < len(c) <= 160 and c.isprintable() for c in header))
+    columns = [key(c) for c in header]
+    require(len(set(columns)) == len(columns) and all(columns) and REQUIRED <= set(columns))
     indexes = [(i, c) for i, c in enumerate(columns) if c in FIELDS]
     for n, cells in enumerate(reader, 1):
         require(n <= 20000 and len(cells) == len(columns))
@@ -108,7 +125,7 @@ def search(stream):
     name = key(q["name"])
     aliases = set(map(key, q.get("aliases", [])))
     place = key(q.get("place", ""))
-    code = soundex(q["name"]) if q.get("soundex") else None
+    code = soundex(q["name"]) if q.get("soundex") and name not in MISSING else None
     buckets = {"exact": [], "alias": [], "phonetic": []}
     candidates = []
     seen = set()

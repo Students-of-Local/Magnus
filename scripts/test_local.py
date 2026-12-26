@@ -82,6 +82,36 @@ with tempfile.TemporaryDirectory() as d:
                               (dict(q, window=True), records), (dict(q, aliases=["abc"]*9), records),
                               (q, header.replace("other","YEAR")+records), (q, "X"*8388609)]:
         genealogy(request, csv_data, fail=True)
+    scans = "year,place,subject,source,scan\n1920,Town,Éva,Book,card A\n1920,Town,Éva,Book,card B\n"
+    assert [m["scan"] for m in genealogy(q, scans)["matches"]] == ["card A", "card B"]
+    assert not genealogy({"name":"none","soundex":True}, other+"Nunn,1920,A,X,Oak,1\n")["matches"]
+    genealogy(q, scans + '1920,Town,Bob,bad"source,PRIVATE\n', fail=True)
+    quoted = genealogy(q, scans + '1920,Town,Éva,"Book, ""North""",card C\n')
+    assert quoted["matches"][-1]["source"] == 'Book, "North"'
+    genealogy(q, scans.replace("scan", "\u0301"*1000+"\u0323"*1000), fail=True)
+    request = b'{"name":"Test"}'.ljust(4095)
+    genealogy(request, scans)
+    genealogy(request+b" ", scans, fail=True)
+    with subprocess.Popen([binary, "local", "genealogy"], cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable)) as child:
+        child.stdin.write(request+b" ")
+        child.stdin.flush()
+        try:
+            assert child.wait(timeout=5) != 0
+            assert set(json.loads(child.stdout.read())) == {"error"} and not child.stderr.read()
+        finally:
+            if child.poll() is None:
+                child.kill()
+    full = "year,place,subject,source,extra\n" + "".join(
+        f"1920,A,Test,{i}," + "x"*65000+"\n" for i in range(129)) + "1920,A,Test,last,"
+    full = full.ljust(8388608,"x")
+    assert genealogy(request, full)["more"]
+    genealogy(request, full+"x", fail=True)
+    household = ("subject,year,place,source,house,street,witness\nÉva,1920,A,X,1,Oak,\n"
+                 + "".join(f"B{i},1920,A,page{i},1,Oak,Other\n" for i in range(4))
+                 + "Separate,1920,A,Y,2,Oak,Other\n")
+    assert [r["row"] for r in genealogy(q, household)["leads"]] == [2,3,4,5]
     dense = other+"".join(f"Éva,1920,A,book{i},Oak,1\n" for i in range(20000))
     assert genealogy(q, dense)["more"]
     genealogy(q, dense+"Bob,1920,A,X,Oak,1\n", fail=True)
