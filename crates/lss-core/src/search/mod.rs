@@ -442,7 +442,11 @@ pub async fn meta_search(
             &parsed_q.filter_cache_key(),
             if opts.hidden_gems { "1" } else { "0" },
             if opts.rerank_with_liquid { "1" } else { "0" },
-            if opts.with_highlights { "1" } else { "0" },
+            if opts.with_highlights {
+                "visible-v2"
+            } else {
+                "0"
+            },
             "coverage-v1",
             &src_timeout.as_millis().to_string(),
         ],
@@ -959,12 +963,13 @@ pub async fn meta_search(
             use_proxy: opts.use_proxy,
             private_mode: opts.private_mode,
             use_tor: opts.use_tor,
-            max_markdown_chars: 14_000,
+            max_markdown_chars: crate::answer::HIGHLIGHT_CHARS + 1,
             ..Default::default()
         };
         let pages = crate::http::read_results(&top_urls, 4, cfg, proxy_pool, &scrape_opts).await;
         for (idx, page_res) in pages.into_iter().enumerate() {
             if let Ok(page) = page_res
+                && (200..300).contains(&page.status)
                 && let Some(hit) = fused.get_mut(idx)
             {
                 let hl = crate::answer::extract_bm25_highlights(

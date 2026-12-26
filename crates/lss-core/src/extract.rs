@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::answer::extract_bm25_highlights;
+use crate::answer::Passages;
 use crate::config::Config;
 use crate::crawl::{ScrapeOptions, scrape_url};
 use crate::error::Result;
@@ -111,6 +111,7 @@ pub fn extract_fields_from_page(
     let mut provenance = BTreeMap::new();
     let entities = extract_entities(&page.markdown);
     let kv_map = parse_markdown_key_values(&page.markdown);
+    let mut passages = None;
 
     for raw_field in fields {
         let field = raw_field.trim();
@@ -133,7 +134,9 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 2: JSON-LD recursive property lookup
-        if let Some(val) = lookup_json_ld(&page.json_ld, &norm) {
+        if !norm.is_empty()
+            && let Some(val) = lookup_json_ld(&page.json_ld, &norm)
+        {
             data.insert(field.to_string(), sanitize_json_value(val));
             provenance.insert(
                 field.to_string(),
@@ -146,12 +149,14 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 3: Markdown table or `Key: Value` spec row
-        if let Some(val) = kv_map.get(&norm).or_else(|| {
-            kv_map
-                .iter()
-                .find(|(k, _)| k.contains(&norm) || norm.contains(k.as_str()))
-                .map(|(_, v)| v)
-        }) {
+        if !norm.is_empty()
+            && let Some(val) = kv_map.get(&norm).or_else(|| {
+                kv_map
+                    .iter()
+                    .find(|(k, _)| k.contains(&norm) || norm.contains(k.as_str()))
+                    .map(|(_, v)| v)
+            })
+        {
             data.insert(
                 field.to_string(),
                 Value::String(sanitize_external_text(val, 400)),
@@ -167,7 +172,9 @@ pub fn extract_fields_from_page(
         }
 
         // Layer 4: BM25-targeted passage extraction for arbitrary semantic field names
-        let highlights = extract_bm25_highlights(field, &page.markdown, 1);
+        let highlights = passages
+            .get_or_insert_with(|| Passages::new(&page.markdown))
+            .highlights(field, 1);
         if let Some(best) = highlights.into_iter().next() {
             data.insert(field.to_string(), Value::String(best));
             provenance.insert(
@@ -363,9 +370,9 @@ fn parse_markdown_key_values(markdown: &str) -> BTreeMap<String, String> {
 
 fn normalize_key(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn sanitize_json_value(val: Value) -> Value {
@@ -382,9 +389,8 @@ fn sanitize_json_value(val: Value) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extracts_json_ld_spec_table_entities_and_bm25_fields_without_llm() {
-        let page = ScrapeResult {
+    fn example() -> ScrapeResult {
+        ScrapeResult {
             safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
             url: "https://example.org/tool".to_string(),
             final_url: "https://example.org/tool".to_string(),
@@ -409,8 +415,12 @@ mod tests {
             elapsed_ms: 5,
             untrusted_source: true,
             raw_html: None,
-        };
+        }
+    }
 
+    #[test]
+    fn extracts_json_ld_spec_table_entities_and_bm25_fields_without_llm() {
+        let page = example();
         let fields = vec![
             "title".to_string(),
             "author".to_string(),
@@ -428,5 +438,26 @@ mod tests {
         assert_eq!(data["emails"], json!(["security@example.org"]));
         assert_eq!(data["price"], "$0");
         assert!(data["rate limits"].as_str().unwrap().contains("locally"));
+    }
+
+    #[test]
+    fn fields_share_late_evidence_without_unrelated_table_matches() {
+        let mut page = example();
+        page.markdown = format!(
+            "| Color | Blue |\n\n| 重量 | 42 kg |\n\n{}The flywheel clearance is 32 microns with the retaining clip in place.\n\n東京の気象観測所は午後から雨が降る予報です。",
+            "Refer to the hand drawn diagram for the two locking pins.\n\n".repeat(150)
+        );
+        let fields = ["重量", "東京", "flywheel", "温度", "??", "title"].map(String::from);
+        let (data, prov) = extract_fields_from_page(&page, &fields);
+        assert_eq!(data["重量"], "42 kg");
+        assert_eq!(prov["重量"].method, "spec_table");
+        assert!(data["東京"].as_str().unwrap().contains("気象"));
+        assert!(data["flywheel"].as_str().unwrap().contains("32 microns"));
+        assert_eq!(prov["flywheel"].method, "bm25_passage");
+        assert_eq!(prov["title"].method, "page_meta");
+        for key in ["温度", "??"] {
+            assert!(data[key].is_null());
+            assert_eq!(prov[key].method, "not_found");
+        }
     }
 }

@@ -19,9 +19,9 @@ fn gap(c: char) -> bool {
         || (!c.is_ascii() && super::unspaced(c.encode_utf8(&mut [0; 4])))
 }
 
-pub(super) fn bounded(text: &str) -> (&str, bool) {
-    if text.len() > PAGE_CHARS
-        && let Some((end, next)) = text.char_indices().nth(PAGE_CHARS)
+pub(super) fn bounded(text: &str, cap: usize) -> (&str, bool) {
+    if text.len() > cap
+        && let Some((end, next)) = text.char_indices().nth(cap)
     {
         // The sentinel distinguishes a complete final token from a cut
         // through a longer word. Do not score a truncated prefix as a word.
@@ -39,15 +39,15 @@ pub(super) fn bounded(text: &str) -> (&str, bool) {
 
 // A sentence can span an entire OCR page. Keep enough overlap for a measurement
 // or a phrase crossing a boundary. Strip link targets before cutting through one.
-fn windows(text: &str, mut emit: impl FnMut(&str)) {
-    if text.len() <= 700 || text.chars().nth(700).is_none() {
+pub(super) fn windows(text: &str, width: usize, mut emit: impl FnMut(&str)) {
+    if text.len() <= width || text.chars().nth(width).is_none() {
         emit(text);
         return;
     }
     let plain = inline_links(text, 0);
     let mut rest = plain.trim();
     let mut prefix = "";
-    while let Some((end, _)) = rest.char_indices().nth(698) {
+    while let Some((end, _)) = rest.char_indices().nth(width - 2) {
         let head = &rest[..end];
         let overlap = head.char_indices().rev().nth(127).unwrap().0;
         // Do not turn a token suffix into a whole word, or end with a
@@ -108,7 +108,7 @@ pub(super) fn select(query: &str, markdown: &str) -> Vec<String> {
                 seen.clear();
                 readings_only = false;
             }
-            windows(&passage, |piece| {
+            windows(&passage, 700, |piece| {
                 let visible = visible_prose(piece);
                 if visible.is_empty() || seen.contains(&visible) {
                     return;

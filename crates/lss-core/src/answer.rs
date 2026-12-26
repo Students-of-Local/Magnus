@@ -1,4 +1,7 @@
 mod evidence;
+mod passages;
+use passages::rank_passages_bm25;
+pub(crate) use passages::{HIGHLIGHT_CHARS, Passages};
 mod title;
 mod window;
 use evidence::CandidatePassage;
@@ -199,7 +202,7 @@ pub async fn answer_query(
             && (200..300).contains(&page.status)
         {
             pages_fetched += 1;
-            let (markdown, capped) = window::bounded(&page.markdown);
+            let (markdown, capped) = window::bounded(&page.markdown, window::PAGE_CHARS);
             capped_pages += usize::from(capped);
             let paragraphs = window::select(query, markdown);
             for p in paragraphs {
@@ -419,17 +422,7 @@ pub async fn find_similar(
 
 /// Rank passages from Markdown or plain text using BM25.
 pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usize) -> Vec<String> {
-    let passages = split_evidence_passages(markdown);
-    if passages.is_empty() {
-        return Vec::new();
-    }
-    let refs: Vec<&str> = passages.iter().map(String::as_str).collect();
-    let ranked = rank_passages_bm25(query, &refs);
-    ranked
-        .into_iter()
-        .take(max_highlights.clamp(1, 5))
-        .map(|(idx, _)| sanitize_external_text(&passages[idx], 420))
-        .collect()
+    Passages::new(markdown).highlights(query, max_highlights)
 }
 
 // Short readings can be the whole report. Require a subject before the
@@ -592,7 +585,11 @@ fn is_toc_or_boilerplate_passage(text: &str) -> bool {
 }
 
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
-    const LIMIT: usize = 60;
+    split_passages(markdown, false)
+}
+
+fn split_passages(markdown: &str, highlights: bool) -> Vec<String> {
+    const READING_LIMIT: usize = 60;
     let mut readings = Vec::new();
     let mut out = Vec::new();
     for block in markdown.split("\n\n") {
@@ -611,11 +608,21 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 !line.is_empty()
                     && (line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
             });
-            if out.is_empty() && readings.len() < LIMIT && !heading && is_short_reading(&cleaned) {
+            if out.is_empty()
+                && readings.len() < READING_LIMIT
+                && !heading
+                && is_short_reading(&cleaned)
+            {
                 readings.push(cleaned);
             }
             continue;
         }
+        // Strip destinations before sentence boundaries can expose a link title or URL.
+        let cleaned = if highlights && cleaned.contains("](") {
+            inline_links(&cleaned, 0).into_owned()
+        } else {
+            cleaned
+        };
         if cleaned.len() <= 550 {
             out.push(cleaned);
         } else {
@@ -644,91 +651,12 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 out.push(trimmed.to_string());
             }
         }
-        if out.len() >= LIMIT {
-            break;
-        }
     }
     if out.is_empty() { readings } else { out }
 }
 
 fn unspaced(q: &str) -> bool {
     q.chars().any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
-}
-
-fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
-    if docs.is_empty() {
-        return Vec::new();
-    }
-    // Keep normal ranking unchanged. A query like "AI" or "東京" otherwise loses
-    // every term, so match whole words on both sides before declining to cite.
-    let mut query_terms = tokenize_terms(query);
-    let tokenize = if query_terms.is_empty() {
-        query_terms = short_query_terms(query);
-        if query_terms.is_empty() {
-            return Vec::new();
-        }
-        short_query_terms
-    } else {
-        tokenize_terms
-    };
-    let mut tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
-    // These scripts need not have spaces between words. Compare the original
-    // passage so a combining mark does not split the match.
-    for q in &query_terms {
-        if unspaced(q) {
-            for (terms, doc) in tokenized.iter_mut().zip(docs) {
-                if !terms.contains(q) && doc.contains(q) {
-                    terms.push(q.clone());
-                }
-            }
-        }
-    }
-    let n = docs.len() as f64;
-    let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
-
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for terms in &tokenized {
-        let uniq: HashSet<&str> = terms.iter().map(String::as_str).collect();
-        for t in uniq {
-            *df.entry(t).or_insert(0) += 1;
-        }
-    }
-
-    let k1 = 1.5;
-    let b = 0.75;
-    let mut scored: Vec<(usize, f64)> = tokenized
-        .iter()
-        .enumerate()
-        .map(|(idx, terms)| {
-            let dl = terms.len() as f64;
-            let mut tf_map: HashMap<&str, usize> = HashMap::new();
-            for t in terms {
-                *tf_map.entry(t.as_str()).or_insert(0) += 1;
-            }
-            let mut score = 0.0;
-            let mut matched_distinct = HashSet::new();
-            for qt in &query_terms {
-                let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
-                if tf > 0.0 {
-                    matched_distinct.insert(qt.as_str());
-                    let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
-                        .ln()
-                        .max(0.1);
-                    score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)));
-                }
-            }
-            let total_unique = query_terms.iter().collect::<HashSet<_>>().len().max(1) as f64;
-            let coverage = matched_distinct.len() as f64 / total_unique;
-            // Reward passages covering multiple distinct query concepts over single-word matches.
-            let boosted = score * (1.0 + 1.25 * coverage);
-            (idx, boosted)
-        })
-        .filter(|(_, score)| *score > 0.0)
-        .collect();
-
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored
 }
 
 fn build_similarity_query(title: &str, markdown: &str) -> String {
@@ -778,11 +706,15 @@ fn short_query_terms(text: &str) -> Vec<String> {
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() >= 3 && !is_stopword(t))
+    ascii_terms(&text.to_ascii_lowercase())
         .map(String::from)
         .collect()
+}
+
+fn ascii_terms(lowercase: &str) -> impl Iterator<Item = &str> {
+    lowercase
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !is_stopword(t))
 }
 
 fn is_stopword(t: &str) -> bool {
@@ -850,6 +782,37 @@ mod tests {
             visible_prose("Depth [3.2](https://a/b(1)/truncated"),
             "Depth 3.2"
         );
+    }
+
+    #[test]
+    fn highlights_search_the_returned_text_including_late_and_long_passages() {
+        let early = "Refer to the installation manual for information about the locking ring.";
+        let late = "The actuator clearance measurement is 42 microns with the locking pin seated.";
+        let manual = format!("{}{late}\n\n{late}", format!("{early}\n\n").repeat(200));
+        assert_eq!(extract_bm25_highlights("actuator", &manual, 5), [late]);
+        let ocr = format!("{} {late}", "assembly ".repeat(240));
+        let hits = extract_bm25_highlights("actuator", &ocr, 1);
+        assert!(hits[0].contains("42 microns") && hits[0].chars().count() <= 420);
+    }
+
+    #[test]
+    fn highlights_ignore_hidden_destinations_and_cut_words() {
+        let linked = "Mount the [actuator](https://example.org/hiddenword) using the lower bracket before testing.";
+        assert!(extract_bm25_highlights("hiddenword", linked, 1).is_empty());
+        assert_eq!(
+            extract_bm25_highlights("actuator", linked, 1),
+            ["Mount the actuator using the lower bracket before testing."]
+        );
+        let cap = 131_072;
+        let clipped = format!("{}silverfish", "x ".repeat((cap - 6) / 2));
+        assert!(extract_bm25_highlights("silver", &clipped, 1).is_empty());
+        assert!(extract_bm25_highlights("silverfish", &clipped, 1).is_empty());
+        let hidden = format!(
+            "{}Read the [full specifications](https://example.org/hiddenword/{}) before installing.",
+            "x ".repeat((cap - 80) / 2),
+            "x".repeat(500)
+        );
+        assert!(extract_bm25_highlights("hiddenword", &hidden, 1).is_empty());
     }
 
     #[test]
