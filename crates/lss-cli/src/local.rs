@@ -91,12 +91,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .stdin(
         if matches!(
             tool,
-            Tool::Board
-                | Tool::Places
-                | Tool::Audit
-                | Tool::Traces
-                | Tool::Provenance
-                | Tool::Dataset
+            Tool::Places | Tool::Audit | Tool::Traces | Tool::Provenance | Tool::Dataset
         ) {
             Stdio::inherit()
         } else {
@@ -104,6 +99,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         },
     )
     .stderr(Stdio::null());
+    // Board stdout can be a dataset. Keep its sanitized diagnostics separate.
+    if matches!(tool, Tool::Board) {
+        cmd.stdin(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     // Keep one PID so the client deadline also stops the interpreter.
     #[cfg(unix)]
     {

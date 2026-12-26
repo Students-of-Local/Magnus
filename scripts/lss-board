@@ -83,6 +83,8 @@ def read(stream):
             rel, to = link["rel"], link["to"]
             kind = cards[to]["kind"]
             require(rel != "investigates" or kind == "question")
+            if rel in ("supports", "challenges"):
+                require(kind in ("question", "hypothesis", "theory"))
             require(rel != "depends" or kind == "task")
             incoming[to].append({"from": key, "rel": rel})
     return cards, incoming
@@ -156,7 +158,8 @@ b,a{color:#24574b}small{display:block;color:#545951}p{font:21px/1.35 Georgia}
         if g := row.get("coverage"):
             parts.append(f'<b>{g["state"].replace("_", " ")}</b><small>{g["incomplete"]} incomplete · '
                          f'{g["supports"]} supporting · {g["challenges"]} challenging</small>')
-        parts.append(f'<small>{escape(" · ".join(c.get("labels", [])))} · {row["inbound"]} inbound</small>')
+        labels = [*c.get("labels", []), f'{row["inbound"]} inbound']
+        parts.append(f'<small>{escape(" · ".join(labels))}</small>')
         for link in c.get("links", []):
             key = link["to"]
             dest = f'<a href="#c-{key}">{key}</a>' if key in ids else key
@@ -184,6 +187,7 @@ def run():
     a = p.parse_args()
     require(a.limit is None or a.limit > 0)
     require(a.hops is None or a.near is not None)
+    require(not sys.stdin.isatty())
     cards, incoming = read(sys.stdin.buffer)
     if a.backlinks is not None:
         require(a.backlinks in cards and not a.dataset and not a.html and a.view == "show")

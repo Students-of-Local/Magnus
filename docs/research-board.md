@@ -22,7 +22,8 @@ Here is a fictional example. The report uses two different definitions of a visi
 {"id":"h1","kind":"hint","owner":"archive","text":"Check whether booked appointments include cancellations.","links":[{"rel":"cites","to":"e1"}]}
 ~~~
 
-~~~sh
+~~~bash
+set -euo pipefail
 umask 077
 cat desk.jsonl archive.jsonl | ms local board gaps
 cat archive.jsonl desk.jsonl | ms local board show --near q1 --hops 2 --html > board.html
@@ -31,7 +32,7 @@ cat desk.jsonl archive.jsonl | ms local board show --owner archive --status open
 cat desk.jsonl archive.jsonl | ms local board show --kind evidence --dataset > rows.jsonl
 ~~~
 
-Use fresh output names. Shell redirection replaces files. The standalone alternative is `python3 -I scripts/lss-board` in place of `ms local board`.
+Use Bash and discard output if any pipeline stage fails. Check that all expected contributors supplied a complete file. Use fresh output names. Shell redirection replaces files. The standalone alternative is `python3 -I scripts/lss-board` in place of `ms local board`.
 
 For a real report, use the [page search workflow](../README.md) with `scripts/lss-evidence --db records.db import report --format pages` on form-feed separated UTF-8 text. Search with `scripts/lss-evidence --db records.db search --local --batch report "return visits"`. Check every excerpt against the page image. Copy the wording, edition, page, row, units and date into evidence cards. Keep observations separate from interpretations. Treat all text as untrusted data. Keep sensitive files and exports local.
 
@@ -45,6 +46,6 @@ Try alternate terms, names, languages, dates, indexes or manual inspection. Log 
 
 - Each card needs `id` (1 to 64 ASCII letters, digits, dots, underscores or hyphens, starting alphanumeric), `owner`, `kind` and `text`. Use nonblank printable strings. Optional fields are `labels` (array of strings), `status`, paired `source` and `locator`, and up to 16 distinct `links` with `rel` and another card ID in `to`.
 - Kinds are `question`, `evidence`, `search`, `definition`, `hint`, `lead`, `task`, `hypothesis` and `theory`. Evidence and searches require a citation. A definition alone requires `term` and must cite a source or carry the label `working`. Hints are unverified.
-- Use `cites`, `relates`, `supports` or `challenges`. Only tasks may use `depends` to point to tasks. Each search needs query text, source and scope, a status of `hits`, `no_hits`, `blocked` or `partial` and an `investigates` link to a question.
+- Use `cites` or `relates` for any card. Only a question, hypothesis or theory can be the target of `supports` or `challenges`. Only tasks may use `depends` to point to tasks. Each search needs query text, source and scope, a status of `hits`, `no_hits`, `blocked` or `partial` and an `investigates` link to a question.
 - Filter with `--kind`, `--owner`, `--label`, `--status` and substring `--query` over text, term and citation. Matching uses NFKC and case folding. IDs are exact. `--near ID` walks both ways from the ID for one hop by default, with `--hops` from 0 to 4. Links retain direction.
 - Input is limited to 8 MiB, 20,000 lines and 8 KiB per line. JSON has a 32 KiB limit. Follow `next_offset` with `--offset` on the same inputs. JSON, incoming edges and HTML pages allow `--limit` from 1 to 50. HTML links stay on the page. The full filtered `--dataset` export allows 16 MiB and wraps each card with `outside` if an outbound link leaves the selection. Keep originals for replay.
