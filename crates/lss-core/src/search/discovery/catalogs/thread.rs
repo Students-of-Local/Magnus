@@ -32,6 +32,42 @@ fn positive(v: &Value) -> Option<u64> {
     v.as_u64().filter(|n| *n > 0 && *n < 1 << 53)
 }
 
+// Keep every body match inside the compact agent's 240-character excerpt.
+fn excerpt(text: &str, mut spans: Vec<(usize, usize)>) -> String {
+    if spans.is_empty() {
+        return text.chars().take(240).collect();
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    let occupied: usize = spans.iter().map(|&(a, b)| text[a..b].chars().count()).sum();
+    let radius = (240usize.saturating_sub(occupied + spans.len() * 2)) / (2 * spans.len());
+    let mut parts: Vec<(usize, usize)> = vec![];
+    for (a, b) in spans {
+        let start = text[..a]
+            .char_indices()
+            .rev()
+            .take(radius)
+            .last()
+            .map_or(a, |(i, _)| i);
+        let end = text[b..]
+            .char_indices()
+            .nth(radius)
+            .map_or(text.len(), |(i, _)| b + i);
+        if let Some((_, last)) = parts.last_mut()
+            && *last >= start
+        {
+            *last = (*last).max(end);
+        } else {
+            parts.push((start, end));
+        }
+    }
+    parts
+        .iter()
+        .map(|&(a, b)| &text[a..b])
+        .collect::<Vec<_>>()
+        .join(" …")
+}
+
 struct Thread<'a> {
     root: String,
     api: String,
@@ -82,7 +118,8 @@ impl Thread<'_> {
             title.push_str(path);
             if !row["line"].is_null() {
                 title.push_str(&format!(" line {}", positive(&row["line"])?));
-            } else if !row["original_line"].is_null() {
+            }
+            if !row["original_line"].is_null() && row["line"] != row["original_line"] {
                 title.push_str(&format!(" original {}", positive(&row["original_line"])?));
             }
             if !row["in_reply_to_id"].is_null() {
@@ -104,20 +141,17 @@ impl Thread<'_> {
             author.as_deref().unwrap_or(""),
             reply.map(|id| id.to_string()).unwrap_or_default()
         );
-        let mut anchor = None;
+        let mut spans = vec![];
         for term in self.terms {
             if let Some(m) = term.find(&text) {
-                anchor.get_or_insert(m.start());
+                spans.push((m.start(), m.end()));
             } else if !term.is_match(&label) {
                 return Some(None);
             }
         }
-        let pos = anchor.unwrap_or(0);
-        let start = text[..pos]
-            .char_indices()
-            .nth_back(35)
-            .map_or(0, |(i, _)| i);
-        let mut h = hit(PRS, "pr_comment", &title, url, &text[start..])?;
+        let snippet = excerpt(&text, spans);
+        let mut h = hit(PRS, "pr_comment", &title, url, &snippet)?;
+        h.meta.insert("comment_id".into(), json!(id));
         h.author = author;
         h.published_at = Some(date.into());
         h.meta.insert("number".into(), json!(self.number));
@@ -185,6 +219,9 @@ pub(super) async fn search<F: Future<Output = Result<Value>>>(
     hits.extend(reviews);
     hits.extend(inline);
     hits.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    if let Ok(id) = topic.parse::<u64>() {
+        hits.sort_by_key(|h| h.meta["comment_id"].as_u64() != Some(id));
+    }
     hits.truncate(limit);
     Ok(hits)
 }
@@ -205,8 +242,8 @@ mod tests {
             prefix:format!("https://api.github.com/repos/a/b/{parent}/7"),
             "user":{"login":"reader"},"created_at":"2026-01-02T12:00:00Z",
             "submitted_at":"2026-01-02T12:00:00Z","state":"COMMENTED",
-            "body":format!("{}Late detail", "字".repeat(900)),
-            "path":"src/lib.rs","line":null,"original_line":41,"in_reply_to_id":12})
+            "body":format!("Common {}Late detail", "字".repeat(900)),
+            "path":"src/lib.rs","line":75,"original_line":41,"in_reply_to_id":12})
     }
 
     #[tokio::test]
@@ -236,6 +273,13 @@ mod tests {
             let hits = fuse_rrf(vec![find("a/b#7 late").await.unwrap()], false);
             assert_eq!(hits.len(), 3);
             assert!(hits.iter().all(|h| h.snippet.contains("Late detail")));
+            for q in ["a/b#7 common late", "a/b#7 late common"] {
+                for h in find(q).await.unwrap() {
+                    assert!(h.snippet.contains("Common") && h.snippet.contains("Late detail"));
+                    assert!(h.snippet.chars().count() <= 240);
+                }
+            }
+            assert_eq!(find("a/b#7 src/lib.rs 75").await.unwrap().len(), 1);
             let reply = find("a/b#7 src/lib.rs 41 reader").await.unwrap();
             assert_eq!(reply.len(), 1);
             assert_eq!(
@@ -245,6 +289,31 @@ mod tests {
             assert_eq!(reply[0].meta["reply_to"], 12);
             assert!(reply[0].title.contains("original 41"));
         }
+    }
+
+    #[tokio::test]
+    async fn exact_parent_id_beats_newer_replies_before_truncation() {
+        let q = "a/b#7 123456789";
+        let hits = search(PRS, q, 5, |u| async move {
+            if !u.contains("/pulls/7/comments") {
+                return body(u, "[]".into());
+            }
+            let mut rows = vec![page(123456789, "discussion_r")];
+            rows[0]["in_reply_to_id"] = json!(null);
+            rows[0]["created_at"] = json!("2024-02-01T12:00:00Z");
+            for id in 1..=6 {
+                let mut reply = page(id, "discussion_r");
+                reply["in_reply_to_id"] = json!(123456789);
+                reply["body"] = json!("123456789");
+                rows.push(reply);
+            }
+            body(u, json!(rows).to_string())
+        })
+        .await
+        .unwrap();
+        let ranked = crate::search::fuse_rrf_for_query(q, vec![hits], true);
+        assert_eq!(ranked.len(), 5);
+        assert!(ranked[0].url.ends_with("#discussion_r123456789"));
     }
 
     #[tokio::test]

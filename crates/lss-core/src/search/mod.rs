@@ -1322,6 +1322,10 @@ fn rank_hits(query: &str, by_key: HashMap<String, SearchHit>, hidden_gems: bool)
     let mut merged: Vec<SearchHit> = by_key.into_values().collect();
 
     for hit in &mut merged {
+        // The thread route already orders exact IDs before replies, then by recency.
+        if hit.source == "builtin:prs" && hit.category == "pr_comment" {
+            continue;
+        }
         let (phrase, tokens) = if is_video_hit(hit) {
             // Filters affect eligibility only. Score the distinct terms used
             // to admit videos, even when the user repeats a word.

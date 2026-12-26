@@ -322,6 +322,14 @@ export function compactTools(server: McpServer, client: LssClient) {
         });
         if (thread && (res.diagnostics.length !== 1 || res.diagnostics[0]?.source !== selected[0] || !res.diagnostics[0]?.ok))
           return failure("Incomplete PR discussion. Check public access, size and rate limits.");
+        if (thread) {
+          const id = query.slice(selector!.length).trim();
+          if (/^[1-9]\d*$/.test(id)) {
+            const own = (url: string) => Number(["discussion_r", "discussion-diff-", "issuecomment-", "pullrequestreview-"]
+              .some(prefix => url === "https://github.com/" + repo + "/pull/" + thread + "#" + prefix + id));
+            res.hits.sort((a,b) => own(b.url) - own(a.url));
+          }
+        }
         // Archive catalog descriptions can contain long, unrelated lists of terms.
         // Promote complete title phrases while preserving ties in original order.
         if (kind === "archives") {

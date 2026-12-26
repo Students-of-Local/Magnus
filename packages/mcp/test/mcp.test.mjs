@@ -460,6 +460,13 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
         assert.equal(body.no_cache, true);
         const url = "https://github.com/serde-rs/json/pull/42#discussion_r52";
         const hit = { source, url, title: "#42 src/lib.rs original 41", meta:{ number:42, reply_to:15 }, snippet: "Late detail " + requests };
+        if (body.query.endsWith(" 15")) {
+          const parent = {...hit, url:url.replace("_r52","_r15"), meta:{number:42}};
+          const replies = Array.from({ length:5 }, (_,i)=>({...hit, url:url+(i+1)}));
+          res.end(JSON.stringify({ diagnostics:[{source,ok:true}], hits:[...replies,parent] }));
+          return;
+        }
+        if (body.query.includes("common")) hit.snippet="common"+"字".repeat(225)+"detail";
         res.end(JSON.stringify({ diagnostics: [{source, ok: !body.query.endsWith("timeout")}], hits:[hit,
           {...hit,url:url.replace("/42#", "/420#")}, {...hit,url:url+"?x"}, {...hit,source:"web"}] }));
         return;
@@ -836,6 +843,12 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       await call("search", { kind:"prs", query }, true);
     await call("search", { kind:"tests", query:"a/b#42" }, true);
     assert.equal(requests, beforeRepository);
+    const parent = await call("search",{kind:"prs",query:"serde-rs/json#42 15"});
+    assert.ok(parent.hits[0].url.endsWith("#discussion_r15"));
+    for (const terms of ["common detail", "detail common"]) {
+      const r=await call("search",{kind:"prs",query:"serde-rs/json#42 "+terms});
+      assert.match(r.hits[0].snippet,/common.*detail/);
+    }
     const topic = { kind:"prs", query:"serde-rs/json#42 src/lib.rs 41" };
     const thread = await call("search", topic);
     assert.equal(thread.hits.length, 1);
