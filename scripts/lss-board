@@ -173,6 +173,14 @@ class Parser(argparse.ArgumentParser):
         raise ValueError
 
 
+def report_line(value):
+    # Keep horizontal spacing from OCR, but never join lines or erase separators.
+    require(not re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]", value))
+    text = " ".join(value.replace("\u00ad", "").split())
+    require(text.isprintable())
+    return text
+
+
 def report():
     import hashlib
 
@@ -181,26 +189,23 @@ def report():
         p.add_argument("--" + opt, required=True)
     a = p.parse_args(sys.argv[2:])
     require(not sys.stdin.isatty())
-    a.query = a.query.replace("\u00ad", "")
     name(a.question)
     name(a.run)
     require(a.run != a.question and len(a.run) <= 48)
     require(len(a.owner) <= 200 and len(a.query) <= 200 and len(a.source) <= 512)
-    require(all(v.isprintable() and v.strip() for v in (a.owner, a.source, a.query)))
-    token = norm(" ".join(a.query.split()))
+    require(all(v.isprintable() and v.strip() for v in (a.owner, a.source)))
+    a.query = report_line(a.query)
+    token = norm(a.query)
     require(token)
     raw = sys.stdin.buffer.read((8 << 20) + 1)
-    require(0 < len(raw) <= 8 << 20)
+    require(len(raw) <= 8 << 20)
     text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").removesuffix("\f")
     require(text.count("\f") < 20000 and text.count("\n") <= 250000)
     hits, count, partial = [], 0, False
     for n, page_text in enumerate(text.split("\f"), 1):
         readable = False
         for i, line in enumerate(page_text.split("\n"), 1):
-            require(len(line) <= 65536)
-            line = line.replace("\u00ad", "").replace("\t", " ").replace("\u00a0", " ")
-            require(line.isprintable() or not line)
-            clean = " ".join(line.split())
+            clean = report_line(line)
             if not clean:
                 continue
             readable = True

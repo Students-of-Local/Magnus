@@ -317,8 +317,28 @@ with tempfile.TemporaryDirectory() as d:
     assert log["status"] == "hits" and hashlib.sha256(raw).hexdigest() in log["locator"]
     assert clue["kind"] == "hint" and clue["locator"] == "page 2, line 2"
     assert clue["text"] == "Family defined." and toc["locator"] == "page 1, line 1"
-    cov = board([q, log, toc, clue], "gaps")["items"][0]["coverage"]
+    replay = [q, log, toc, clue]
+    cov = board(replay, "gaps")["items"][0]["coverage"]
     assert cov["state"] == "hits_to_assess" and cov["supports"] == 0
+    assert board(replay, "show", "--backlinks", "r")["items"] == [
+        {"from": c["id"], "rel": "cites"} for c in (toc, clue)]
+    assert board(replay, "show", "--backlinks", "q")["items"] == [
+        {"from": "r", "rel": "investigates"}, {"from": "r.1.1", "rel": "relates"},
+        {"from": "r.2.2", "rel": "relates"}]
+    hints = board(replay, "show", "--label", "unverified")["items"]
+    assert [h["card"] for h in hints] == [toc, clue]
+    assert all(c["source"] == "Report" and c["labels"] == ["unverified"] for c in (toc, clue))
+    empty, = report(b"")
+    assert empty["status"] == "partial" and "0 matching lines, 0 supplied" in empty["locator"]
+    assert hashlib.sha256(b"").hexdigest() in empty["locator"]
+    long, = report(b"x"*65531 + b"family")
+    assert long["status"] == "partial" and "1 matching lines, 0 supplied" in long["locator"]
+    assert report(b"x"*65537)[0]["status"] == "no_hits"
+    spaced, hint = report("return\u202fvisits".encode(), "return\t visits")
+    assert spaced["text"] == hint["text"] == "return visits"
+    for separator in ("\x0b", "\x1c", "\x85", "\u2028", "\u2029"):
+        report(("return" + separator + "visits").encode(), fail=True)
+        report(raw, "return" + separator + "visits", fail=True)
     assert report(raw + b"\f")[0]["status"] == "partial"
     assert report(b"other")[0]["status"] == "no_hits"
     over, = report(b"a"*3000 + b"Family")
