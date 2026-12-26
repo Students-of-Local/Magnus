@@ -140,7 +140,7 @@ grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));margin-top:2e
 article{background:white;border-top:4px solid #356858;padding:20px;overflow-wrap:anywhere}
 article:target{outline:3px solid #b87f32}article.question{border-color:#aa6b2b;background:#fff9e9}
 b,a{color:#24574b}small{display:block;color:#545951}p{font:21px/1.35 Georgia}
-</style><b>MAGNUS &nbsp; / &nbsp; FIELD NOTES</b><h1>Research board</h1>''', NOTICE]
+</style><b>FIELD NOTES</b><h1>Research board</h1>''', NOTICE]
     ids = {r["card"]["id"] for r in result["items"]}
     parts.append(f'<small>{len(ids)} of {result["total"]} cards · offset {result["offset"]}</small><main>')
     for row in result["items"]:
