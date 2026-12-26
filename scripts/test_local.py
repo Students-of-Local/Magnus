@@ -210,7 +210,7 @@ with tempfile.TemporaryDirectory() as d:
         assert run.stderr == (diagnostic if fail else b""), run
         if fail:
             assert not run.stdout
-        elif "--dataset" in options or "--html" in options:
+        elif "--dataset" in options or "--html" in options or "report" in options:
             return run.stdout
         else:
             assert len(run.stdout) <= 32768
@@ -222,9 +222,18 @@ with tempfile.TemporaryDirectory() as d:
     try:
         script = Path(__file__).resolve().parent / "lss-board"
         for cmd in ([binary, "local", "board"], [sys.executable, "-I", script]):
-            r = subprocess.run(cmd, stdin=slave, cwd=root, capture_output=True,
-                               env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), timeout=5)
-            assert r.returncode == 2 and not r.stdout and r.stderr == diagnostic, r
+            def terminal(*args):
+                return subprocess.run([*cmd, *args], stdin=slave, cwd=root, capture_output=True,
+                                      env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), timeout=5)
+            for prefix in ([], ["report"]):
+                help_result = terminal(*prefix, "--help")
+                assert help_result.returncode == 0 and help_result.stdout and not help_result.stderr, help_result
+                if prefix:
+                    assert b"--question" in help_result.stdout
+            for request in ([], ["report", "--question", "q", "--run", "r", "--source", "s",
+                                 "--owner", "a", "--query", "term"]):
+                r = terminal(*request)
+                assert r.returncode == 2 and not r.stdout and r.stderr == diagnostic, r
     finally:
         os.close(master)
         os.close(slave)
@@ -287,4 +296,71 @@ with tempfile.TemporaryDirectory() as d:
                 json.dumps(q).encode() + b'\n' + json.dumps(ev).replace('"to":', '"to":"u","to":').encode(),
                 b"{}", b'{"PRIVATE":', [dict(q, text="x"*8192)], [q]*20001, many * 7):
         board(bad, "show", fail=True)
+    missing = subprocess.run([binary, "local", "board", "show", "--dataset"], input=b"", cwd=root,
+                             env=dict(os.environ, LSS_LOCAL_PYTHON=str(root/"PRIVATE")), capture_output=True)
+    assert missing.returncode == 2 and not missing.stdout and missing.stderr and b"PRIVATE" not in missing.stderr
+    chain = [q, dict(q, id="s", links=[dict(rel="relates", to="q")]),
+             dict(q, id="t", links=[dict(rel="relates", to="s")])]
+    for hops, expected in enumerate([["q"], ["q", "s"], ["q", "s", "t"]]):
+        items = board(chain, "show", "--near", "q", "--hops", str(hops))["items"]
+        assert [x["card"]["id"] for x in items] == expected
+    board(chain, "show", "--near", "q", "--hops", "5", fail=True)
+
+    def report(data, query="family", question="q", fail=False):
+        output = board(data, "report", "--question", question, "--run", "r", "--owner", "a",
+                       "--source", "Report", "--query", query, fail=fail)
+        if not fail:
+            return list(map(json.loads, output.splitlines()))
+
+    raw = "Family defined, p. 8\r\n\fHeading\r\nFami\u00adly   defined.\f".encode()
+    log, toc, clue = report(raw)
+    assert log["status"] == "hits" and hashlib.sha256(raw).hexdigest() in log["locator"]
+    assert clue["kind"] == "hint" and clue["locator"] == "page 2, line 2"
+    assert clue["text"] == "Family defined." and toc["locator"] == "page 1, line 1"
+    replay = [q, log, toc, clue]
+    cov = board(replay, "gaps")["items"][0]["coverage"]
+    assert cov["state"] == "hits_to_assess" and cov["supports"] == 0
+    assert board(replay, "show", "--backlinks", "r")["items"] == [
+        {"from": c["id"], "rel": "cites"} for c in (toc, clue)]
+    assert board(replay, "show", "--backlinks", "q")["items"] == [
+        {"from": "r", "rel": "investigates"}, {"from": "r.1.1", "rel": "relates"},
+        {"from": "r.2.2", "rel": "relates"}]
+    hints = board(replay, "show", "--label", "unverified")["items"]
+    assert [h["card"] for h in hints] == [toc, clue]
+    assert all(c["source"] == "Report" and c["labels"] == ["unverified"] for c in (toc, clue))
+    empty, = report(b"")
+    assert empty["status"] == "partial" and "0 matching lines, 0 supplied" in empty["locator"]
+    assert hashlib.sha256(b"").hexdigest() in empty["locator"]
+    long, = report(b"x"*65531 + b"family")
+    assert long["status"] == "partial" and "1 matching lines, 0 supplied" in long["locator"]
+    assert report(b"x"*65537)[0]["status"] == "no_hits"
+    spaced, hint = report("return\u202fvisits".encode(), "return\t visits")
+    assert spaced["text"] == hint["text"] == "return visits"
+    for separator in ("\x0b", "\x1c", "\x85", "\u2028", "\u2029"):
+        report(("return" + separator + "visits").encode(), fail=True)
+        report(raw, "return" + separator + "visits", fail=True)
+    assert report(raw + b"\f")[0]["status"] == "partial"
+    assert report(b"other")[0]["status"] == "no_hits"
+    over, = report(b"a"*3000 + b"Family")
+    assert over["status"] == "partial" and "1 matching lines, 0 supplied" in over["locator"]
+    exact = report((b"a"*2994 + b"family\n")*50)
+    assert len(exact) == 51 and exact[0]["status"] == "hits"
+    mixed = report(b"a"*3000 + b"family\n" + b"family\n"*50)
+    assert mixed[0]["status"] == "partial" and "51 matching lines, 49 supplied" in mixed[0]["locator"]
+    assert [card["locator"] for card in mixed[1:]] == [f"page 1, line {i}" for i in range(2, 51)]
+    for at_limit in (b"a"*(8 << 20), b"x\f"*20000, b"x\n"*250000):
+        assert report(at_limit)[0]["status"] == "no_hits"
+    across = ("x"*1023 + "e\u0301\u0316\ufb01").encode()
+    assert report(across, "é\u0316fi")[0]["status"] == "hits"
+    reordered, = report(("a" + "\u0301"*1000000 + "\u0316"*1000000 + " family").encode())
+    assert reordered["status"] == "partial" and "1 matching lines" in reordered["locator"]
+    cap = report(b"family\n"*51)
+    assert len(cap) == 51 and cap[0]["status"] == "partial"
+    for bad in (b"family\n\xff", b"family\rPRIVATE\0", b"\f"*20001, b"\n"*250001, b"x"*(8388608+1)):
+        report(bad, fail=True)
+    for term in ("\u00ad", " "):
+        report(raw, term, fail=True)
+    report(raw, question="r.1.1", fail=True)
+    board(b'x\nx'+b'"'*2998, "report", "--question", "q", "--run", "r", "--query", "x",
+          "--source", "\U00010000"*512, "--owner", '"'*200, fail=True)
     print("Portable local CLI passed")
