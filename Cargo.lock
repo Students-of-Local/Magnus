@@ -1921,6 +1921,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "icu_normalizer",
  "lss-core",
  "reqwest",
  "serde",

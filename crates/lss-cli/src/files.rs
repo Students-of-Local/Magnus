@@ -1,5 +1,6 @@
 //! Live name search. Only the caller's trusted local tree may be searched.
 use crate::{LssError, Result, UNTRUSTED_DATA_NOTICE};
+use icu_normalizer::ComposingNormalizer;
 use serde::Serialize;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
@@ -86,11 +87,18 @@ fn append_folded(out: &mut String, s: &str) {
         out[start..].make_ascii_lowercase();
         return;
     }
-    for c in s.chars().flat_map(char::to_lowercase) {
-        if c == 'ı' {
-            out.push(c);
-        } else {
-            out.extend(c.to_uppercase().flat_map(char::to_lowercase));
+    // Normalize only the comparison key. Paths in results are still the original bytes.
+    for c in ComposingNormalizer::new_nfc().normalize(s).chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+            continue;
+        }
+        for lower in c.to_lowercase() {
+            if lower == 'ı' {
+                out.push(lower);
+            } else {
+                out.extend(lower.to_uppercase().flat_map(char::to_lowercase));
+            }
         }
     }
 }
@@ -357,6 +365,69 @@ mod tests {
         }
         let _cleanup = Remove(root.clone());
         check(&root);
+    }
+
+    #[test]
+    fn matching_uses_canonical_spelling_without_stripping_marks() {
+        for (left, right) in [
+            ("CAFÉ", "Cafe\u{301}"),
+            ("ガラス", "カ\u{3099}ラス"),
+            ("한글", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"),
+            ("ḍ\u{307}", "d\u{307}\u{323}"),
+            ("Straße Å", "STRASSE A\u{30a}"),
+        ] {
+            assert_eq!(fold(left), fold(right));
+        }
+        assert!(!fold("cafe\u{301}").contains("cafe"));
+        assert_ne!(fold("İ"), fold("I"));
+        assert_ne!(fold("ı"), fold("I"));
+    }
+
+    #[test]
+    fn equivalent_queries_rank_original_entries_in_one_walk() {
+        fixture("unicode", |root| {
+            for file in [
+                "long-re\u{301}pertoire/cafe\u{301}.pdf",
+                "b/Café.pdf",
+                "Café.pdf.bak",
+                "cafe.pdf",
+            ] {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+            let queries = ["CAFÉ.pdf", "cafe\u{301}.pdf", "répertoire café", "cafe.pdf"];
+            READS.set(0);
+            let serial = with_workers(root, &queries, 2, 1).unwrap();
+            assert_eq!(READS.get(), 3);
+            assert_eq!(serial, with_workers(root, &queries, 2, 4).unwrap());
+            let input = serde_json::to_vec(&queries).unwrap();
+            assert_eq!(serial, batch(root, input.as_slice(), 2).unwrap());
+            assert_eq!(serial[0], serial[1]);
+            assert_eq!(serial[0], search(root, queries[0], 2).unwrap());
+            assert_eq!((serial[0].scanned, serial[0].matched), (4, 3));
+            assert!(serial[0].truncated);
+            assert!(!serial[0].partial);
+            assert_eq!(serial[3].paths, ["cafe.pdf"]);
+            // Compare with the names the filesystem actually returned.
+            let mut exact = Vec::new();
+            for entry in fs::read_dir(root).unwrap() {
+                let dir = entry.unwrap().path();
+                if dir.is_dir() {
+                    let path = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+                    exact.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+            }
+            exact.sort_by_key(String::len);
+            assert_eq!(serial[0].paths, exact);
+            assert_eq!(serial[2].paths, exact[1..]);
+        });
     }
 
     #[test]

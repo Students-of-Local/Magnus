@@ -237,7 +237,9 @@ Use fees followed by a listing handle to see its advertised plans. Read plan_ter
 lss files ./records "york ledger" --limit 5 --json
 ```
 
-Search a trusted local folder by name. Each run walks the tree again so a rename needs no reindexing. All terms must occur somewhere in the relative path after lowercasing. A basename matching the trimmed query wins, then a basename starting with it, then one containing every term, then matches that need folder names. Ties favor shorter UTF-8 paths and then byte order.
+Search a trusted local folder by name. Each run walks the tree again so a rename needs no reindexing. All terms must occur in the relative path. For comparison, the CLI normalizes Unicode to NFC and folds case. A search for `Café` matches both spellings of `é` (one character or an `e` followed by a combining accent). Plain `Cafe` matches neither accented spelling. Results keep the original paths, even when two names compare equally.
+
+A basename matching the trimmed query wins, then a basename starting with it, then one containing every term, then matches that need folder names. Ties favor shorter UTF-8 paths and then byte order.
 
 To look for several names in one walk, pipe a JSON array to `--batch`. Each query gets its own ranked results and limit. The output array follows the input order, including duplicates and misses.
 
