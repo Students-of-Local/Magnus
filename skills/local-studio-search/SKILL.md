@@ -23,6 +23,8 @@ If the host supplies `ms` from this project, it accepts the same arguments as `l
 
 For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
 
+Before sharing a collection, [check for accidental disclosures](../../docs/local.md#check-an-export-before-sharing-it) with `ms local audit --jsonl < study/hits.jsonl`. Inspect flagged lines locally. Report line numbers and categories only. A clean result can miss secrets.
+
 ## Search, narrow, verify
 
 For public terms, start with a short compact `search` request. Choose the smallest relevant source.

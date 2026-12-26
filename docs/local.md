@@ -170,6 +170,21 @@ For `ok`, read the totals, legs and up to 128 path vertices as `[longitude, lati
 
 `outside_network` identifies a stop too far from the graph. `unreachable` means the directed network lacks a complete route. `search_limit` means planning stopped after 250000 edge visits or 10000 candidate vertices per stop. Split the trip or use a smaller network. The planner knows only supplied edges and costs. Check current access, turns, closures and conditions separately.
 
+## Check an export before sharing it
+
+Run the check locally on data you control. Pipe the input directly. Keep raw lines out of prompts and public search.
+
+```sh
+ms local audit --jsonl < study/hits.jsonl
+ms local audit < report.txt
+```
+
+For each suspect line, inspect the original privately. `credential_label` flags labels such as a password assignment or bearer marker. `token_shape` flags familiar token prefixes. `key_header` flags private key headers. `credential_link` flags URL user information or selected signing parameters. No value, URL, hash, field name or excerpt is returned. The check uses no index or network and does not validate credentials.
+
+The JSON response gives `lines`, the number of lines `flagged`, the first 64 `findings` with 1-based line numbers and signals, and an `omitted` count. Exit zero means the scan finished. Review `flagged` even on success. Examples can trigger warnings. Split, encoded and unfamiliar secrets can go undetected. This command does not redact or certify the file.
+
+Use nonempty UTF-8 input up to 64 MiB, 500,000 lines and 65,536 bytes per line including its newline. Text mode scans one line at a time. Use `--jsonl` for one JSON value per line to scan decoded strings and keys, including escaped characters. Duplicate keys, blank records, nonfinite numbers, invalid Unicode and more than 32 container levels fail the whole JSONL scan. An input error returns exit 2 and no partial findings.
+
 ## Search sessions and compare experiment runs
 
 Use summaries you are authorized to export and have reviewed. Keep one visible event per UTF-8 JSON line. Do not feed in provider logs, hidden instructions, private reasoning, credentials or raw tool traffic. This command reads only standard input. It never scans agent folders or signs in to a service.
