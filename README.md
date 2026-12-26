@@ -21,7 +21,7 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 
 Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
-**Prefer a shorter command?** Source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
+**Prefer a shorter command?** The v0.5.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
 
 ```sh
 cargo build --locked --release -p lss-cli --bins
@@ -31,6 +31,21 @@ cargo build --locked --release -p lss-cli --bins
 Use `ms.exe` on Windows. If another program uses `ms`, keep using the explicit path or `lss`. Existing scripts and MCP settings still work.
 
 **Already downloaded v0.4.0?** The Linux archives ship `lss` alone. In the extracted directory, `ln -sT lss ms` creates a shortcut without replacing an existing file. Run `./ms --help` to try it. The shortcut reports `lss` for `--version`.
+
+## Search the web and Reddit together
+
+Run this in Bash from the extracted Linux folder. Use a public topic and check [Reddit access requirements](https://support.reddithelp.com/hc/en-us/articles/42728983564564-Responsible-Builder-Policy) first. Use the Reddit source only with approval for your use. To search just the web, replace web,reddit with web. Search sends terms to the selected providers and can use configured services. Collection runs offline with Python 3.11 or newer.
+
+```bash
+(
+  set -eo pipefail
+  mkdir -m 700 study
+  ./ms search --sources web,reddit --no-cache --json -- "rust async traits" |
+    ./ms collect study/hits.jsonl --source public-search --rows /hits
+)
+```
+
+Check the exit status and the printed receipt before using the file. A failed producer can leave a valid prefix. A true partial flag reports missing coverage. A false flag cannot prove completeness. A fallback index can return nothing after a feed fails. Each row keeps the result URL and provider in its data. Ranking can omit a source even when the request succeeds. For one community, run `./ms search --sources reddit:rust --json -- "async"` separately. See [dataset checks and limits](docs/datasets.md).
 
 ## Jump to a task
 
@@ -83,11 +98,11 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-On Linux, open **Releases** in this repository and choose **v0.4.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+On Linux, open **Releases** in this repository and choose **v0.5.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
 (
-  set -- ./*-0.4.0-linux-"$(uname -m)".tar.gz
+  set -- ./*-0.5.0-linux-"$(uname -m)".tar.gz
   file=${1#./}
   test "$#" -eq 1 &&
   awk -v file="$file" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&

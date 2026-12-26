@@ -18,7 +18,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   const server = new McpServer({
     name: "local-studio-search",
-    version: "0.4.0",
+    version: "0.5.0",
   });
 
   if (client.saveEnabled) {
