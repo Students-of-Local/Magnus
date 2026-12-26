@@ -222,9 +222,18 @@ with tempfile.TemporaryDirectory() as d:
     try:
         script = Path(__file__).resolve().parent / "lss-board"
         for cmd in ([binary, "local", "board"], [sys.executable, "-I", script]):
-            r = subprocess.run(cmd, stdin=slave, cwd=root, capture_output=True,
-                               env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), timeout=5)
-            assert r.returncode == 2 and not r.stdout and r.stderr == diagnostic, r
+            def terminal(*args):
+                return subprocess.run([*cmd, *args], stdin=slave, cwd=root, capture_output=True,
+                                      env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), timeout=5)
+            for prefix in ([], ["report"]):
+                help_result = terminal(*prefix, "--help")
+                assert help_result.returncode == 0 and help_result.stdout and not help_result.stderr, help_result
+                if prefix:
+                    assert b"--question" in help_result.stdout
+            for request in ([], ["report", "--question", "q", "--run", "r", "--source", "s",
+                                 "--owner", "a", "--query", "term"]):
+                r = terminal(*request)
+                assert r.returncode == 2 and not r.stdout and r.stderr == diagnostic, r
     finally:
         os.close(master)
         os.close(slave)

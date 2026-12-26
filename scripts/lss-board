@@ -180,6 +180,7 @@ def report():
     for opt in ("question", "run", "source", "owner", "query"):
         p.add_argument("--" + opt, required=True)
     a = p.parse_args(sys.argv[2:])
+    require(not sys.stdin.isatty())
     a.query = a.query.replace("\u00ad", "")
     name(a.question)
     name(a.run)
@@ -229,7 +230,6 @@ def report():
 
 
 def run():
-    require(not sys.stdin.isatty())
     if sys.argv[1:2] == ["report"]:
         return report()
     p = Parser(description=__doc__, epilog="Use report --help to collect hints.", allow_abbrev=False)
@@ -243,6 +243,7 @@ def run():
     formats.add_argument("--dataset", action="store_true")
     formats.add_argument("--html", action="store_true")
     a = p.parse_args()
+    require(not sys.stdin.isatty())
     require(a.limit is None or a.limit > 0)
     require(a.hops is None or a.near is not None)
     cards, incoming = read(sys.stdin.buffer)
