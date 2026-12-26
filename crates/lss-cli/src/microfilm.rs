@@ -71,6 +71,49 @@ fn unavailable() -> LssError {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Catalog {
+    response: Page,
+}
+
+#[derive(serde::Deserialize)]
+struct Page {
+    #[serde(rename = "numFound")]
+    total: u64,
+    start: u64,
+    #[serde(deserialize_with = "read_docs")]
+    docs: Vec<Value>,
+}
+
+fn read_docs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<Value>, D::Error> {
+    struct Docs;
+    impl<'de> serde::de::Visitor<'de> for Docs {
+        type Value = Vec<Value>;
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+            out.write_str("at most 5,000 catalog entries")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: S,
+        ) -> std::result::Result<Vec<Value>, S::Error> {
+            let mut docs = Vec::new();
+            while docs.len() < 5000 {
+                let Some(doc) = seq.next_element()? else {
+                    return Ok(docs);
+                };
+                docs.push(doc);
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("catalog item limit exceeded"));
+            }
+            Ok(docs)
+        }
+    }
+    input.deserialize_seq(Docs)
+}
+
 impl Series {
     pub fn new(state: &str, raw: &str) -> Result<Self> {
         if state.len() == 2
@@ -120,28 +163,33 @@ impl Series {
         if response.status != 200 || response.bytes.len() >= net.max_body_bytes {
             return Err(unavailable());
         }
-        let data: Value = serde_json::from_slice(&response.bytes).map_err(|_| unavailable())?;
-        self.select(&data["response"])
+        self.parse(&response.bytes)
     }
 
-    fn select(&self, page: &Value) -> Result<Value> {
-        let total = page["numFound"].as_u64().ok_or_else(unavailable)?;
-        let docs = page["docs"].as_array().ok_or_else(unavailable)?;
-        if page["start"] != 0 || docs.len() > 5000 || docs.len() as u64 > total {
+    fn parse(&self, bytes: &[u8]) -> Result<Value> {
+        let Catalog {
+            response: Page { total, start, docs },
+        } = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+        if start != 0 || docs.len() as u64 > total {
             return Err(unavailable());
         }
         let mut incomplete = docs.is_empty() || total > docs.len() as u64;
         let mut reels = BTreeMap::new();
-        for doc in docs {
+        for doc in &docs {
             let Some((roll, item)) = self.item(doc) else {
                 incomplete = true;
                 continue;
             };
-            // Never choose between conflicting entries for one roll.
-            if reels.insert(roll, Some((item, doc))).is_some() {
-                reels.insert(roll, None);
-                incomplete = true;
-            }
+            // Keep exact repeats. Once a roll conflicts, no later copy can restore it.
+            reels
+                .entry(roll)
+                .and_modify(|entry| {
+                    incomplete = true;
+                    if *entry != Some((item, doc)) {
+                        *entry = None;
+                    }
+                })
+                .or_insert(Some((item, doc)));
         }
         let mut matches = Vec::new();
         let mut last = 0;
@@ -224,6 +272,12 @@ fn range(span: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Series {
+        fn select(&self, page: &Value) -> Result<Value> {
+            self.parse(json!({"response":page}).to_string().as_bytes())
+        }
+    }
 
     fn reel(n: u32, span: &str) -> Value {
         json!({"identifier":format!("soundex1920pa{n:03}"),"imagecount":2379,
@@ -372,6 +426,40 @@ mod tests {
         }
         for item in ["", "a/b", "..", "a?b", "a%2f"] {
             assert!(step(item, 10, None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn a_repeat_is_not_a_conflict() {
+        let s = Series::new("PA", "T615").unwrap();
+        let a = reel(1, "T-614 A - T-620 B");
+        let list = |d: Vec<Value>| {
+            s.select(&json!({"start":0,"numFound":d.len(),"docs":d}))
+                .unwrap()
+        };
+        let repeated = list(vec![a.clone(), a.clone()]);
+        assert_eq!(repeated["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(repeated["incomplete"], true);
+        let conflict = list(vec![a.clone(), reel(1, "T-615 E - T-616 F"), a]);
+        assert_eq!(conflict["matches"], json!([]));
+        assert_eq!(conflict["incomplete"], true);
+        let reversed = list(vec![reel(1, "T-616 A - T-614 B")]);
+        assert_eq!(reversed["matches"], json!([]));
+        assert_eq!(reversed["incomplete"], true);
+        let outside = list(vec![
+            reel(1, "T-600 A - T-614 B"),
+            reel(2, "T-616 C - Z-615 D"),
+        ]);
+        assert_eq!(outside["incomplete"], false);
+        assert_eq!(outside["matches"], json!([]));
+    }
+
+    #[test]
+    fn reject_the_first_excess_item() {
+        let s = Series::new("PA", "T615").unwrap();
+        for count in [5000, 5001] {
+            let page = json!({"start":0,"numFound":count,"docs":vec![Value::Null;count]});
+            assert_eq!(s.select(&page).is_ok(), count == 5000);
         }
     }
 }
