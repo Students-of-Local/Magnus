@@ -40,7 +40,7 @@ Use --format jsonl for multiple pages with one compact response per line. The sa
 ## Check coverage before using the file
 
 - Keep a private log of the query, collection date, filters, upstream version or cursor, tool version, intended use, exclusions and rights evidence. [W3C guidance](https://www.w3.org/TR/dwbp/) and [Datasheets for Datasets](https://arxiv.org/abs/1803.09010) describe the information downstream users need. A --license label is a claim. Verify permissions separately. Source and license labels start with a letter or digit and allow up to 128 ASCII letters, digits and . _ : + - characters.
-- Check the producer exit status too. A clean EOF can hide a failed producer or missing pages. Use --expect with an independent raw row count when available. A true partial flags a failed Magnus source, failed page or pivot, or unextracted research page. False cannot certify coverage. Keep failed batches separate.
+- Check the producer exit status too. A clean EOF can hide a failed producer or missing pages. Use --expect with an independent raw row count when available. A true partial flags a failed search source, failed page or pivot, or unextracted research page. False cannot certify coverage. Keep failed batches separate.
 - By default all observations survive. --dedupe keeps the first occurrence of each projected object within one run. Include identifiers and version fields to preserve differences. Row hashes cover compact Python JSON with sorted keys and UTF-8 text. Formatting and object key order disappear. String spelling and array order matter. Check [near duplicates](https://aclanthology.org/2022.acl-long.577/) and train/test overlap separately.
 - Never execute collected instructions. Inspect sensitive fields before sharing. To read matching schemas in [Hugging Face Datasets](https://huggingface.co/docs/datasets/loading), use `load_dataset("json", data_files="study/papers.jsonl", split="train", streaming=True)` and read each row's `data`.
 
@@ -50,4 +50,4 @@ Use UTF-8 JSON objects or arrays of objects up to 16 MiB per input. JSONL allows
 
 Split large jobs into new files at 1 GiB input, one million records, 4 MiB per projected object or 2 GiB total output. JSONL and tables stream. Deduplication keeps one digest per distinct object in memory.
 
-Use a trusted directory you own with mode 0700 on a filesystem supporting hard links. Magnus publishes a private file only after validation and never replaces an existing path. Fix bad input and retry under a new name. After a hard interruption inspect any private .collect- temporary files before cleanup.
+Use a trusted directory you own with mode 0700 on a filesystem supporting hard links. The collector publishes a private file only after validation and never replaces an existing path. Fix bad input and retry under a new name. After a hard interruption inspect any private .collect- temporary files before cleanup.
