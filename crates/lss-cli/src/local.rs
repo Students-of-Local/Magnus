@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
+    /// Join research cards from JSON Lines stdin. Use show or gaps.
+    Board,
     /// Match an image inside a PDF or EPUB. Needs NumPy, OpenCV and Poppler for PDF.
     Book,
     /// Export a page, crop, OCR or ruled table. Needs Pillow and optional Tesseract.
@@ -54,6 +56,7 @@ sys.exit(2)
 pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     use clap::ValueEnum;
     let program = match tool {
+        Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
         Tool::Dataset => include_str!("local/dataset.py"),
@@ -88,7 +91,12 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     .stdin(
         if matches!(
             tool,
-            Tool::Places | Tool::Audit | Tool::Traces | Tool::Provenance | Tool::Dataset
+            Tool::Board
+                | Tool::Places
+                | Tool::Audit
+                | Tool::Traces
+                | Tool::Provenance
+                | Tool::Dataset
         ) {
             Stdio::inherit()
         } else {

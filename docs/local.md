@@ -4,6 +4,10 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Coordinate research offline
+
+Pipe JSON Lines to `ms local board gaps` to find unanswered questions, incomplete searches and conflicting evidence. The [research board guide](research-board.md) covers reports, definitions, task owners, graphs and dataset exports.
+
 ## Compare publisher disclosures offline
 
 Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.
